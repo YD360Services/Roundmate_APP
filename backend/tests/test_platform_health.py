@@ -143,3 +143,82 @@ def test_clear_record():
         assert (await c.get("/api/platform-health")).json() == []
         assert (await c.delete("/api/platform-health/webex", headers=h)).status_code == 204  # idempotent
     _run(t)
+
+
+AUTOMATION_KEY = "k" * 48
+
+
+def _with_key(key):
+    from app.core.config import settings
+    old = getattr(settings, "PLATFORM_HEALTH_AUTOMATION_KEY", "")
+    settings.PLATFORM_HEALTH_AUTOMATION_KEY = key
+    return lambda: setattr(settings, "PLATFORM_HEALTH_AUTOMATION_KEY", old)
+
+
+def test_automation_key_can_record_and_is_marked_automated():
+    restore = _with_key(AUTOMATION_KEY)
+    try:
+        async def t(c):
+            r = await c.put("/api/platform-health/zoom", headers={"X-Automation-Key": AUTOMATION_KEY},
+                            json={"status": "operational", "checkedAt": _iso(datetime.utcnow()), "result": "Overlay hidden"})
+            assert r.status_code == 200, r.text
+            assert r.json()["source"] == "automated"
+            h = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+            r = await c.put("/api/platform-health/teams", headers=h, json={"status": "warning", "checkedAt": _iso(datetime.utcnow())})
+            assert r.json()["source"] == "manual"
+            rows = {x["id"]: x["source"] for x in (await c.get("/api/platform-health")).json()}
+            assert rows == {"zoom": "automated", "teams": "manual"}
+            # The key never grants delete.
+            assert (await c.delete("/api/platform-health/zoom", headers={"X-Automation-Key": AUTOMATION_KEY})).status_code == 401
+        _run(t)
+    finally:
+        restore()
+
+
+def test_automation_key_rejected_when_wrong_or_disabled():
+    for configured, sent in ((AUTOMATION_KEY, "wrong" * 10), ("", ""), ("short-key", "short-key")):
+        restore = _with_key(configured)
+        try:
+            async def t(c):
+                r = await c.put("/api/platform-health/zoom", headers={"X-Automation-Key": sent},
+                                json={"status": "operational", "checkedAt": _iso(datetime.utcnow())})
+                assert r.status_code == 401, (configured, sent, r.text)
+                assert (await c.get("/api/platform-health")).json() == []
+            _run(t)
+        finally:
+            restore()
+
+
+def test_automation_key_boundaries():
+    restore = _with_key(AUTOMATION_KEY)
+    try:
+        async def t(c):
+            now = _iso(datetime.utcnow())
+            good = {"X-Automation-Key": AUTOMATION_KEY}
+            # Empty key header with a key configured: refused, not treated as "no header".
+            r = await c.put("/api/platform-health/zoom", headers={"X-Automation-Key": ""}, json={"status": "operational", "checkedAt": now})
+            assert r.status_code == 401
+            # A wrong key is refused even alongside a valid admin session (no silent fallback).
+            r = await c.put("/api/platform-health/zoom", headers={"X-Automation-Key": "x" * 48, "Authorization": f"Bearer {ADMIN_TOKEN}"},
+                            json={"status": "operational", "checkedAt": now})
+            assert r.status_code == 401
+            # The key does not bypass platform or payload validation.
+            r = await c.put("/api/platform-health/not-a-platform", headers=good, json={"status": "operational", "checkedAt": now})
+            assert r.status_code == 404
+            future = _iso(datetime.utcnow() + timedelta(days=1))
+            r = await c.put("/api/platform-health/zoom", headers=good, json={"status": "operational", "checkedAt": future})
+            assert r.status_code == 422
+            r = await c.put("/api/platform-health/zoom", headers=good, json={"status": "operational"})
+            assert r.status_code == 422
+            assert (await c.get("/api/platform-health")).json() == []
+            # Surrounding whitespace in the header is tolerated.
+            r = await c.put("/api/platform-health/zoom", headers={"X-Automation-Key": f"  {AUTOMATION_KEY} "},
+                            json={"status": "operational", "checkedAt": now})
+            assert r.status_code == 200 and r.json()["source"] == "automated"
+            # An admin re-recording flips the source back to manual.
+            r = await c.put("/api/platform-health/zoom", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+                            json={"status": "warning", "checkedAt": now})
+            assert r.json()["source"] == "manual"
+        _run(t)
+    finally:
+        restore()
