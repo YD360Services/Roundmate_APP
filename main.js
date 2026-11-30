@@ -1442,6 +1442,103 @@ function createWindow() {
     }
   });
 
+  // ── LLD v1.3 Unified Session WebSocket Gateway (with draining reconnect & cancellation) ──
+  let unifiedSessionWS = null;
+  let unifiedWsReconnectAttempts = 0;
+  let unifiedWsShouldReconnect = false;
+  let unifiedWsHeartbeat = null;
+  let unifiedLastSeq = 0;
+
+  function openUnifiedSessionWS(sender, sessionId, token) {
+    const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
+    const wsBase = backendUrl.replace(/^http/i, 'ws').replace(/\/$/, '');
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const wsUrl = `${wsBase}/ws/transcribe/${encodeURIComponent(sessionId)}${qs}`;
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      unifiedSessionWS = ws;
+
+      ws.on('open', () => {
+        unifiedWsReconnectAttempts = 0;
+        ws.send(JSON.stringify({ protocol_version: 1, event: 'session.start', session_id: sessionId }));
+        if (unifiedWsHeartbeat) clearInterval(unifiedWsHeartbeat);
+        unifiedWsHeartbeat = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ protocol_version: 1, event: 'heartbeat.ping', session_id: sessionId }));
+          }
+        }, 15000);
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (typeof msg.sequence === 'number') {
+            if (msg.sequence <= unifiedLastSeq && msg.event !== 'heartbeat.pong') return;
+            unifiedLastSeq = msg.sequence;
+          }
+          if (msg.event === 'error' && msg.code === 'SERVER_DRAINING') {
+            ws.close(1012, 'Server draining');
+            return;
+          }
+          if (sender && !sender.isDestroyed()) {
+            sender.send('unified-ws-event', msg);
+            if (msg.event === 'answer.final.delta' || msg.event === 'answer.chunk') {
+              sender.send('answer-stream-chunk', { chunk: msg.payload?.delta_text || msg.text || '' });
+            } else if (msg.event === 'answer.final.completed' || msg.event === 'answer.completed') {
+              sender.send('answer-stream-end', { total_ms: msg.payload?.duration_ms || 0 });
+            }
+          }
+        } catch { /* ignore non-JSON */ }
+      });
+
+      ws.on('close', () => {
+        if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
+        if (unifiedWsShouldReconnect && unifiedWsReconnectAttempts < 5) {
+          unifiedWsReconnectAttempts += 1;
+          const baseDelay = Math.min(8000, 500 * Math.pow(2, unifiedWsReconnectAttempts - 1));
+          const jitter = Math.floor(Math.random() * 400);
+          setTimeout(() => {
+            if (unifiedWsShouldReconnect) openUnifiedSessionWS(sender, sessionId, token);
+          }, baseDelay + jitter);
+        }
+      });
+    } catch (err) {
+      console.error('[UnifiedWS] Failed to connect:', err.message);
+    }
+  }
+
+  ipcMain.handle('ws-connect-session', async (event, { sessionId, token }) => {
+    unifiedWsShouldReconnect = true;
+    unifiedLastSeq = 0;
+    openUnifiedSessionWS(event.sender, sessionId, token);
+    return { ok: true };
+  });
+
+  ipcMain.handle('ws-cancel-generation', async (_, { sessionId, generationId, reason }) => {
+    if (unifiedSessionWS && unifiedSessionWS.readyState === WebSocket.OPEN) {
+      unifiedSessionWS.send(JSON.stringify({
+        protocol_version: 1,
+        event: 'generation.cancel',
+        session_id: sessionId,
+        generation_id: generationId || null,
+        reason: reason || 'user_cancelled'
+      }));
+      return { ok: true };
+    }
+    return { ok: false };
+  });
+
+  ipcMain.handle('ws-disconnect-session', async () => {
+    unifiedWsShouldReconnect = false;
+    if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
+    if (unifiedSessionWS) {
+      try { unifiedSessionWS.close(1000, 'Client ended'); } catch {}
+      unifiedSessionWS = null;
+    }
+    return { ok: true };
+  });
+
   // Get L4 context — load from local file in app data
   ipcMain.handle('get-l4-context', async (event, token) => {
     try {

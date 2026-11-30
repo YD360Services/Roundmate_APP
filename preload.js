@@ -107,4 +107,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Fires when the app is opened via roundmate://start-session?... or sutra://start-session?... deep link
   onDeepLinkSession: (cb) => ipcRenderer.on('deep-link-session', (_, config) => cb(config)),
   getPendingSessionConfig: () => ipcRenderer.invoke('get-pending-session-config'),
+
+  // ── LLD v1.3 Unified WebSocket Gateway ────────────────────────────
+  wsConnectSession: (sessionId, token) => ipcRenderer.invoke('ws-connect-session', { sessionId, token }),
+  wsCancelGeneration: (sessionId, generationId, reason) => ipcRenderer.invoke('ws-cancel-generation', { sessionId, generationId, reason }),
+  wsDisconnectSession: () => ipcRenderer.invoke('ws-disconnect-session'),
+  onUnifiedWSEvent: (cb) => ipcRenderer.on('unified-ws-event', (_, msg) => cb(msg)),
 });

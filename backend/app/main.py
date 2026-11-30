@@ -24,6 +24,7 @@ from app.api.admins import router as admins_router
 from app.api.notifications import router as notifications_router
 from app.api.tickets import router as tickets_router
 from app.api.platform_health import router as platform_health_router
+from app.api.privacy import router as privacy_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -108,6 +109,7 @@ _rest_routers = [
     (notifications_router, "Notifications"),
     (tickets_router, "Support Tickets"),
     (platform_health_router, "Platform Health"),
+    (privacy_router, "Privacy & Consent"),
 ]
 for _r, _tag in _rest_routers:
     app.include_router(_r, prefix=settings.API_V1_STR, tags=[_tag])

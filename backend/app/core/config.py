@@ -96,8 +96,11 @@ class Settings(BaseSettings):
         if not self.PAYU_SALT:
             self.PAYU_SALT = env.get("PAYU_SALT") or env.get("PAYU_MERCHANT_SALT") or ""
                 
-        # Candidate .env search paths
+        # Candidate .env search paths (prioritize Round-Mate-AI.env when present)
         paths = [
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "Round-Mate-AI.env"),
+            "Round-Mate-AI.env",
+            "../Round-Mate-AI.env",
             os.path.join(os.path.dirname(__file__), "..", "..", ".env"),
             os.path.join(os.path.dirname(__file__), "..", ".env"),
             os.path.join(os.path.dirname(__file__), ".env"),

@@ -321,7 +321,10 @@ async function loadDropdowns() {
 
     // Fetch resumes list
     try {
-      const resResumes = await fetch(`${base}/api/resumes?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`);
+      const _tok = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
+      const resResumes = await fetch(`${base}/api/resumes?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
+        headers: _tok ? { 'Authorization': `Bearer ${_tok}` } : {}
+      });
       if (resResumes.ok) {
         backendResumes = await resResumes.json();
         // Clear existing options right before appending to avoid race condition duplicates
@@ -1150,7 +1153,10 @@ async function loadDropdowns() {
     const normUserId = normalizeUserId(USER_ID);
 
     // Fetch Resumes
-    const resResume = await fetch(`${base}/api/resumes?user_id=${normUserId}`);
+    const _tok2 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
+    const resResume = await fetch(`${base}/api/resumes?user_id=${normUserId}`, {
+      headers: _tok2 ? { 'Authorization': `Bearer ${_tok2}` } : {}
+    });
     if (resResume.ok) {
       backendResumes = await resResume.json();
       if (setupResumeSelect && Array.isArray(backendResumes)) {
@@ -1805,8 +1811,10 @@ setupResumeFile.addEventListener('change', async () => {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
+    const _tok3 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
     const res = await fetch(`${base}/api/resumes/upload`, {
       method: 'POST',
+      headers: _tok3 ? { 'Authorization': `Bearer ${_tok3}` } : {},
       body: formData
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2482,7 +2490,12 @@ if (editUploadResumeBtn && editResumeFile) {
 
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/resumes/upload`, { method: 'POST', body: formData });
+      const _tok4 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
+      const res = await fetch(`${base}/api/resumes/upload`, {
+        method: 'POST',
+        headers: _tok4 ? { 'Authorization': `Bearer ${_tok4}` } : {},
+        body: formData
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       backendResumes.push(data);
@@ -6674,6 +6687,112 @@ if (settingsLogoutBtn) {
     if (settingsPopupEl) settingsPopupEl.style.display = 'none';
     endLiveSession();
   });
+}
+
+// Interview Intelligence Privacy Consent & Deletion Controls
+const settingsPrivacyOptin = document.getElementById('settings-privacy-optin');
+const settingsPrivacyDeleteBtn = document.getElementById('settings-privacy-delete-btn');
+const settingsPrivacyStatus = document.getElementById('settings-privacy-status');
+
+async function _getPrivacyApiContext() {
+  const base = (window.electronAPI && window.electronAPI.getBackendUrl)
+    ? ((await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com')
+    : 'https://round-mate-ai.onrender.com';
+  const token = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
+  return { base: base.replace(/\/$/, ''), token };
+}
+
+function _setPrivacyStatus(msg, color = '#94a3b8') {
+  if (!settingsPrivacyStatus) return;
+  settingsPrivacyStatus.textContent = msg;
+  settingsPrivacyStatus.style.color = color;
+  settingsPrivacyStatus.style.display = msg ? 'block' : 'none';
+}
+
+if (settingsPrivacyOptin) {
+  settingsPrivacyOptin.checked = localStorage.getItem('roundmate_privacy_optin') === 'true';
+  settingsPrivacyOptin.addEventListener('change', async () => {
+    const optIn = !!settingsPrivacyOptin.checked;
+    localStorage.setItem('roundmate_privacy_optin', String(optIn));
+    try {
+      const { base, token } = await _getPrivacyApiContext();
+      if (!token) {
+        _setPrivacyStatus(optIn ? 'Saved locally (opt-in)' : 'Saved locally (private)');
+        return;
+      }
+      const res = await fetch(`${base}/api/v1/privacy/consent`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ opt_in_consent: optIn, withdrawn: !optIn }),
+      });
+      _setPrivacyStatus(res.ok ? (optIn ? 'Opt-in saved' : 'Set to private') : 'Sync failed', res.ok ? '#86efac' : '#fca5a5');
+    } catch {
+      _setPrivacyStatus('Saved locally');
+    }
+  });
+}
+
+if (settingsPrivacyDeleteBtn) {
+  settingsPrivacyDeleteBtn.addEventListener('click', async () => {
+    if (settingsPrivacyOptin) settingsPrivacyOptin.checked = false;
+    localStorage.setItem('roundmate_privacy_optin', 'false');
+    _setPrivacyStatus('Scheduling deletion...', '#cbd5e1');
+    try {
+      const { base, token } = await _getPrivacyApiContext();
+      if (!token) {
+        _setPrivacyStatus('Sign in to delete cloud data', '#fca5a5');
+        return;
+      }
+      const res = await fetch(`${base}/api/v1/privacy/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({}),
+      });
+      _setPrivacyStatus(res.ok ? 'Derived data deletion scheduled' : 'Deletion request failed', res.ok ? '#86efac' : '#fca5a5');
+    } catch {
+      _setPrivacyStatus('Network error scheduling deletion', '#fca5a5');
+    }
+  });
+}
+
+// Sync privacy consent from backend across devices when available
+async function syncPrivacyConsentFromBackend() {
+  try {
+    const { base, token } = await _getPrivacyApiContext();
+    if (!token) return;
+    const res = await fetch(`${base}/api/v1/privacy/consent`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const optIn = Boolean(data.opt_in_consent) && !data.withdrawn;
+    localStorage.setItem('roundmate_privacy_optin', String(optIn));
+    if (settingsPrivacyOptin) settingsPrivacyOptin.checked = optIn;
+  } catch { /* offline fallback uses localStorage */ }
+}
+setTimeout(syncPrivacyConsentFromBackend, 1500);
+
+// LLD v1.3 Session Lifecycle Transitions (pause / resume / end) with 409 Conflict handling
+async function transitionBackendSession(sessionId, action) {
+  if (!sessionId || !['pause', 'resume', 'end'].includes(action)) return null;
+  try {
+    const { base, token } = await _getPrivacyApiContext();
+    const res = await fetch(`${base}/api/v1/sessions/${encodeURIComponent(sessionId)}/${action}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+      }
+    });
+    if (res.status === 409) {
+      console.warn(`[SessionLifecycle] Invalid transition '${action}' for session ${sessionId}`);
+      return { conflict: true };
+    }
+    return res.ok ? await res.json() : null;
+  } catch (err) {
+    console.warn(`[SessionLifecycle] Transition '${action}' failed:`, err.message);
+    return null;
+  }
 }
 
 // Initialize on boot
