@@ -400,14 +400,14 @@ async def call_llm(prompt: str, system_prompt: str, model: str = None, response_
         if client:
             try:
                 response_format = {"type": "json_object"} if response_json else None
-                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
+                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=False)
                 resp = await client.chat.completions.create(
                     model=model,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt}
                     ],
-                    temperature=temperature,
+                    temperature=0.3,
                     response_format=response_format
                 )
                 content = resp.choices[0].message.content or ""
@@ -695,14 +695,14 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
         if client:
             try:
                 response_format = {"type": "json_object"} if response_json else None
-                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
+                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=False)
                 resp = await client.chat.completions.create(
                     model=model,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt}
                     ],
-                    temperature=temperature,
+                    temperature=0.3,
                     response_format=response_format
                 )
                 content = resp.choices[0].message.content or ""
