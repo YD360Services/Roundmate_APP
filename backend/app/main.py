@@ -116,7 +116,7 @@ for _r, _tag in _rest_routers:
     if settings.API_V1_STR != "/api/v1":
         app.include_router(_r, prefix="/api/v1", tags=[f"{_tag} v1"])
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "message": "Welcome to the Roundmate AI Modular Realtime API",
