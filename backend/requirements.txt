@@ -19,3 +19,4 @@ pypdf
 python-docx
 anthropic>=0.34.0
 httpx
+redis>=5.0.0
