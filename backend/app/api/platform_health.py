@@ -1,20 +1,25 @@
 """
-Platform health: the latest manually recorded check for each supported interview platform.
+Platform health: the latest recorded check for each supported interview platform.
 
 GET    /api/platform-health                 public; what the dashboard shows every user
-PUT    /api/platform-health/{platform_id}   admin only; record / replace a check
+PUT    /api/platform-health/{platform_id}   admin or automation key; record / replace a check
 DELETE /api/platform-health/{platform_id}   admin only; clear it (back to "not reported")
 
-There is no automated platform testing. Rows exist only when an admin records a check, and
-platforms without a row are reported as "not reported" by the client. Nothing is defaulted.
+Rows come from two writers: an admin recording a manual check, or the stealth-verify harness
+(Sutra-AI-APP/tools/stealth-verify) publishing a measured capture test. Each row says which
+(`source`). Platforms without a row are reported as "not reported". Nothing is defaulted.
 
 Admin writes are authenticated with the caller's server-issued session token
 (`Authorization: Bearer <login_token>`, the value returned by /api/auth/google and stored by
 the web app as `login-token`). The token must match a user's active_session_token, and that
 user's email must be in the admin_emails table. The X-Admin-Email header used elsewhere is
 NOT accepted here because any client can set it.
+
+Automated writes send `X-Automation-Key: <PLATFORM_HEALTH_AUTOMATION_KEY>`. The key is a
+server-side secret (env var); when it is unset or shorter than 32 chars, automation is disabled.
 """
 from datetime import datetime, timedelta, timezone
+import hmac
 from typing import List, Literal, Optional
 import logging
 
@@ -38,6 +43,8 @@ PlatformStatus = Literal["operational", "warning", "failed", "testing"]
 MAX_TEXT = 1000
 MAX_LATENCY_MS = 600_000  # 10 minutes; anything larger is a typo
 FUTURE_SKEW = timedelta(minutes=5)
+AUTOMATION_WRITER = "automation:stealth-verify"
+MIN_AUTOMATION_KEY = 32
 
 
 class PlatformCheckIn(BaseModel):
@@ -84,6 +91,7 @@ class PlatformCheckOut(BaseModel):
     error: Optional[str] = None
     troubleshooting: Optional[str] = None
     updatedAt: Optional[str] = None
+    source: Literal["automated", "manual"] = "manual"
 
 
 def _iso(dt: Optional[datetime]) -> Optional[str]:
@@ -101,6 +109,7 @@ def _to_out(row: PlatformHealthCheck) -> PlatformCheckOut:
         error=row.error,
         troubleshooting=row.troubleshooting,
         updatedAt=_iso(row.updated_at),
+        source="automated" if (row.updated_by or "").startswith("automation:") else "manual",
     )
 
 
@@ -144,6 +153,20 @@ async def require_admin_session(
     return email
 
 
+async def require_platform_writer(
+    authorization: Optional[str] = Header(None),
+    x_automation_key: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+) -> str:
+    """Admin session, or the automation key. Returns the identity recorded as updated_by."""
+    if x_automation_key is not None:
+        key = (getattr(settings, "PLATFORM_HEALTH_AUTOMATION_KEY", "") or "").strip()
+        if len(key) >= MIN_AUTOMATION_KEY and hmac.compare_digest(x_automation_key.strip().encode(), key.encode()):
+            return AUTOMATION_WRITER
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid automation key.")
+    return await require_admin_session(authorization, db)
+
+
 @router.get("/platform-health", response_model=List[PlatformCheckOut])
 async def list_platform_health(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(PlatformHealthCheck))
@@ -157,7 +180,7 @@ async def list_platform_health(db: AsyncSession = Depends(get_db)):
 async def record_platform_check(
     platform_id: str,
     payload: PlatformCheckIn,
-    admin_email: str = Depends(require_admin_session),
+    admin_email: str = Depends(require_platform_writer),
     db: AsyncSession = Depends(get_db),
 ):
     pid = _require_supported(platform_id)

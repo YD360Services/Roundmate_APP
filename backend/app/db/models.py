@@ -248,9 +248,10 @@ class AITokenUsage(Base):
 
 
 class PlatformHealthCheck(Base):
-    """Latest manually recorded check for one supported interview platform (one row per platform).
+    """Latest recorded check for one supported interview platform (one row per platform).
 
-    Written only by admins (see app/api/platform_health.py). A platform with no row is
+    Written by admins or by the stealth-verify automation (updated_by "automation:..."),
+    see app/api/platform_health.py. A platform with no row is
     "not reported"; nothing here is inferred or defaulted.
     """
     __tablename__ = "platform_health_checks"

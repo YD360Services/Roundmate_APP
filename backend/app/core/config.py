@@ -61,6 +61,10 @@ class Settings(BaseSettings):
     # Admin & Security
     INITIAL_ADMIN_EMAILS: str = "kirankumar82054@gmail.com,omkarvenkat09@gmail.com,y.bhanuchandar360@gmail.com,omkarshendre999@gmail.com,admin@roundmate.ai"
 
+    # Shared secret for unattended platform-health writes (tools/stealth-verify). Empty = disabled.
+    # Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+    PLATFORM_HEALTH_AUTOMATION_KEY: str = ""
+
     # Database
     DATABASE_URL: str = ""
 
