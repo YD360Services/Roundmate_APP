@@ -335,6 +335,13 @@ function loadEnv() {
 
 const env = loadEnv();
 
+// Test-only backend redirect: when the local UI test harness sets RM_TEST_MODE=1 it may
+// point the backend at a local mock (RM_TEST_BACKEND_URL) so pipeline/latency tests never
+// touch production. Completely inert in normal runs (flag off → unchanged .env behavior).
+if (process.env.RM_TEST_MODE === '1' && process.env.RM_TEST_BACKEND_URL) {
+  env.BACKEND_URL = process.env.RM_TEST_BACKEND_URL;
+}
+
 const geminiKey = (env.GEMINI_KEY || env.GEMINI_API_KEY || '').trim();
 
 if (geminiKey) {
@@ -2449,7 +2456,11 @@ if (!gotTheLock) {
     setupSystemTray();
     // Cold call removed from startup — now invoked on meet start
 
-    // Start auto-updater silently in background
+    // Start auto-updater silently in background.
+    // RM_TEST_MODE=1 (set only by the local UI test harness) skips the self-updating
+    // relaunch so an automated run can't be replaced/restarted mid-test. Inert in
+    // normal runs; touches nothing about capture protection or audio capture.
+    if (process.env.RM_TEST_MODE !== '1') {
     setTimeout(async () => {
       try {
         const AppUpdater = require('./updater.js');
@@ -2466,6 +2477,7 @@ if (!gotTheLock) {
         console.error('[Updater] Error during background update check:', err.message);
       }
     }, 5000); // Wait 5s before checking to avoid blocking startup
+    }
 
     // Start local server only on the single main instance
     server.listen(48999, '127.0.0.1', () => {
