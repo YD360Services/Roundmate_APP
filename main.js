@@ -1456,14 +1456,28 @@ function createWindow() {
   let unifiedWsHeartbeat = null;
   let unifiedLastSeq = 0;
 
-  function openUnifiedSessionWS(sender, sessionId, token) {
+  async function openUnifiedSessionWS(sender, sessionId, token) {
     const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
     const wsBase = backendUrl.replace(/^http/i, 'ws').replace(/\/$/, '');
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    let qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    if (token) {
+      try {
+        const resp = await fetch(`${backendUrl.replace(/\/$/, '')}/api/v1/ws/ticket?session_id=${encodeURIComponent(sessionId)}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.ticket) {
+            qs = `?ticket=${encodeURIComponent(data.ticket)}`;
+          }
+        }
+      } catch { /* fallback to token query param */ }
+    }
     const wsUrl = `${wsBase}/ws/transcribe/${encodeURIComponent(sessionId)}${qs}`;
 
     try {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
       unifiedSessionWS = ws;
 
       ws.on('open', () => {

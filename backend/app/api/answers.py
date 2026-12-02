@@ -10,7 +10,9 @@ from typing import List, Optional
 from pydantic import BaseModel
 
 from app.db.database import get_db
+from app.db.models import User
 from app.db.repositories import QARepository, SessionRepository
+from app.core.deps import get_current_user, verify_session_ownership, _is_admin_email
 from app.schemas.answer import AnswerRequest, AnswerResponse
 from app.services.context_service import build_session_context, role_info_for
 from app.services.context_orchestrator import context_orchestrator
@@ -114,10 +116,12 @@ class _AnswerContext:
     __slots__ = (
         "session", "session_uuid", "latest_question", "mode",
         "custom_prompts", "context_message", "stored_introduction",
+        "allow_first_person_claims", "context_fingerprint",
     )
 
     def __init__(self, session, session_uuid, latest_question, mode,
-                 custom_prompts, context_message, stored_introduction):
+                 custom_prompts, context_message, stored_introduction,
+                 allow_first_person_claims=True, context_fingerprint=""):
         self.session = session
         self.session_uuid = session_uuid
         self.latest_question = latest_question
@@ -125,6 +129,8 @@ class _AnswerContext:
         self.custom_prompts = custom_prompts
         self.context_message = context_message
         self.stored_introduction = stored_introduction
+        self.allow_first_person_claims = allow_first_person_claims
+        self.context_fingerprint = context_fingerprint
 
     def system_prompt(self, output: str, headline: bool = False) -> str:
         return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline)
@@ -149,13 +155,14 @@ def _format_client_qa_history(qa_history) -> str:
 async def _prepare_answer_context(
     payload: "AnswerRequest",
     db: AsyncSession,
+    current_user: Optional[User] = None,
 ) -> _AnswerContext:
     """
     Shared by /answer and /answer/stream: resolves the session, extracts the question,
     picks the answer mode, gathers context + the user's custom prompts, and builds the
     user message. The system prompt is built by the caller (JSON vs plain-text output).
     """
-    # 1. Resolve session
+    # 1. Resolve session & enforce ownership
     session = None
     session_uuid = None
     if payload.session_id:
@@ -166,7 +173,9 @@ async def _prepare_answer_context(
                 else (payload.session_id if isinstance(payload.session_id, uuid.UUID) else None)
             )
             if session_uuid:
-                session = await SessionRepository(db).get_by_id(session_uuid)
+                session = await verify_session_ownership(session_uuid, current_user, db, allow_anonymous_legacy=False)
+        except HTTPException:
+            raise
         except Exception:
             pass
 
@@ -225,7 +234,15 @@ async def _prepare_answer_context(
     if payload.resume_content and len(payload.resume_content) < 100:
         try:
             from app.db.models import Resume
-            resume_obj = await db.get(Resume, uuid.UUID(payload.resume_content))
+            candidate_resume = await db.get(Resume, uuid.UUID(payload.resume_content))
+            if candidate_resume and (
+                not current_user
+                or (candidate_resume.user_id != current_user.id and not _is_admin_email(current_user.email or ""))
+            ):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
+            resume_obj = candidate_resume
+        except HTTPException:
+            raise
         except Exception:
             pass
     if not resume_obj and session and session.user_id:
@@ -299,6 +316,7 @@ async def _prepare_answer_context(
             transcript=bounded_transcript,
         )
 
+    ans_meta = context.get("answerability") or {}
     return _AnswerContext(
         session=session,
         session_uuid=session_uuid,
@@ -307,15 +325,18 @@ async def _prepare_answer_context(
         custom_prompts=custom_prompts,
         context_message=context_message,
         stored_introduction=stored_introduction,
+        allow_first_person_claims=bool(ans_meta.get("allow_first_person_claims", True)),
+        context_fingerprint=context.get("context_fingerprint", ""),
     )
 
 
 @router.post("/answer", response_model=AnswerResponse, dependencies=[Depends(rate_limit(max_requests=120, window_seconds=60, key_prefix="answer"))])
 async def generate_answer(
     payload: AnswerRequest,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    ctx = await _prepare_answer_context(payload, db)
+    ctx = await _prepare_answer_context(payload, db, current_user=current_user)
     sys_prompt = ctx.system_prompt(output="json")
 
     # Log prompt
@@ -381,24 +402,49 @@ async def generate_answer(
         try:
             from app.db.models import AITokenUsage
             from app.core.context import get_trace_id, get_user_id
+            from app.services.response_validator import ResponseValidator, AnswerProvenanceService
+            from app.core.telemetry import metrics_registry
+
+            val_res = ResponseValidator.check_unsupported_first_person_claims(answer, ctx.allow_first_person_claims)
+            if not val_res["valid"]:
+                metrics_registry.incr("answers.claim_guard_flagged")
+            metrics_registry.incr("answers.completed")
+            metrics_registry.observe("answers.latency_ms", float(elapsed_ms))
+
+            gen_id = getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}"
             p_tok = max(1, (len(sys_prompt) + len(ctx.context_message)) // 4)
             c_tok = max(1, len(answer) // 4)
             m_low = (resolved_model or "gemini").lower()
+            provider_name = "gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai")
             cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
             db.add(AITokenUsage(
                 user_id=str(get_user_id()) if get_user_id() else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
                 session_id=str(ctx.session_uuid),
                 endpoint="/api/answer",
                 model=resolved_model or "unknown",
-                provider="gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai"),
+                provider=provider_name,
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
                 total_tokens=p_tok + c_tok,
                 estimated_cost_usd=round(cost, 6),
                 duration_ms=elapsed_ms,
                 trace_id=get_trace_id(),
-                generation_id=getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}",
+                generation_id=gen_id,
             ))
+            await AnswerProvenanceService.persist_generation(
+                db=db,
+                generation_id=gen_id,
+                session_id=str(ctx.session_uuid),
+                question_id="default",
+                question_version=1,
+                generation_version=1,
+                is_provisional=False,
+                status="completed",
+                provider=provider_name,
+                model_id=resolved_model or "unknown",
+                context_fingerprint=ctx.context_fingerprint,
+                answer_text=answer,
+            )
         except Exception as usage_err:
             logger.debug(f"Failed to record token usage in /answer: {usage_err}")
         try:
@@ -434,9 +480,10 @@ async def generate_answer(
 @router.post("/answer/stream", dependencies=[Depends(rate_limit(max_requests=120, window_seconds=60, key_prefix="stream"))])
 async def generate_answer_stream(
     payload: AnswerRequest,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    ctx = await _prepare_answer_context(payload, db)
+    ctx = await _prepare_answer_context(payload, db, current_user=current_user)
     # Screenshots keep the JSON contract (the client parses it); everything else streams plain text.
     use_headline = bool(payload.headline) and ctx.mode != "screenshot"
     sys_prompt = ctx.system_prompt(output="json" if ctx.mode == "screenshot" else "text", headline=use_headline)
@@ -539,12 +586,22 @@ async def generate_answer_stream(
                             u_id = get_user_id()
                             t_id = get_trace_id()
                             elapsed_ms = max(1, int((_time.perf_counter() - stream_t0) * 1000))
+                            from app.services.response_validator import ResponseValidator, AnswerProvenanceService
+                            from app.core.telemetry import metrics_registry
+
+                            val_res = ResponseValidator.check_unsupported_first_person_claims(answer, ctx.allow_first_person_claims)
+                            if not val_res["valid"]:
+                                metrics_registry.incr("answers.claim_guard_flagged")
+                            metrics_registry.incr("answers.stream_completed")
+                            metrics_registry.observe("answers.stream_latency_ms", float(elapsed_ms))
+
+                            provider_name = "gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai")
                             token_record = AITokenUsage(
                                 user_id=str(u_id) if u_id else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
                                 session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
                                 endpoint="/api/answer/stream",
                                 model=resolved_model or "unknown",
-                                provider="gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai"),
+                                provider=provider_name,
                                 prompt_tokens=p_tok,
                                 completion_tokens=c_tok,
                                 total_tokens=p_tok + c_tok,
@@ -554,6 +611,20 @@ async def generate_answer_stream(
                                 generation_id=gen_id,
                             )
                             db_session.add(token_record)
+                            await AnswerProvenanceService.persist_generation(
+                                db=db_session,
+                                generation_id=gen_id,
+                                session_id=str(ctx.session_uuid),
+                                question_id="default",
+                                question_version=1,
+                                generation_version=1,
+                                is_provisional=False,
+                                status="completed",
+                                provider=provider_name,
+                                model_id=resolved_model or "unknown",
+                                context_fingerprint=ctx.context_fingerprint,
+                                answer_text=answer,
+                            )
                             await db_session.commit()
                     except Exception as t_err:
                         logger.debug(f"Failed to record token usage in stream: {t_err}")
@@ -599,15 +670,10 @@ async def generate_answer_stream(
 @router.get("/sessions/{session_id}/answers", response_model=List[AnswerResponse])
 async def list_session_answers(
     session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    session_repo = SessionRepository(db)
-    session = await session_repo.get_by_id(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found"
-        )
+    await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     
     repo = QARepository(db)
     qas = await repo.list_by_session(session_id)
@@ -623,7 +689,10 @@ class ScoreResumeRequest(BaseModel):
     transcript: Optional[str] = None
 
 @router.post("/answers/transcript")
-async def score_resume_transcript(payload: ScoreResumeRequest):
+async def score_resume_transcript(
+    payload: ScoreResumeRequest,
+    current_user: User = Depends(get_current_user),
+):
     resume_text = payload.resume_content or ""
     jd_text = payload.jd_content or ""
     role = payload.role or "Software Engineer"

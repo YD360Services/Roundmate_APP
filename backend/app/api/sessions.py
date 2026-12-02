@@ -251,6 +251,23 @@ async def _transition_session_lifecycle(
     updated = await repo.update(session_id, **kwargs)
     await db.commit()
     await db.refresh(updated)
+    if target_status in ("completed", "ended"):
+        try:
+            from app.core.job_queue import job_queue
+            await job_queue.enqueue(
+                "session_summary",
+                {"session_id": str(session_id)},
+                idempotency_key=f"summary:{session_id}",
+                tenant_id=str(current_user.id),
+            )
+            await job_queue.enqueue(
+                "usage_reconciliation",
+                {"user_id": str(current_user.id)},
+                idempotency_key=f"reconcile:{session_id}",
+                tenant_id=str(current_user.id),
+            )
+        except Exception:
+            pass
     return updated
 
 

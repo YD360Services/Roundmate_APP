@@ -37,7 +37,14 @@ jobs:
 
       - name: Lint Check (ruff)
         run: |
-          ruff check backend/app --select E9,F63,F7,F82
+          ruff check backend/app --select E9,F63,F7,F82,F841
+
+      - name: Migration Baseline Check (alembic)
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./ci-mig.db
+        run: |
+          alembic upgrade head
 
       - name: Dependency Security Scan (pip-audit)
         run: |

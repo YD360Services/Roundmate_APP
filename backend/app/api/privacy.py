@@ -28,19 +28,35 @@ def _consent_key(user_id: str) -> str:
 async def get_privacy_consent(
     principal: PrincipalContext = Depends(get_principal_context),
 ):
-    raw = await redis_cache.get_cached_item(_consent_key(str(principal.user_id)))
+    uid = str(principal.user_id)
+    raw = await redis_cache.get_cached_item(_consent_key(uid))
     if raw:
         try:
             data = json.loads(raw)
             return {
-                "user_id": str(principal.user_id),
+                "user_id": uid,
                 "opt_in_consent": bool(data.get("opt_in_consent", False)),
                 "withdrawn": bool(data.get("withdrawn", False)),
             }
         except Exception:
             pass
+    # Durable DB fallback if cache was evicted (Task 32)
+    try:
+        from app.db import database
+        from app.db.models import CandidateProfile
+        from sqlalchemy import select
+        if database.SessionLocal is not None:
+            async with database.SessionLocal() as db:
+                prof = (await db.execute(select(CandidateProfile).where(CandidateProfile.user_id == uid))).scalar_one_or_none()
+                if prof:
+                    opted_in = prof.verification_status == "consented"
+                    withdrawn = prof.verification_status == "withdrawn"
+                    await redis_cache.set_cached_item(_consent_key(uid), json.dumps({"opt_in_consent": opted_in, "withdrawn": withdrawn}), expire_seconds=31536000)
+                    return {"user_id": uid, "opt_in_consent": opted_in, "withdrawn": withdrawn}
+    except Exception:
+        pass
     return {
-        "user_id": str(principal.user_id),
+        "user_id": uid,
         "opt_in_consent": False,
         "withdrawn": False,
     }
@@ -57,6 +73,30 @@ async def update_privacy_consent(
         "withdrawn": bool(payload.withdrawn),
     }
     await redis_cache.set_cached_item(_consent_key(uid), json.dumps(state), expire_seconds=31536000)
+
+    # Persist consent state durably in PostgreSQL CandidateProfile (Task 32)
+    try:
+        from app.db import database
+        from app.db.models import CandidateProfile
+        from sqlalchemy import select
+        from datetime import datetime
+        if database.SessionLocal is not None:
+            async with database.SessionLocal() as db:
+                prof = (await db.execute(select(CandidateProfile).where(CandidateProfile.user_id == uid))).scalar_one_or_none()
+                new_status = "withdrawn" if state["withdrawn"] else ("consented" if state["opt_in_consent"] else "declined")
+                if prof:
+                    prof.verification_status = new_status
+                    prof.updated_at = datetime.utcnow()
+                else:
+                    db.add(CandidateProfile(
+                        user_id=uid,
+                        tenant_id=principal.tenant_id,
+                        verification_status=new_status,
+                        updated_at=datetime.utcnow(),
+                    ))
+                await db.commit()
+    except Exception:
+        pass
 
     deletion_job_id = None
     if payload.withdrawn:

@@ -59,6 +59,7 @@ GOLDEN_CORPUS: List[Dict[str, Any]] = [
 
 def evaluate_golden_corpus() -> Dict[str, Any]:
     passed = 0
+    tp = fp = fn = 0
     failures = []
     for case in GOLDEN_CORPUS:
         res = correct_transcript_with_confidence(
@@ -70,14 +71,27 @@ def evaluate_golden_corpus() -> Dict[str, Any]:
             res["corrected_text"] == case["expected"]
             and res["abstained"] == case["should_abstain"]
         )
+        should_correct = not case["should_abstain"]
+        did_correct = not res["abstained"]
+        if should_correct and did_correct:
+            tp += 1
+        elif not should_correct and did_correct:
+            fp += 1
+        elif should_correct and not did_correct:
+            fn += 1
+
         if ok:
             passed += 1
         else:
             failures.append({"id": case["id"], "got": res, "expected": case["expected"]})
 
+    precision = tp / (tp + fp) if (tp + fp) else 1.0
+    recall = tp / (tp + fn) if (tp + fn) else 1.0
     return {
         "total": len(GOLDEN_CORPUS),
         "passed": passed,
         "accuracy": passed / len(GOLDEN_CORPUS) if GOLDEN_CORPUS else 1.0,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
         "failures": failures,
     }

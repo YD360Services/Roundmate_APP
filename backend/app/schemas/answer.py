@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel
+from pydantic import BaseModel
 import uuid
 from datetime import datetime
 from typing import Optional, List, Any
@@ -12,6 +12,7 @@ class AnswerRequest(BaseModel):
     resume_content: Optional[str] = None
     knowledge_content: Optional[str] = None
     model: Optional[str] = None
+    generation_id: Optional[str] = None
     # Stream only: start the answer with a "Q: <clean question>" line (web app headline). Off for the desktop app.
     headline: bool = False
 

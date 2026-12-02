@@ -37,6 +37,16 @@ async def upload_resume(
         file_name=payload.file_name,
         parsed_content=payload.parsed_content
     )
+    try:
+        from app.core.job_queue import job_queue
+        await job_queue.enqueue(
+            "document_ingestion",
+            {"user_id": str(current_user.id), "source_type": "resume", "source_id": str(resume.id), "content": payload.parsed_content},
+            idempotency_key=f"ingest:resume:{resume.id}",
+            tenant_id=str(current_user.id),
+        )
+    except Exception:
+        pass
     return resume
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
@@ -99,8 +109,15 @@ async def upload_resume_file(
 
     try:
         from app.cache.redis import redis_cache
+        from app.core.job_queue import job_queue
         if resume and resume.id:
             await redis_cache.set_resume(str(resume.id), parsed_content)
+            await job_queue.enqueue(
+                "document_ingestion",
+                {"user_id": str(current_user.id), "source_type": "resume", "source_id": str(resume.id), "content": parsed_content},
+                idempotency_key=f"ingest:resume:{resume.id}",
+                tenant_id=str(current_user.id),
+            )
     except Exception as cache_err:
         logger.warning(f"Failed to cache uploaded resume: {cache_err}")
 

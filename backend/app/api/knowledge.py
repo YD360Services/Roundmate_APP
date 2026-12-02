@@ -29,8 +29,16 @@ async def create_knowledge(
 
     try:
         from app.cache.redis import redis_cache
+        from app.core.job_queue import job_queue
         if doc and doc.id:
             await redis_cache.set_cached_item(f"knowledge:{doc.id}", payload.content)
+            if payload.document_type != "prompt":
+                await job_queue.enqueue(
+                    "document_ingestion",
+                    {"user_id": str(current_user.id), "source_type": "knowledge", "source_id": str(doc.id), "content": payload.content},
+                    idempotency_key=f"ingest:knowledge:{doc.id}",
+                    tenant_id=str(current_user.id),
+                )
     except Exception as cache_err:
         import logging
         logger = logging.getLogger("roundmate.knowledge")
@@ -115,6 +123,7 @@ async def upload_knowledge_file(
 
     try:
         from app.cache.redis import redis_cache
+        from app.core.job_queue import job_queue
         if doc and doc.id:
             doc_json = json.dumps({
                 "name": file_name,
@@ -122,6 +131,13 @@ async def upload_knowledge_file(
                 "content": parsed_content
             })
             await redis_cache.set_cached_item(f"knowledge:{doc.id}", doc_json)
+            if document_type != "prompt":
+                await job_queue.enqueue(
+                    "document_ingestion",
+                    {"user_id": str(current_user.id), "source_type": "knowledge", "source_id": str(doc.id), "content": parsed_content},
+                    idempotency_key=f"ingest:knowledge:{doc.id}",
+                    tenant_id=str(current_user.id),
+                )
     except Exception as cache_err:
         import logging
         logger = logging.getLogger("roundmate.knowledge")

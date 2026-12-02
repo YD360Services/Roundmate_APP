@@ -15,6 +15,8 @@ services:
         value: 3.12.0
       - key: ENVIRONMENT
         value: production
+      - key: JWT_SECRET
+        sync: false
       - key: DATABASE_URL
         fromDatabase:
           name: roundmate-db
@@ -42,12 +44,14 @@ services:
     region: oregon
     plan: starter
     buildCommand: "pip install -r backend/requirements.txt"
-    startCommand: "cd backend && python -c 'import asyncio; from app.cache.redis import redis_cache; from app.core.job_queue import job_queue; async def run(): await redis_cache.connect(); await job_queue.start_workers(); await asyncio.Event().wait(); asyncio.run(run())'"
+    startCommand: "cd backend && python worker.py"
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
       - key: ENVIRONMENT
         value: production
+      - key: JWT_SECRET
+        sync: false
       - key: DATABASE_URL
         fromDatabase:
           name: roundmate-db

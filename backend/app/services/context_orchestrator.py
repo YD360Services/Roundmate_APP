@@ -424,8 +424,23 @@ class ContextOrchestrator:
             }
 
         if any(t in q_lower for t in experience_triggers):
-            # Verify if any relevant keyword appears in verified candidate evidence
-            has_evidence = bool(candidate_projects_text and len(candidate_projects_text.strip()) > 20)
+            # Verify that at least one domain/technical keyword from the question appears in candidate evidence
+            stopwords = {
+                "have", "you", "tell", "about", "time", "your", "project", "did", "implement",
+                "experience", "built", "with", "that", "this", "what", "when", "where", "how",
+                "the", "and", "for", "from", "into", "using", "work", "worked", "ever", "any",
+            }
+            q_terms = [
+                w.strip("?.,!:;'\"()")
+                for w in q_lower.split()
+                if len(w.strip("?.,!:;'\"()")) >= 3 and w.strip("?.,!:;'\"()") not in stopwords
+            ]
+            cand_lower = (candidate_projects_text or "").lower()
+            has_evidence = bool(
+                cand_lower.strip()
+                and len(cand_lower.strip()) > 20
+                and (not q_terms or any(term in cand_lower for term in q_terms))
+            )
             if has_evidence:
                 return {
                     "mode": "practical_experience",

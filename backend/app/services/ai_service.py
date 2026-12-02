@@ -207,9 +207,9 @@ def resolve_model_by_task(model: str = None, system_prompt: str = "") -> str:
         # Claude Fable 5.1 -> Anthropic: claude-sonnet-5-5
         if "fable" in ml or "fable-5.1" in ml or "fable-5" in ml:
             return "claude-sonnet-5-5"
-        # claude-opus-5-5 -> Anthropic: claude-haiku-5-5
+        # claude-opus-5-5 -> Anthropic: claude-opus-5-5
         if "opus" in ml or "opus-5" in ml or "opus-5-5" in ml:
-            return "claude-haiku-5-5"
+            return "claude-opus-5-5"
         if "sonnet" in ml or "3.7" in ml:
             return "claude-sonnet-5-5"
         if "claude" in ml or "haiku" in ml or "3.5" in ml:

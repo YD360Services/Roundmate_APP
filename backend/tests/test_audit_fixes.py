@@ -55,9 +55,166 @@ class TestAuditFixes(unittest.TestCase):
             ("GET", "/api/knowledge"),
             ("GET", "/api/job-descriptions"),
             ("POST", "/api/v1/ws/ticket?session_id=test-sess"),
+            ("POST", "/api/answer"),
+            ("POST", "/api/answer/stream"),
+            ("POST", "/api/answers/transcript"),
         ]:
-            resp = self.client.request(method, path)
+            resp = self.client.request(method, path, json={} if method == "POST" and "ticket" not in path else None)
             self.assertEqual(resp.status_code, 401, f"{method} {path} returned {resp.status_code}")
+
+    def test_answer_request_accepts_generation_id(self):
+        from app.schemas.answer import AnswerRequest
+        req = AnswerRequest(question="What is Redis?", generation_id="gen-abc-123")
+        self.assertEqual(req.generation_id, "gen-abc-123")
+
+    def test_coalesce_events_and_gap_marker(self):
+        from app.api.websockets import COALESCE_EVENTS
+        from app.services.deepgram_service import ASRReconnectManager
+        self.assertIn("transcript.partial", COALESCE_EVENTS)
+        self.assertIn("question.preview", COALESCE_EVENTS)
+        gap = ASRReconnectManager.create_gap_marker("deepgram", reason="timeout")
+        self.assertEqual(gap.gap_reason, "timeout")
+
+    def test_conversation_state_update_populates_entities(self):
+        from app.services.context_orchestrator import context_orchestrator
+
+        async def _check():
+            sid = "test-conv-state-entities"
+            await context_orchestrator.update_conversation_state(
+                sid,
+                active_topic="system_design",
+                entities=["Redis", "Kafka"],
+                summary_text="Discussed caching",
+            )
+            state = await context_orchestrator.get_conversation_state(sid)
+            self.assertIn("Redis", state["entities"])
+            self.assertEqual(state["active_topic"], "system_design")
+
+        asyncio.run(_check())
+
+    def test_answerability_rejects_unrelated_resume(self):
+        from app.services.context_orchestrator import context_orchestrator
+        pastry_resume = "Experienced pastry chef specializing in croissants, sourdough, and French baking."
+        res = context_orchestrator.classify_answerability_mode(
+            "Have you built Kubernetes operators in production?",
+            candidate_projects_text=pastry_resume,
+        )
+        self.assertFalse(res["allow_first_person_claims"])
+        k8s_resume = "Built Kubernetes operators and Helm charts for multi-cluster production workloads."
+        res_ok = context_orchestrator.classify_answerability_mode(
+            "Have you built Kubernetes operators in production?",
+            candidate_projects_text=k8s_resume,
+        )
+        self.assertTrue(res_ok["allow_first_person_claims"])
+
+    def test_parallel_retrieval_preserves_fast_results_on_timeout(self):
+        from app.services.rag_service import ParallelRetrievalOrchestrator
+
+        async def fast():
+            return ["fast-chunk"]
+
+        async def slow():
+            await asyncio.sleep(0.5)
+            return ["slow-chunk"]
+
+        async def _check():
+            res = await ParallelRetrievalOrchestrator.gather_with_deadline({"fast": fast(), "slow": slow()}, timeout_s=0.05)
+            self.assertEqual(res["fast"]["status"], "ok")
+            self.assertEqual(res["fast"]["data"], ["fast-chunk"])
+            self.assertEqual(res["slow"]["status"], "timeout")
+
+        asyncio.run(_check())
+
+    def test_opus_maps_to_opus_not_haiku(self):
+        from app.services.ai_service import resolve_model_by_task
+        self.assertEqual(resolve_model_by_task("Opus 5.5"), "claude-opus-5-5")
+        self.assertEqual(resolve_model_by_task("claude-opus-5-5"), "claude-opus-5-5")
+
+    def test_cross_tenant_session_isolation_403(self):
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from app.core.deps import verify_session_ownership
+        import uuid
+
+        owner_id = uuid.uuid4()
+        attacker_id = uuid.uuid4()
+        sess_id = uuid.uuid4()
+
+        fake_session = SimpleNamespace(id=sess_id, user_id=owner_id, status="active")
+        fake_db = AsyncMock()
+        fake_db.get = AsyncMock(return_value=fake_session)
+        attacker = SimpleNamespace(id=attacker_id, email="attacker@example.com")
+
+        async def _check():
+            with self.assertRaises(HTTPException) as ctx:
+                await verify_session_ownership(sess_id, attacker, fake_db, allow_anonymous_legacy=False)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+        asyncio.run(_check())
+
+    def test_v1_sessions_requires_auth_contract(self):
+        resp = self.client.get("/api/v1/sessions")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_ws_contract_envelope_schema(self):
+        from app.schemas.websocket_events import WSStandardEnvelope, AnswerRequestEvent
+        env = WSStandardEnvelope(event="transcript.final", session_id="s-1", sequence=1)
+        self.assertEqual(env.protocol_version, 1)
+        req = AnswerRequestEvent(session_id="s-1", question="Explain CAP theorem")
+        self.assertEqual(req.event, "answer.request")
+
+    def test_security_injection_payload_rejected_without_auth(self):
+        resp = self.client.get("/api/sessions/' OR 1=1 --")
+        self.assertIn(resp.status_code, (401, 404, 422))
+
+    def test_prod_db_failure_does_not_fallback_to_sqlite(self):
+        from unittest.mock import patch, MagicMock
+        from app.db import database
+
+        mock_engine = MagicMock()
+        mock_engine.begin.side_effect = RuntimeError("postgres unreachable")
+
+        async def _check():
+            with patch.object(database.settings, "ENVIRONMENT", "production"), \
+                 patch.object(database.settings, "DATABASE_URL", "postgresql+asyncpg://user:pass@host/db"), \
+                 patch.object(database, "engine", mock_engine):
+                with self.assertRaises(RuntimeError):
+                    await database.verify_and_initialize_db()
+
+        asyncio.run(_check())
+
+    def test_audio_frame_validation_benchmark(self):
+        import time
+        from app.services.audio_validator import AudioFrameValidator
+
+        validator = AudioFrameValidator()
+        frame = b"\x00\x01" * 1600  # 3200 bytes PCM
+        t0 = time.perf_counter()
+        for _ in range(500):
+            res = validator.validate_frame(frame)
+            self.assertTrue(res.valid)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertLess(elapsed_ms / 500, 1.0)
+
+    def test_corpus_precision_and_recall(self):
+        from app.services.transcript_corpus import evaluate_golden_corpus
+        report = evaluate_golden_corpus()
+        self.assertEqual(report["precision"], 1.0)
+        self.assertEqual(report["recall"], 1.0)
+
+    def test_live_cancellation_race_with_custom_question_id(self):
+        from app.services.response_validator import ResponseValidator
+
+        async def _check():
+            sid = "race-custom-q"
+            qid = "q-99"
+            qv, gv = await ValkeySessionCoordinator.bump_question_version(sid, question_id=qid)
+            self.assertTrue(await ResponseValidator.validate_chunk_currency(sid, qid, qv, gv))
+            await ValkeySessionCoordinator.cancel_generation(sid, "gen-99", question_id=qid)
+            self.assertFalse(await ResponseValidator.validate_chunk_currency(sid, qid, qv, gv))
+
+        asyncio.run(_check())
 
     def test_readiness_endpoint(self):
         resp = self.client.get("/ready")

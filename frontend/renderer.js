@@ -222,6 +222,13 @@ function safeSetItem(key, value) {
   }
 }
 
+function getAuthHeaders(extra = {}) {
+  const tok = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN)
+    ? AUTH_TOKEN
+    : (safeGetItem('stealth_login_token') || safeGetItem('roundmate_token') || '');
+  return tok ? { 'Authorization': `Bearer ${tok}`, ...extra } : { ...extra };
+}
+
 let USER_ID = '856fdc6d-19b9-547e-be7b-0df7fa5b505b';
 
 function normalizeUserId(value) {
@@ -321,9 +328,8 @@ async function loadDropdowns() {
 
     // Fetch resumes list
     try {
-      const _tok = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
       const resResumes = await fetch(`${base}/api/resumes?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
-        headers: _tok ? { 'Authorization': `Bearer ${_tok}` } : {}
+        headers: getAuthHeaders()
       });
       if (resResumes.ok) {
         backendResumes = await resResumes.json();
@@ -348,7 +354,9 @@ async function loadDropdowns() {
 
     // Fetch knowledge/reference docs list
     try {
-      const resDocs = await fetch(`${base}/api/knowledge?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`);
+      const resDocs = await fetch(`${base}/api/knowledge?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
+        headers: getAuthHeaders()
+      });
       if (resDocs.ok) {
         backendDocs = await resDocs.json();
         console.log(`[Stealth] Loaded ${backendDocs.length} docs/prompts`);
@@ -645,9 +653,9 @@ async function loadRecentSessions() {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`).catch(() => null);
+    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, { headers: getAuthHeaders() }).catch(() => null);
     if (!res || !res.ok) {
-      res = await fetch(`${base}/api/sessions`).catch(() => null);
+      res = await fetch(`${base}/api/sessions`, { headers: getAuthHeaders() }).catch(() => null);
     }
     if (!res || !res.ok) throw new Error(res ? `HTTP ${res.status}` : 'Backend unreachable');
     let sessions = await res.json();
@@ -732,7 +740,7 @@ async function loadRecentSessions() {
         if (s.job_description_id) {
           try {
             const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-            const jdRes = await fetch(`${base}/api/job-descriptions/${s.job_description_id}`);
+            const jdRes = await fetch(`${base}/api/job-descriptions/${s.job_description_id}`, { headers: getAuthHeaders() });
             if (jdRes.ok) {
               const jdData = await jdRes.json();
               if (jdData && jdData.raw_text && setupJd) setupJd.value = jdData.raw_text;
@@ -762,8 +770,8 @@ async function loadRecentSessions() {
         try {
           const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
           const [tRes, aRes] = await Promise.all([
-            fetch(`${base}/api/sessions/${s.id}/transcripts`),
-            fetch(`${base}/api/sessions/${s.id}/answers`)
+            fetch(`${base}/api/sessions/${s.id}/transcripts`, { headers: getAuthHeaders() }),
+            fetch(`${base}/api/sessions/${s.id}/answers`, { headers: getAuthHeaders() })
           ]);
 
           if (!tRes.ok) throw new Error(`Transcripts: HTTP ${tRes.status}`);
@@ -925,7 +933,7 @@ async function loadRecentSessions() {
           `);
 
           const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-          const res = await fetch(`${base}/api/sessions/${s.id}`);
+          const res = await fetch(`${base}/api/sessions/${s.id}`, { headers: getAuthHeaders() });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const sessionDetail = await res.json();
 
@@ -1011,7 +1019,7 @@ async function loadRecentSessions() {
             if (overlay) overlay.remove();
             try {
               const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-              const deleteRes = await fetch(`${base}/api/sessions/${s.id}`, { method: 'DELETE' });
+              const deleteRes = await fetch(`${base}/api/sessions/${s.id}`, { method: 'DELETE', headers: getAuthHeaders() });
               if (deleteRes.ok) {
                 await loadRecentSessions();
               } else {
@@ -1153,9 +1161,8 @@ async function loadDropdowns() {
     const normUserId = normalizeUserId(USER_ID);
 
     // Fetch Resumes
-    const _tok2 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
     const resResume = await fetch(`${base}/api/resumes?user_id=${normUserId}`, {
-      headers: _tok2 ? { 'Authorization': `Bearer ${_tok2}` } : {}
+      headers: getAuthHeaders()
     });
     if (resResume.ok) {
       backendResumes = await resResume.json();
@@ -1171,7 +1178,9 @@ async function loadDropdowns() {
     }
 
     // Fetch Knowledge Documents (Filtered into Docs vs Prompts)
-    const resDocs = await fetch(`${base}/api/knowledge?user_id=${normUserId}`);
+    const resDocs = await fetch(`${base}/api/knowledge?user_id=${normUserId}`, {
+      headers: getAuthHeaders()
+    });
     if (resDocs.ok) {
       backendDocs = await resDocs.json();
       if (Array.isArray(backendDocs)) {
@@ -1215,9 +1224,9 @@ async function loadRecentSessionsForStep2() {
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
     const normUserId = normalizeUserId(USER_ID);
-    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normUserId)}`).catch(() => null);
+    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normUserId)}`, { headers: getAuthHeaders() }).catch(() => null);
     if (!res || !res.ok) {
-      res = await fetch(`${base}/api/sessions`).catch(() => null);
+      res = await fetch(`${base}/api/sessions`, { headers: getAuthHeaders() }).catch(() => null);
     }
     if (!res || !res.ok) return;
     const sessions = await res.json();
@@ -1684,9 +1693,9 @@ if (modalPromptSave && promptModal) {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
       const res = await fetch(`${base}/api/knowledge`, {
         method: 'POST',
-        headers: {
+        headers: getAuthHeaders({
           'Content-Type': 'application/json'
-        },
+        }),
         body: JSON.stringify({
           user_id: USER_ID,
           document_name: promptName,
@@ -1756,9 +1765,9 @@ async function updateResumeJdScore() {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
     const res = await fetch(`${base}/api/answers/transcript`, {
       method: 'POST',
-      headers: {
+      headers: getAuthHeaders({
         'Content-Type': 'application/json'
-      },
+      }),
       body: JSON.stringify({
         resume_content: resumeObj.parsed_content,
         jd_content: setupJd.value.trim(),
@@ -1889,6 +1898,7 @@ setupDocFile.addEventListener('change', async () => {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
     const res = await fetch(`${base}/api/knowledge/upload`, {
       method: 'POST',
+      headers: getAuthHeaders(),
       body: formData
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2556,7 +2566,7 @@ if (editUploadDocBtn && editDocFile) {
 
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/knowledge/upload`, { method: 'POST', body: formData });
+      const res = await fetch(`${base}/api/knowledge/upload`, { method: 'POST', headers: getAuthHeaders(), body: formData });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       backendDocs.push(data);
@@ -3854,6 +3864,18 @@ async function ensureAudioPipelineReady() {
     window.electronAPI.onTranscriptChunk(({ text, is_final }) => {
       handleTranscriptChunk(text, is_final);
     });
+
+    if (window.electronAPI.onUnifiedWSEvent) {
+      window.electronAPI.onUnifiedWSEvent((msg) => {
+        if (!msg) return;
+        const evt = msg.event || msg.type || '';
+        if ((evt === 'question.preview' || evt === 'predictive_preview') && msg.predicted_question) {
+          console.log(`[PredictivePreview] ${msg.predicted_question} (${msg.confidence || 0})`);
+        } else if ((evt === 'transcript.final' || evt === 'transcript.partial') && msg.text) {
+          handleTranscriptChunk(msg.text, evt === 'transcript.final');
+        }
+      });
+    }
   }
 }
 

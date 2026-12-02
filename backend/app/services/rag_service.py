@@ -373,23 +373,27 @@ class ParallelRetrievalOrchestrator:
     @staticmethod
     async def gather_with_deadline(adapters: Dict[str, Any], timeout_s: float = 0.35) -> Dict[str, Any]:
         import asyncio
-        names = list(adapters.keys())
-        coros = [adapters[name] for name in names]
-
-        async def _run_all():
-            return await asyncio.gather(*coros, return_exceptions=True)
-
+        tasks = {name: asyncio.ensure_future(coro) for name, coro in adapters.items()}
         results: Dict[str, Any] = {}
-        try:
-            raw_outputs = await asyncio.wait_for(_run_all(), timeout=timeout_s)
-            for name, out in zip(names, raw_outputs):
-                if isinstance(out, Exception):
-                    results[name] = {"status": "failed", "error": str(out), "data": None}
-                else:
-                    results[name] = {"status": "ok", "data": out}
-        except asyncio.TimeoutError:
-            for name in names:
-                results[name] = {"status": "timeout", "data": None}
+        if not tasks:
+            return results
+
+        done, pending = await asyncio.wait(tasks.values(), timeout=timeout_s)
+        task_to_name = {t: n for n, t in tasks.items()}
+
+        for t in done:
+            name = task_to_name[t]
+            try:
+                out = t.result()
+                results[name] = {"status": "ok", "data": out}
+            except Exception as exc:
+                results[name] = {"status": "failed", "error": str(exc), "data": None}
+
+        for t in pending:
+            name = task_to_name[t]
+            t.cancel()
+            results[name] = {"status": "timeout", "data": None}
+
         return results
 
 rag_service = RAGService()

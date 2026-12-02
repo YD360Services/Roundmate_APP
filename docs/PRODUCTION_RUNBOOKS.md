@@ -1,7 +1,7 @@
 # RoundMate AI — Production Runbooks & Staged Render Cutover (LLD v1.3 Items 67 & 68)
 
 ## 1. Deployment & Rollback Runbook
-- **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web), `roundmate-bg-worker` (Worker), `roundmate-valkey` (Key Value), and `roundmate-db` (PostgreSQL 16).
+- **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web), `roundmate-worker` (Worker), `roundmate-kv` (Key Value), and `roundmate-db` (PostgreSQL 16).
 - **Pre-Deploy Check:** Run `alembic upgrade head` against staging snapshot before promoting to production.
 - **Rollback Procedure:**
   1. Trigger Render Dashboard rollback to previous known-good commit SHA.
@@ -25,7 +25,7 @@
 - Confirm deletion across: (1) S3/R2 object storage, (2) `semantic_embeddings` & `source_provenance` tables, and (3) Valkey session/evidence keys.
 
 ## 6. Staged Render Cutover Checklist
-1. Provision `roundmate-db` (PostgreSQL 16 + `pgvector`) & `roundmate-valkey` in same region (`oregon`).
+1. Provision `roundmate-db` (PostgreSQL 16 + `pgvector`) & `roundmate-kv` in same region (`oregon`).
 2. Configure environment group secrets (`JWT_SECRET`, `DEEPGRAM_API_KEY`, `S3_BUCKET`, `OTEL_EXPORTER_OTLP_ENDPOINT`).
 3. Deploy Web Service & Background Worker; verify `/health` and `/api/v1` OpenAPI schema.
 4. Execute WebSocket ticket handshake, ASR audio, provisional-to-final promotion, and reconnect smoke tests before shifting 100% traffic.

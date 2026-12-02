@@ -78,10 +78,12 @@ def rate_limit(max_requests: int = 60, window_seconds: int = 60, key_prefix: str
         from app.core.context import get_user_id
         from app.cache.redis import redis_cache
 
-        client_ip = (
-            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            or (request.client.host if request.client else "unknown")
-        )
+        from app.core.config import settings
+        client_host = request.client.host if request.client else "unknown"
+        if (settings.ENVIRONMENT or "local").lower() in ("production", "staging"):
+            client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or client_host
+        else:
+            client_ip = client_host
         verified_uid = get_user_id()
         identifier = str(verified_uid) if verified_uid else client_ip
         limit_key = f"{key_prefix}:{identifier}"

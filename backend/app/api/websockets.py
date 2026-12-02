@@ -38,7 +38,9 @@ def _get_next_seq(session_id: str) -> int:
 
 COALESCE_EVENTS = {
     "transcript.interim",
+    "transcript.partial",
     "predictive_preview",
+    "question.preview",
     "pipeline_update",
     "answer.provisional.delta",
 }
@@ -555,9 +557,12 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
     if auth_header or token_param:
         raw_token = (auth_header.replace("Bearer ", "") if auth_header else token_param).strip()
         try:
-            from app.core.security import decode_token_claims
+            from app.core.security import decode_token_claims, is_token_revoked
             claims = decode_token_claims(raw_token)
             if claims:
+                if await is_token_revoked(claims.get("jti")):
+                    logger.warning(f"[WS:Auth] Rejected revoked JWT for session {session_id}")
+                    return None
                 user_id = claims.get("sub")
                 if not await _check_session_active(user_id):
                     return None
@@ -566,8 +571,8 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
             logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}: {e}")
             return None
 
-    # Allow legacy/dev clients if WS_REQUIRE_AUTH is not strictly enabled
-    if getattr(settings, "WS_REQUIRE_AUTH", False):
+    # Require credentials when WS_REQUIRE_AUTH is True or in production/staging
+    if getattr(settings, "WS_REQUIRE_AUTH", False) or getattr(settings, "ENVIRONMENT", "local").lower() in ("production", "staging"):
         logger.warning(f"[WS:Auth] Missing credentials for session {session_id}")
         return None
     if not await _check_session_active(None):
@@ -923,6 +928,13 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                 norm = DeepgramService.normalize_event(data)
                                 if not norm:
                                     continue
+                                dg_req_id = (data.get("metadata") or {}).get("request_id")
+                                dg_start = data.get("start")
+                                dg_dur = data.get("duration")
+                                if dg_req_id or dg_start is not None:
+                                    logger.debug(
+                                        f"[Deepgram] Session {session_id} req_id={dg_req_id} start={dg_start} dur={dg_dur}"
+                                    )
 
                                 # Context-aware correction with confidence abstention (Item 22)
                                 corr_res = correct_transcript_with_confidence(
@@ -1067,7 +1079,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                         "event": "asr.reconnecting",
                         "type": "status",
                         "session_id": session_id,
-                        "message": gap.text,
+                        "message": f"[ASR reconnecting: {gap.gap_reason}]",
                         "retry_delay_s": delay,
                     })
                     await asyncio.sleep(delay)
@@ -1137,6 +1149,11 @@ async def graceful_drain_websockets():
 
     for sid, q in list(_outbound_queues.items()):
         try:
+            await redis_cache.set_cached_item(
+                f"rm:drain_checkpoint:{sid}",
+                json.dumps({"seq": _session_sequences.get(sid, 0), "drained_at": time.time()}),
+                expire_seconds=300,
+            )
             if isinstance(q, PriorityOutboundQueue):
                 await q.enqueue({
                     "protocol_version": 1,

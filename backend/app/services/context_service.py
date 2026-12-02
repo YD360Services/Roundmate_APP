@@ -39,17 +39,22 @@ async def build_session_context(
         session_jd_id=session_jd_id,
     )
 
-    # 3. Retrieve Technical RAG Semantic Knowledge (strictly tenant/user-scoped)
+    # 3. Retrieve Technical RAG Semantic Knowledge via Hybrid + Deadline Retrieval (Tasks 36 & 37)
     if user_id:
         try:
-            from app.services.rag_service import rag_service
-            rag_chunks = await rag_service.retrieve_relevant_chunks(
-                db=db,
-                query=latest_question,
-                user_id=str(user_id),
-                top_k=3,
-                min_similarity=0.35
+            from app.services.rag_service import rag_service, ParallelRetrievalOrchestrator
+            rag_bundle = await ParallelRetrievalOrchestrator.gather_with_deadline(
+                {
+                    "hybrid": rag_service.retrieve_hybrid(
+                        db=db,
+                        query=latest_question,
+                        user_id=str(user_id),
+                        top_k=3,
+                    )
+                },
+                timeout_s=0.5,
             )
+            rag_chunks = (rag_bundle.get("hybrid") or {}).get("data") or []
             if rag_chunks:
                 context["rag_context"] = rag_service.format_rag_context(rag_chunks)
                 # If knowledge_context was default empty, replace/augment with RAG context
@@ -73,6 +78,10 @@ async def build_session_context(
         candidate_projects_text=context.get("resume_context", ""),
     )
     q_class = transcript_engine.classify_multi_label_question(latest_question)
+    secondary_labels = [lbl for lbl in (q_class.get("labels") or []) if lbl != q_class.get("primary_label")]
+    if secondary_labels:
+        existing_focus = context.get("reasoning_focus", "")
+        context["reasoning_focus"] = f"{existing_focus} Secondary dimensions: {', '.join(secondary_labels)}.".strip()
 
     # Check intelligence governance consent (Item 32)
     consent_granted = False
@@ -91,8 +100,8 @@ async def build_session_context(
             entities = list(dict.fromkeys((analysis.get("technologies") or []) + (analysis.get("keywords") or [])[:4]))
             await context_orchestrator.update_conversation_state(
                 str(session_id),
-                topic=q_class.get("primary_label", "general"),
-                new_entities=entities,
+                active_topic=q_class.get("primary_label", "general"),
+                entities=entities,
                 summary_text=context.get("previous_context", ""),
             )
         except Exception as cs_err:

@@ -295,7 +295,7 @@ async def execute_session_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def execute_candidate_profile_refresh(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Refreshes candidate profile/memories when consent is granted."""
+    """Refreshes candidate profile/memories in PostgreSQL when consent is granted."""
     user_id = payload.get("user_id")
     if not user_id:
         return {"status": "skipped"}
@@ -303,22 +303,45 @@ async def execute_candidate_profile_refresh(payload: Dict[str, Any]) -> Dict[str
     raw_consent = await redis_cache.get_cached_item(f"rm:privacy:consent:{user_id}")
     if not raw_consent or not json.loads(raw_consent).get("opt_in_consent", False):
         return {"status": "skipped", "reason": "no_consent"}
+    from app.db import database
+    from app.db.models import CandidateProfile
+    from sqlalchemy import select
+    from datetime import datetime
+    if database.SessionLocal is not None:
+        async with database.SessionLocal() as db:
+            prof = (await db.execute(select(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))).scalar_one_or_none()
+            if prof:
+                prof.profile_version = (prof.profile_version or 1) + 1
+                prof.updated_at = datetime.utcnow()
+            else:
+                db.add(CandidateProfile(user_id=str(user_id), verification_status="consented", updated_at=datetime.utcnow()))
+            await db.commit()
     return {"status": "refreshed", "user_id": str(user_id)}
 
 
 async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Computes aggregated token usage & cost summary for a user/session."""
+    """Computes aggregated token usage & enforces 90-day retention on ended sessions."""
     from app.db import database
-    from app.db.models import AITokenUsage
-    from sqlalchemy import func, select
+    from app.db.models import AITokenUsage, Session as SessionModel
+    from sqlalchemy import delete, func, select
+    from datetime import datetime, timedelta
     if database.SessionLocal is None:
         return {"status": "skipped"}
+    purged = 0
     async with database.SessionLocal() as db:
         stmt = select(func.count(AITokenUsage.id), func.coalesce(func.sum(AITokenUsage.total_tokens), 0))
         if payload.get("user_id"):
             stmt = stmt.where(AITokenUsage.user_id == str(payload["user_id"]))
         row = (await db.execute(stmt)).first()
-    return {"status": "reconciled", "records": int(row[0] or 0), "total_tokens": int(row[1] or 0)}
+        retention_days = int(payload.get("retention_days", 90))
+        if retention_days > 0:
+            cutoff = datetime.utcnow() - timedelta(days=retention_days)
+            del_res = await db.execute(
+                delete(SessionModel).where(SessionModel.ended_at.isnot(None), SessionModel.ended_at < cutoff)
+            )
+            purged = int(del_res.rowcount or 0)
+            await db.commit()
+    return {"status": "reconciled", "records": int(row[0] or 0), "total_tokens": int(row[1] or 0), "purged_sessions": purged}
 
 
 job_queue = JobQueueManager()
