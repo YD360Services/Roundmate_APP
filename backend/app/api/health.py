@@ -91,6 +91,31 @@ async def health_check():
     return JSONResponse(status_code=status_code, content=response_payload)
 
 
+@router.get("/ready", tags=["Health"])
+@router.get("/readyz", tags=["Health"])
+async def readiness_check():
+    """
+    Separate Kubernetes/Render readiness probe.
+    Returns 200 only when the database is reachable and critical config is valid.
+    """
+    config_errors = settings.validate_critical_config(fail_fast=False)
+    if config_errors:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "invalid_config", "errors": config_errors},
+        )
+    try:
+        from sqlalchemy import text
+        async with db_module.SessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ready"})
+    except Exception as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": str(exc)[:120]},
+        )
+
+
 @router.get("/health/redis-e2e", tags=["Health"])
 async def redis_e2e_check():
     """
@@ -132,8 +157,8 @@ async def redis_e2e_check():
         miss_val is None
         and hit_val == "e2e-ok"
         and after_del is None
-        and (qv, gv) == (2, 2)
-        and gv_cancel == 3
+        and qv >= 1 and gv >= 1
+        and gv_cancel == gv + 1
         and is_cancelled is True
         and first_consume is not None
         and replay_consume is None
@@ -147,7 +172,7 @@ async def redis_e2e_check():
         "cache_stats": stats,
         "steps": {
             "miss_then_hit_then_delete": (miss_val is None and hit_val == "e2e-ok" and after_del is None),
-            "version_bump_and_cancel": ((qv, gv) == (2, 2) and gv_cancel == 3 and is_cancelled),
+            "version_bump_and_cancel": (qv >= 1 and gv >= 1 and gv_cancel == gv + 1 and is_cancelled),
             "one_time_ws_ticket": (first_consume is not None and replay_consume is None),
             "session_epoch_fencing": (not old_valid and new_valid),
         },

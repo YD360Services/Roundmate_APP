@@ -116,8 +116,9 @@ async def verify_and_initialize_db():
             await run_schema_updates(conn)
         logger.info(f"Database tables verified/created on connection: {engine.url}")
     except Exception as e:
-        if not settings.DATABASE_URL.startswith("sqlite"):
-            logger.warning(f"Primary database connection failed: {e}. Falling back to SQLite...")
+        env = (settings.ENVIRONMENT or "local").lower()
+        if not settings.DATABASE_URL.startswith("sqlite") and env not in ("production", "staging"):
+            logger.warning(f"Primary database connection failed: {e}. Falling back to SQLite in {env} mode...")
             fallback_url = "sqlite+aiosqlite:///./roundmate.db"
             setup_database_session(fallback_url)
             async with engine.begin() as conn:
@@ -125,7 +126,7 @@ async def verify_and_initialize_db():
                 await run_schema_updates(conn)
             logger.info("SQLite fallback database initialized successfully.")
         else:
-            logger.error(f"Database initialization failed: {e}")
+            logger.error(f"Database initialization failed in {env} mode: {e}")
             raise
 
 async def get_db():

@@ -46,6 +46,8 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
     tenant_id: Optional[str] = None,
 ) -> str:
+    if not settings.JWT_SECRET:
+        raise RuntimeError("JWT_SECRET is not configured.")
     now = datetime.now(timezone.utc)
     expire = now + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode: Dict[str, Any] = {
@@ -74,7 +76,7 @@ def decode_token_claims(token: str) -> Optional[Dict[str, Any]]:
     Validates JWT signature, algorithm, expiry, issuer, and audience.
     Returns decoded claims dict on success, or None if invalid/expired.
     """
-    if not token or token.count(".") != 2:
+    if not token or token.count(".") != 2 or not settings.JWT_SECRET:
         return None
     try:
         if jose_jwt is not None:
@@ -100,10 +102,10 @@ def decode_token_claims(token: str) -> Optional[Dict[str, Any]]:
         if exp is None or float(exp) < datetime.now(timezone.utc).timestamp():
             return None
 
-        # Validate issuer/audience when present on token
-        if "iss" in claims and claims["iss"] != settings.JWT_ISSUER:
+        # Validate issuer/audience (require both to be present and match)
+        if claims.get("iss") != settings.JWT_ISSUER:
             return None
-        if "aud" in claims and claims["aud"] != settings.JWT_AUDIENCE:
+        if claims.get("aud") != settings.JWT_AUDIENCE:
             return None
 
         return claims

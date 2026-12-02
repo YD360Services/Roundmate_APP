@@ -173,7 +173,7 @@ class RedisCache:
             except Exception as e:
                 logger.debug(f"Valkey _incr error ({key}): {e}")
         current = self._local_cache.get(key)
-        new_val = (int(current) if current is not None else 1) + 1
+        new_val = (int(current) if current is not None else 0) + 1
         self._local_cache.set(key, str(new_val), ttl_seconds=ttl)
         return new_val
 
@@ -399,7 +399,7 @@ class ValkeySessionCoordinator:
         g_key = ValkeyKeyFactory.generation_version(session_id, question_id)
         q_v = await redis_cache._get(q_key)
         g_v = await redis_cache._get(g_key)
-        return (int(q_v) if q_v is not None else 1, int(g_v) if g_v is not None else 1)
+        return (int(q_v) if q_v is not None else 0, int(g_v) if g_v is not None else 0)
 
     @staticmethod
     async def bump_question_version(session_id: str, question_id: str = "default"):

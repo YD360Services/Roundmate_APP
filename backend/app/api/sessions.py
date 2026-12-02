@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional, Dict, Set
 from datetime import datetime
@@ -6,10 +6,9 @@ import uuid
 
 from app.db.database import get_db
 from app.db.models import User
-from app.core.deps import get_current_user_optional, verify_session_ownership
+from app.core.deps import get_current_user, verify_session_ownership
 from app.db.repositories import SessionRepository
 from app.schemas.session import SessionCreate, SessionUpdate, SessionResponse
-from app.core.user_utils import normalize_user_id
 
 router = APIRouter()
 
@@ -35,12 +34,23 @@ def validate_session_transition(current_status: str, target_status: str) -> bool
 @router.post("/sessions", response_model=SessionResponse)
 async def start_session(
     payload: SessionCreate,
-    user_id: Optional[str] = None,  # Mock user auth dependency in demo
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     repo = SessionRepository(db)
-    
+    if idempotency_key:
+        from app.cache.redis import redis_cache
+        idem_cache_key = f"rm:idem:session:{current_user.id}:{idempotency_key.strip()}"
+        existing_id = await redis_cache.get_cached_item(idem_cache_key)
+        if existing_id:
+            try:
+                existing_sess = await repo.get_by_id(uuid.UUID(existing_id))
+                if existing_sess:
+                    return existing_sess
+            except Exception:
+                pass
+
     session_name = payload.session_name or f"Mock Prep Session with {payload.company_name}"
     
     session = await repo.create(
@@ -49,25 +59,26 @@ async def start_session(
         role_name=payload.role_name,
         language=payload.language,
         audio_source=payload.audio_source,
-        user_id=normalized_user_id,
+        user_id=current_user.id,
         job_description_id=payload.job_description_id
     )
     await db.commit()
     await db.refresh(session)
+    if idempotency_key:
+        from app.cache.redis import redis_cache
+        await redis_cache.set_cached_item(f"rm:idem:session:{current_user.id}:{idempotency_key.strip()}", str(session.id), expire_seconds=86400)
     return session
 
 @router.get("/sessions", response_model=List[SessionResponse])
 async def list_sessions(
-    user_id: Optional[str] = None,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     repo = SessionRepository(db)
-    target_uuid = current_user.id if current_user else normalize_user_id(user_id)
-    if not target_uuid:
-        return []
-    sessions = await repo.list_by_user(user_id=target_uuid)
-    return sessions
+    sessions = await repo.list_by_user(user_id=current_user.id)
+    return sessions[offset:offset + limit]
 
 async def generate_session_summary_if_needed(session_id: uuid.UUID, db: AsyncSession, repo: SessionRepository) -> Optional[str]:
     import logging
@@ -156,15 +167,11 @@ Please format the summary with the following clear markdown structure:
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
 async def get_session(
     session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     repo = SessionRepository(db)
-    session = await repo.get_by_id(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found"
-        )
+    session = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     # If summary is missing, attempt to generate it dynamically
     if not session.summary:
         generated_summary = await generate_session_summary_if_needed(session_id, db, repo)
@@ -175,12 +182,11 @@ async def get_session(
 @router.post("/sessions/{session_id}/generate-summary", response_model=SessionResponse)
 async def trigger_generate_summary(
     session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     repo = SessionRepository(db)
-    session = await repo.get_by_id(session_id)
-    if not session:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    session = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     generated_summary = await generate_session_summary_if_needed(session_id, db, repo)
     if generated_summary:
         session.summary = generated_summary
@@ -190,11 +196,11 @@ async def trigger_generate_summary(
 async def update_session(
     session_id: uuid.UUID,
     payload: SessionUpdate,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     repo = SessionRepository(db)
-    existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=True)
+    existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     update_data = payload.dict(exclude_unset=True)
 
     if "status" in update_data and update_data["status"]:
@@ -227,11 +233,11 @@ async def update_session(
 async def _transition_session_lifecycle(
     session_id: uuid.UUID,
     target_status: str,
-    current_user: Optional[User],
+    current_user: User,
     db: AsyncSession,
 ):
     repo = SessionRepository(db)
-    existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=True)
+    existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     if existing.status == target_status:
         return existing  # Idempotent duplicate request
     if not validate_session_transition(existing.status, target_status):
@@ -251,7 +257,7 @@ async def _transition_session_lifecycle(
 @router.post("/sessions/{session_id}/pause", response_model=SessionResponse)
 async def pause_session(
     session_id: uuid.UUID,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition_session_lifecycle(session_id, "paused", current_user, db)
@@ -260,7 +266,7 @@ async def pause_session(
 @router.post("/sessions/{session_id}/resume", response_model=SessionResponse)
 async def resume_session(
     session_id: uuid.UUID,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition_session_lifecycle(session_id, "active", current_user, db)
@@ -269,7 +275,7 @@ async def resume_session(
 @router.post("/sessions/{session_id}/end", response_model=SessionResponse)
 async def end_session(
     session_id: uuid.UUID,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition_session_lifecycle(session_id, "ended", current_user, db)
@@ -277,8 +283,10 @@ async def end_session(
 @router.delete("/sessions/{session_id}")
 async def delete_session(
     session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     repo = SessionRepository(db)
     deleted = await repo.delete(session_id)
     if not deleted:

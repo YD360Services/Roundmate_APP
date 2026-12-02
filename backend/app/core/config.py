@@ -80,7 +80,11 @@ class Settings(BaseSettings):
         # Check OS environment variables first
         env = os.environ
         if not self.JWT_SECRET:
-            self.JWT_SECRET = env.get("JWT_SECRET") or env.get("SECRET_KEY") or "roundmate-jwt-secret-secure-key-2026-production"
+            env_jwt = env.get("JWT_SECRET") or env.get("SECRET_KEY")
+            if env_jwt:
+                self.JWT_SECRET = env_jwt
+            elif (self.ENVIRONMENT or "local").lower() in ("local", "test"):
+                self.JWT_SECRET = "roundmate-local-dev-secret-do-not-use-in-prod"
         if not self.GEMINI_API_KEY:
             self.GEMINI_API_KEY = env.get("GEMINI_API_KEY") or env.get("GEMINI_KEY") or env.get("GOOGLE_API_KEY") or ""
         if not self.DEEPGRAM_API_KEY:

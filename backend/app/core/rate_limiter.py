@@ -74,13 +74,34 @@ def rate_limit(max_requests: int = 60, window_seconds: int = 60, key_prefix: str
         @router.post("/stream", dependencies=[Depends(rate_limit(max_requests=20, window_seconds=60))])
     """
     async def dependency(request: Request, response: Response):
-        # Prefer authenticated user ID, fallback to client IP
-        client_ip = request.client.host if request.client else "unknown"
-        auth_header = request.headers.get("authorization", "")
-        identifier = auth_header[-16:] if len(auth_header) >= 16 else client_ip
-        
+        # Use verified user_id from ContextVar when available, else client IP (never raw Authorization header!)
+        from app.core.context import get_user_id
+        from app.cache.redis import redis_cache
+
+        client_ip = (
+            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            or (request.client.host if request.client else "unknown")
+        )
+        verified_uid = get_user_id()
+        identifier = str(verified_uid) if verified_uid else client_ip
         limit_key = f"{key_prefix}:{identifier}"
-        allowed, remaining, reset_sec = rate_limiter.check(limit_key, max_requests, window_seconds)
+
+        allowed = True
+        remaining = max_requests - 1
+        reset_sec = window_seconds
+
+        if redis_cache._redis_available and redis_cache._client:
+            try:
+                rkey = f"rm:ratelimit:{limit_key}:{int(time.time() // window_seconds)}"
+                cnt = await redis_cache._client.incr(rkey)
+                if cnt == 1:
+                    await redis_cache._client.expire(rkey, window_seconds)
+                allowed = cnt <= max_requests
+                remaining = max(0, max_requests - cnt)
+            except Exception:
+                allowed, remaining, reset_sec = rate_limiter.check(limit_key, max_requests, window_seconds)
+        else:
+            allowed, remaining, reset_sec = rate_limiter.check(limit_key, max_requests, window_seconds)
 
         response.headers["X-RateLimit-Limit"] = str(max_requests)
         response.headers["X-RateLimit-Remaining"] = str(remaining)

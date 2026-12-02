@@ -267,22 +267,36 @@ async def _prepare_answer_context(
         ]
         if any(t in q_clean for t in intro_triggers):
             stored_introduction = resume_obj.introduction
-            logger.info("Found stored introduction for question: " + latest_question)
+            logger.info(f"Found stored introduction for question chars={len(latest_question)}")
 
     # 7. User message: data only, no instructions
     if stored_introduction:
         mode = "introduction"
         context_message = build_introduction_message(stored_introduction)
     else:
+        q_class = context.get("question_classification") or {}
+        if mode == "general" and q_class.get("primary_label") in ("behavioral", "system_design", "coding"):
+            mode = q_class["primary_label"]
+        resolved_q = context.get("resolved_question") or latest_question
+        bounded_transcript = raw_transcript[-1200:] if raw_transcript else ""
+        if payload.session_id and context.get("source_manifest"):
+            try:
+                await redis_cache.set_cached_item(
+                    f"rm:manifest:{payload.session_id}",
+                    json.dumps(context["source_manifest"]),
+                    expire_seconds=3600,
+                )
+            except Exception:
+                pass
         history = _format_client_qa_history(getattr(payload, "qa_history", None)) or context.get("previous_context", "")
         context_message = build_context_message(
-            question=latest_question,
+            question=resolved_q,
             role_info=context.get("role_info", ""),
             jd_context=context.get("jd_context", ""),
             resume_context=context.get("resume_context", ""),
             knowledge_context=context.get("knowledge_context", ""),
             history=history,
-            transcript=raw_transcript,
+            transcript=bounded_transcript,
         )
 
     return _AnswerContext(
@@ -296,7 +310,7 @@ async def _prepare_answer_context(
     )
 
 
-@router.post("/answer", response_model=AnswerResponse)
+@router.post("/answer", response_model=AnswerResponse, dependencies=[Depends(rate_limit(max_requests=120, window_seconds=60, key_prefix="answer"))])
 async def generate_answer(
     payload: AnswerRequest,
     db: AsyncSession = Depends(get_db)
@@ -319,12 +333,16 @@ async def generate_answer(
     )
 
     # Call LLM
+    import time as _time
+    t_start = _time.perf_counter()
+    resolved_model = resolve_model_by_task(payload.model, sys_prompt)
     raw_response = await call_gemini(
         prompt=ctx.context_message,
         system_prompt=sys_prompt,
         response_json=True,
         model=payload.model,
     )
+    elapsed_ms = max(1, int((_time.perf_counter() - t_start) * 1000))
 
     # Parse response
     question = ctx.latest_question
@@ -360,6 +378,29 @@ async def generate_answer(
             answer=answer,
             source_type=payload.source_type,
         )
+        try:
+            from app.db.models import AITokenUsage
+            from app.core.context import get_trace_id, get_user_id
+            p_tok = max(1, (len(sys_prompt) + len(ctx.context_message)) // 4)
+            c_tok = max(1, len(answer) // 4)
+            m_low = (resolved_model or "gemini").lower()
+            cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
+            db.add(AITokenUsage(
+                user_id=str(get_user_id()) if get_user_id() else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
+                session_id=str(ctx.session_uuid),
+                endpoint="/api/answer",
+                model=resolved_model or "unknown",
+                provider="gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai"),
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=p_tok + c_tok,
+                estimated_cost_usd=round(cost, 6),
+                duration_ms=elapsed_ms,
+                trace_id=get_trace_id(),
+                generation_id=getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}",
+            ))
+        except Exception as usage_err:
+            logger.debug(f"Failed to record token usage in /answer: {usage_err}")
         try:
             cached_session = await redis_cache.get_session_state(str(payload.session_id))
             if cached_session:
@@ -416,6 +457,9 @@ async def generate_answer_stream(
     )
 
     async def stream_generator():
+        import time as _time
+        stream_t0 = _time.perf_counter()
+        gen_id = getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}"
         accumulated_chunks = []
         async for chunk in stream_llm(
             prompt=ctx.context_message,
@@ -487,23 +531,30 @@ async def generate_answer_stream(
 
                         from app.db.models import AITokenUsage
                         from app.core.context import get_trace_id, get_user_id
-                        u_id = get_user_id()
-                        t_id = get_trace_id()
-                        token_record = AITokenUsage(
-                            user_id=str(u_id) if u_id else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
-                            session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
-                            endpoint="/api/answer/stream",
-                            model=resolved_model or "unknown",
-                            provider="gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai"),
-                            prompt_tokens=p_tok,
-                            completion_tokens=c_tok,
-                            total_tokens=p_tok + c_tok,
-                            estimated_cost_usd=round(cost, 6),
-                            duration_ms=0,
-                            trace_id=t_id
-                        )
-                        db_session.add(token_record)
-                        await db_session.commit()
+                        from sqlalchemy import select
+                        existing_usage = (
+                            await db_session.execute(select(AITokenUsage).where(AITokenUsage.generation_id == gen_id))
+                        ).scalar_one_or_none()
+                        if existing_usage is None:
+                            u_id = get_user_id()
+                            t_id = get_trace_id()
+                            elapsed_ms = max(1, int((_time.perf_counter() - stream_t0) * 1000))
+                            token_record = AITokenUsage(
+                                user_id=str(u_id) if u_id else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
+                                session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
+                                endpoint="/api/answer/stream",
+                                model=resolved_model or "unknown",
+                                provider="gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai"),
+                                prompt_tokens=p_tok,
+                                completion_tokens=c_tok,
+                                total_tokens=p_tok + c_tok,
+                                estimated_cost_usd=round(cost, 6),
+                                duration_ms=elapsed_ms,
+                                trace_id=t_id,
+                                generation_id=gen_id,
+                            )
+                            db_session.add(token_record)
+                            await db_session.commit()
                     except Exception as t_err:
                         logger.debug(f"Failed to record token usage in stream: {t_err}")
                     try:
@@ -756,7 +807,7 @@ async def prewarm_question_context(
                     })
                     await redis_cache.set_session_state(payload.session_id, cached_session)
 
-                logger.info(f"Pre-warm complete for session {payload.session_id}: '{payload.partial_question[:60]}...'")
+                logger.info(f"Pre-warm complete for session {payload.session_id}: chars={len(payload.partial_question)}")
             except Exception as e:
                 logger.warning(f"Pre-warm background task failed: {e}")
 

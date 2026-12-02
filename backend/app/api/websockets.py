@@ -15,6 +15,7 @@ from app.cache.redis import redis_cache, ValkeySessionCoordinator
 from app.services.transcript_intelligence import transcript_engine
 from app.services.context_orchestrator import context_orchestrator
 from app.services.prompt_builder import prompt_builder
+from app.db import database as db_module
 from app.db.database import get_db
 
 router = APIRouter()
@@ -120,6 +121,11 @@ async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebS
         except Exception as e:
             logger.debug(f"[WS:Send] Fallback send error: {e}")
 
+
+async def _send_ws_event(client_ws: Optional[WebSocket], session_id: str, payload: dict):
+    """Convenience wrapper forwarding (client_ws, session_id, payload) to send_ws_event."""
+    await send_ws_event(session_id, payload, client_ws=client_ws)
+
 async def stream_answer_over_websocket(
     session_id: str,
     question: str,
@@ -150,14 +156,31 @@ async def stream_answer_over_websocket(
 
     try:
         from app.db.database import SessionLocal
+        from app.db.repositories import SessionRepository
         from app.services.context_service import build_session_context
+        from app.services.prompt_builder import (
+            build_system_prompt,
+            build_context_message,
+            resolve_mode,
+            session_type_from_name,
+        )
         from app.services.ai_service import stream_llm
 
         async with SessionLocal() as db_session:
             sid = uuid.UUID(session_id) if len(session_id) == 36 else None
-            ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session)
-            sys_prompt = ctx_dict.get("sys_prompt") or ""
-            context_prompt = ctx_dict.get("context_prompt") or question
+            sess_obj = await SessionRepository(db_session).get_by_id(sid) if sid else None
+            ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session, session=sess_obj)
+            mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
+            sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False)
+            context_prompt = build_context_message(
+                question=ctx_dict.get("resolved_question") or question,
+                role_info=ctx_dict.get("role_info", ""),
+                jd_context=ctx_dict.get("jd_context", ""),
+                resume_context=ctx_dict.get("resume_context", ""),
+                knowledge_context=ctx_dict.get("knowledge_context", ""),
+                history=ctx_dict.get("previous_context", ""),
+                transcript="",
+            )
             resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
 
         # Emit started event (provisional vs final)
@@ -440,7 +463,7 @@ async def _process_pipeline(session_id: str, transcript_text: str, client_ws: We
         
         # Send live state updates back to browser socket client
         try:
-            await client_ws.send_json({
+            await _send_ws_event(client_ws, session_id, {
                 "type": "pipeline_update",
                 "state": analysis["state"],
                 "prediction": analysis["prediction"],
@@ -489,21 +512,42 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
     - One-time Valkey ticket verification (?ticket=...)
     Returns principal context dict on success, or None if rejected.
     """
-    ticket = client_ws.query_params.get("ticket")
-    if ticket:
-        ticket_data = await ValkeySessionCoordinator.consume_ws_ticket(ticket, expected_session_id=session_id)
-        if not ticket_data:
-            logger.warning(f"[WS:Auth] Invalid or expired ticket for session {session_id}")
-            return None
-        return ticket_data
-
-    # Origin check in production/staging when Origin header is present
+    # Origin check in production/staging when Origin header is present (applies to tickets & JWTs)
     origin = client_ws.headers.get("origin")
     if origin and getattr(settings, "ENVIRONMENT", "local") in ("production", "staging"):
         allowed_origins = settings.get_cors_origins()
         if "*" not in allowed_origins and origin not in allowed_origins:
             logger.warning(f"[WS:Auth] Rejected disallowed Origin '{origin}' for session {session_id}")
             return None
+
+    async def _check_session_active(uid: Optional[str]) -> bool:
+        try:
+            sid_uuid = uuid.UUID(session_id)
+            async with db_module.SessionLocal() as db:
+                from app.db.models import Session as SessionModel
+                sess = await db.get(SessionModel, sid_uuid)
+                if sess:
+                    if (sess.status or "").lower() in ("ended", "completed"):
+                        logger.warning(f"[WS:Auth] Rejected handshake for ended session {session_id}")
+                        return False
+                    if uid and sess.user_id and str(sess.user_id) != str(uid):
+                        logger.warning(f"[WS:Auth] Ownership mismatch for session {session_id} and user {uid}")
+                        return False
+        except ValueError:
+            pass
+        except Exception as db_err:
+            logger.debug(f"[WS:Auth] Session check skipped: {db_err}")
+        return True
+
+    ticket = client_ws.query_params.get("ticket")
+    if ticket:
+        ticket_data = await ValkeySessionCoordinator.consume_ws_ticket(ticket, expected_session_id=session_id)
+        if not ticket_data:
+            logger.warning(f"[WS:Auth] Invalid or expired ticket for session {session_id}")
+            return None
+        if not await _check_session_active(ticket_data.get("user_id")):
+            return None
+        return ticket_data
 
     # Fallback: allow authenticated bearer token or local dev compatibility
     auth_header = client_ws.headers.get("authorization")
@@ -514,7 +558,10 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
             from app.core.security import decode_token_claims
             claims = decode_token_claims(raw_token)
             if claims:
-                return {"user_id": claims.get("sub"), "session_id": session_id}
+                user_id = claims.get("sub")
+                if not await _check_session_active(user_id):
+                    return None
+                return {"user_id": user_id, "session_id": session_id}
         except Exception as e:
             logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}: {e}")
             return None
@@ -522,6 +569,8 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
     # Allow legacy/dev clients if WS_REQUIRE_AUTH is not strictly enabled
     if getattr(settings, "WS_REQUIRE_AUTH", False):
         logger.warning(f"[WS:Auth] Missing credentials for session {session_id}")
+        return None
+    if not await _check_session_active(None):
         return None
     return {"user_id": None, "session_id": session_id}
 
@@ -584,7 +633,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
         headers = {
             "Authorization": f"Bearer {settings.SPEECHMATICS_API_KEY}"
         }
-        await client_ws.send_json({"type": "status", "message": "Connecting to Speechmatics"})
+        await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Connecting to Speechmatics"})
         try:
             async with websockets.connect(
                 sm_url,
@@ -607,7 +656,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                     }
                 }
                 await sm_ws.send(json.dumps(start_msg))
-                await client_ws.send_json({"type": "status", "message": "Listening"})
+                await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})
                 
                 async def browser_to_speechmatics():
                     try:
@@ -644,26 +693,30 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                 continue
                             transcript = correct_transcript(transcript, software)
 
-                        # Predictive Question Engine: Live speculation on interim speech tokens
-                        if not bool(data.get("is_final")) and len(transcript.split()) >= 3:
-                            try:
-                                from app.services.predictive_engine import predictive_engine
-                                pred = predictive_engine.predict_from_interim(transcript)
-                                if pred.get("predicted") and pred.get("confidence", 0) >= 0.50:
-                                    await client_ws.send_json({
-                                        "type": "predictive_preview",
-                                        "predicted_question": pred["question"],
-                                        "confidence": pred["confidence"],
-                                        "category": pred["category"],
-                                        "intent": pred["intent"]
-                                    })
-                            except Exception as pred_err:
-                                logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
-
                             is_final = (msg_type == "AddTranscript")
                             # In Speechmatics, AddTranscript is always a complete finalized segment
                             speech_final = is_final
-                            logger.info(f"[Speechmatics] Session {session_id} - Transcript: '{transcript}', is_final={is_final}")
+
+                            # Predictive Question Engine: Live speculation on interim speech tokens
+                            if not is_final and len(transcript.split()) >= 3:
+                                try:
+                                    from app.services.predictive_engine import predictive_engine
+                                    pred = predictive_engine.predict_from_interim(transcript)
+                                    if pred.get("predicted") and pred.get("confidence", 0) >= 0.50:
+                                        await _send_ws_event(client_ws, session_id, {
+                                            "protocol_version": 1,
+                                            "event": "question.preview",
+                                            "type": "predictive_preview",
+                                            "session_id": session_id,
+                                            "predicted_question": pred["question"],
+                                            "confidence": pred["confidence"],
+                                            "category": pred["category"],
+                                            "intent": pred["intent"]
+                                        })
+                                except Exception as pred_err:
+                                    logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
+
+                            logger.info(f"[Speechmatics] Session {session_id} - chars={len(transcript)}, is_final={is_final}")
 
                             if is_final:
                                 current = await redis_cache.get_transcript(session_id) or ""
@@ -678,8 +731,11 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
 
                                 asyncio.create_task(run_background_pipeline(session_id, updated, client_ws, actual_pause))
 
-                            await client_ws.send_json({
+                            await _send_ws_event(client_ws, session_id, {
+                                "protocol_version": 1,
+                                "event": "transcript.final" if is_final else "transcript.partial",
                                 "type": "transcript",
+                                "session_id": session_id,
                                 "text": transcript,
                                 "is_final": is_final,
                                 "speech_final": speech_final,
@@ -689,296 +745,340 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                 return
         except Exception as sm_err:
             logger.error(f"Speechmatics connection failed: {sm_err}. Falling back to Deepgram...")
-            await client_ws.send_json({"type": "status", "message": "Speechmatics failed, falling back to Deepgram"})
+            await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Speechmatics failed, falling back to Deepgram"})
 
+    reconnect_mgr = ASRReconnectManager(max_retries=3)
     try:
-        async with websockets.connect(
-            dg_url,
-            additional_headers=DeepgramService.get_auth_headers(),
-            max_size=10_000_000,
-        ) as dg_ws:
-            logger.info(f"Connected to Deepgram WebSocket for session {session_id} successfully.")
-            await client_ws.send_json({"type": "status", "message": "Listening"})
+        while True:
+            try:
+                async with websockets.connect(
+                    dg_url,
+                    additional_headers=DeepgramService.get_auth_headers(),
+                    max_size=10_000_000,
+                ) as dg_ws:
+                    reconnect_mgr.reset()
+                    logger.info(f"Connected to Deepgram WebSocket for session {session_id} successfully.")
+                    await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})
 
-            async def browser_to_deepgram():
-                audio_validator = AudioFrameValidator()
-                try:
-                    while True:
-                        msg = await client_ws.receive()
-                        if "bytes" in msg and msg["bytes"]:
-                            val_res = audio_validator.validate_frame(msg["bytes"])
-                            if not val_res.valid:
-                                logger.debug(f"[AudioValidator] Dropping invalid frame in {session_id}: {val_res.reason}")
-                                continue
-                            await dg_ws.send(msg["bytes"])
-                        elif "text" in msg and msg["text"]:
+                    async def browser_to_deepgram():
+                        audio_validator = AudioFrameValidator()
+                        try:
+                            while True:
+                                msg = await client_ws.receive()
+                                if "bytes" in msg and msg["bytes"]:
+                                    val_res = audio_validator.validate_frame(msg["bytes"])
+                                    if not val_res.valid:
+                                        logger.debug(f"[AudioValidator] Dropping invalid frame in {session_id}: {val_res.reason}")
+                                        continue
+                                    await dg_ws.send(msg["bytes"])
+                                elif "text" in msg and msg["text"]:
+                                    try:
+                                        data = json.loads(msg["text"])
+                                        if isinstance(data, dict):
+                                            evt_name = data.get("event") or data.get("type") or data.get("action", "")
+
+                                            # 1. Answer Request over WebSocket (Unified Gateway)
+                                            if evt_name in ("answer.request", "request_answer"):
+                                                question_text = data.get("question") or ""
+                                                model_req = data.get("model")
+                                                q_id = data.get("question_id") or "default"
+                                                pred_id = data.get("prediction_id") or str(uuid.uuid4())
+                                                ans_id = data.get("answer_id") or str(uuid.uuid4())
+                                                _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
+                                                _generation_versions[session_id] = curr_ver
+
+                                                # Cancel any previously running answer generation for this session
+                                                if session_id in _active_generation_tasks:
+                                                    old_gen = _active_generation_tasks.pop(session_id, None)
+                                                    if old_gen and not old_gen.done():
+                                                        old_gen.cancel()
+
+                                                gen_task = asyncio.create_task(
+                                                    stream_answer_over_websocket(
+                                                        session_id=session_id,
+                                                        question=question_text,
+                                                        model=model_req,
+                                                        client_ws=client_ws,
+                                                        prediction_id=pred_id,
+                                                        version=curr_ver,
+                                                        source_type=data.get("source_type", "transcript"),
+                                                        answer_id=ans_id,
+                                                        question_id=q_id,
+                                                    )
+                                                )
+                                                _active_generation_tasks[session_id] = gen_task
+                                                await _send_ws_event(client_ws, session_id, {
+                                                    "protocol_version": "2.0",
+                                                    "event_id": str(uuid.uuid4()),
+                                                    "event": "ack",
+                                                    "reply_to": "answer.request",
+                                                    "status": "started",
+                                                    "answer_id": ans_id,
+                                                    "prediction_id": pred_id,
+                                                    "generation_version": curr_ver
+                                                })
+
+                                            # 2. Prediction / Answer Cancellation (LLD v1.3 generation.cancel)
+                                            elif evt_name in ("generation.cancel", "prediction.cancel", "answer.cancel", "cancel", "abort", "cancel_stream"):
+                                                cancel_q_id = data.get("question_id") or "default"
+                                                curr_ver = await ValkeySessionCoordinator.cancel_generation(session_id, data.get("generation_id"), question_id=cancel_q_id)
+                                                _generation_versions[session_id] = curr_ver
+                                                if session_id in _active_generation_tasks:
+                                                    old_gen = _active_generation_tasks.pop(session_id, None)
+                                                    if old_gen and not old_gen.done():
+                                                        old_gen.cancel()
+                                                if session_id in _active_analysis_tasks:
+                                                    old_task = _active_analysis_tasks.pop(session_id, None)
+                                                    if old_task and not old_task.done():
+                                                        old_task.cancel()
+                                                await send_ws_event(session_id, {
+                                                    "protocol_version": 1,
+                                                    "event": "answer.provisional.cancelled",
+                                                    "session_id": session_id,
+                                                    "prediction_id": data.get("prediction_id"),
+                                                    "generation_id": data.get("generation_id"),
+                                                    "generation_version": curr_ver,
+                                                    "payload": {"reason": data.get("reason", "user_cancelled")}
+                                                }, client_ws=client_ws)
+
+                                            # 3. Heartbeat / KeepAlive (LLD v1.3 heartbeat.ping / pong)
+                                            elif evt_name in ("heartbeat.ping", "heartbeat", "ping"):
+                                                await send_ws_event(session_id, {
+                                                    "protocol_version": 1,
+                                                    "event": "heartbeat.pong",
+                                                    "session_id": session_id,
+                                                    "payload": {"timestamp": time.time()}
+                                                }, client_ws=client_ws)
+                                            elif evt_name == "KeepAlive":
+                                                await dg_ws.send(json.dumps({"type": "KeepAlive"}))
+
+                                            # 4. Session Start Acknowledgement (LLD v1.3 session.start)
+                                            elif evt_name in ("session.start", "init"):
+                                                await send_ws_event(session_id, {
+                                                    "protocol_version": 1,
+                                                    "event": "ack",
+                                                    "reply_to": "session.start",
+                                                    "session_id": session_id,
+                                                    "payload": {"status": "ready", "session_id": session_id}
+                                                }, client_ws=client_ws)
+                                    except Exception as text_err:
+                                        logger.debug(f"Error parsing client text frame: {text_err}")
+                        except WebSocketDisconnect:
+                            pass
+                        except Exception as e:
+                            logger.debug(f"Browser connection closed or error: {e}")
+                        finally:
+                            # Browser is gone: end the Deepgram stream so deepgram_to_browser (and the gather) finish
+                            # instead of the keep-alive holding an orphaned, billed connection open.
                             try:
-                                data = json.loads(msg["text"])
-                                if isinstance(data, dict):
-                                    evt_name = data.get("event") or data.get("type") or data.get("action", "")
-
-                                    # 1. Answer Request over WebSocket (Unified Gateway)
-                                    if evt_name in ("answer.request", "request_answer"):
-                                        question_text = data.get("question") or ""
-                                        model_req = data.get("model")
-                                        q_id = data.get("question_id") or "default"
-                                        pred_id = data.get("prediction_id") or str(uuid.uuid4())
-                                        ans_id = data.get("answer_id") or str(uuid.uuid4())
-                                        _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
-                                        _generation_versions[session_id] = curr_ver
-
-                                        # Cancel any previously running answer generation for this session
-                                        if session_id in _active_generation_tasks:
-                                            old_gen = _active_generation_tasks.pop(session_id, None)
-                                            if old_gen and not old_gen.done():
-                                                old_gen.cancel()
-
-                                        gen_task = asyncio.create_task(
-                                            stream_answer_over_websocket(
-                                                session_id=session_id,
-                                                question=question_text,
-                                                model=model_req,
-                                                client_ws=client_ws,
-                                                prediction_id=pred_id,
-                                                version=curr_ver,
-                                                source_type=data.get("source_type", "transcript"),
-                                                answer_id=ans_id,
-                                                question_id=q_id,
-                                            )
-                                        )
-                                        _active_generation_tasks[session_id] = gen_task
-                                        await client_ws.send_json({
-                                            "protocol_version": "2.0",
-                                            "event_id": str(uuid.uuid4()),
-                                            "event": "ack",
-                                            "reply_to": "answer.request",
-                                            "status": "started",
-                                            "answer_id": ans_id,
-                                            "prediction_id": pred_id,
-                                            "generation_version": curr_ver
-                                        })
-
-                                    # 2. Prediction / Answer Cancellation (LLD v1.3 generation.cancel)
-                                    elif evt_name in ("generation.cancel", "prediction.cancel", "answer.cancel", "cancel", "abort", "cancel_stream"):
-                                        curr_ver = await ValkeySessionCoordinator.cancel_generation(session_id, data.get("generation_id"))
-                                        _generation_versions[session_id] = curr_ver
-                                        if session_id in _active_generation_tasks:
-                                            old_gen = _active_generation_tasks.pop(session_id, None)
-                                            if old_gen and not old_gen.done():
-                                                old_gen.cancel()
-                                        if session_id in _active_analysis_tasks:
-                                            old_task = _active_analysis_tasks.pop(session_id, None)
-                                            if old_task and not old_task.done():
-                                                old_task.cancel()
-                                        await send_ws_event(session_id, {
-                                            "protocol_version": 1,
-                                            "event": "answer.provisional.cancelled",
-                                            "session_id": session_id,
-                                            "prediction_id": data.get("prediction_id"),
-                                            "generation_id": data.get("generation_id"),
-                                            "generation_version": curr_ver,
-                                            "payload": {"reason": data.get("reason", "user_cancelled")}
-                                        }, client_ws=client_ws)
-
-                                    # 3. Heartbeat / KeepAlive (LLD v1.3 heartbeat.ping / pong)
-                                    elif evt_name in ("heartbeat.ping", "heartbeat", "ping"):
-                                        await send_ws_event(session_id, {
-                                            "protocol_version": 1,
-                                            "event": "heartbeat.pong",
-                                            "session_id": session_id,
-                                            "payload": {"timestamp": time.time()}
-                                        }, client_ws=client_ws)
-                                    elif evt_name == "KeepAlive":
-                                        await dg_ws.send(json.dumps({"type": "KeepAlive"}))
-
-                                    # 4. Session Start Acknowledgement (LLD v1.3 session.start)
-                                    elif evt_name in ("session.start", "init"):
-                                        await send_ws_event(session_id, {
-                                            "protocol_version": 1,
-                                            "event": "ack",
-                                            "reply_to": "session.start",
-                                            "session_id": session_id,
-                                            "payload": {"status": "ready", "session_id": session_id}
-                                        }, client_ws=client_ws)
-                            except Exception as text_err:
-                                logger.debug(f"Error parsing client text frame: {text_err}")
-                except WebSocketDisconnect:
-                    pass
-                except Exception as e:
-                    logger.debug(f"Browser connection closed or error: {e}")
-                finally:
-                    # Browser is gone: end the Deepgram stream so deepgram_to_browser (and the gather) finish
-                    # instead of the keep-alive holding an orphaned, billed connection open.
-                    try:
-                        await dg_ws.send(json.dumps({"type": "CloseStream"}))
-                        await dg_ws.close()
-                    except Exception:
-                        pass
-
-            async def deepgram_to_browser():
-                # Track the accumulated text for the current utterance to avoid Redis duplication
-                current_utterance_parts: list = []
-
-                async for raw in dg_ws:
-                    try:
-                        data = json.loads(raw)
-                    except Exception:
-                        continue
-
-                    try:
-                        # Handle case where payload is a list or contains a list of events
-                        if not isinstance(data, dict):
-                            if isinstance(data, list) and data and isinstance(data[0], dict):
-                                data = data[0]
-                            else:
-                                continue
-
-                        msg_type = data.get("type")
-
-                        # Handle Deepgram UtteranceEnd event (fired when utterance_end_ms silence detected)
-                        # This is the most reliable "speaker stopped talking" signal
-                        if msg_type == "UtteranceEnd":
-                            logger.debug(f"[Deepgram] Session {session_id} - UtteranceEnd event received")
-                            try:
-                                await client_ws.send_json({
-                                    "type": "utterance_end",
-                                })
+                                await dg_ws.send(json.dumps({"type": "CloseStream"}))
+                                await dg_ws.close()
                             except Exception:
                                 pass
-                            continue
 
-                        # Ignore non-transcript Deepgram lifecycle and VAD events
-                        # (e.g. SpeechStarted has channel: [0, 0] which is a list of channel indices, not a channel dict)
-                        if msg_type in ("SpeechStarted", "Metadata", "CloseStream", "Flushed"):
-                            logger.debug(f"[Deepgram] Session {session_id} - {msg_type} event received")
-                            continue
+                    async def deepgram_to_browser():
+                        # Track the accumulated text for the current utterance to avoid Redis duplication
+                        current_utterance_parts: list = []
+                        seq_counter = 0
+                        last_preview_ts = 0.0
+                        last_preview_q = ""
 
-                        norm = DeepgramService.normalize_event(data)
-                        if not norm:
-                            continue
-
-                        # Context-aware correction with confidence abstention (Item 22)
-                        corr_res = correct_transcript_with_confidence(
-                            norm.raw_text,
-                            software,
-                            asr_confidence=norm.confidence,
-                        )
-                        transcript = corr_res["corrected_text"]
-
-                        # Persist immutable raw transcript segment asynchronously on final segments (Item 21)
-                        if norm.is_final:
-                            async def _persist_segment(raw_t: str, corr_t: str, conf: float, s_final: bool, proc_ver: str):
-                                try:
-                                    from app.db.database import SessionLocal
-                                    from app.db.models import TranscriptSegment
-                                    if SessionLocal is None:
-                                        return
-                                    async with SessionLocal() as db:
-                                        db.add(TranscriptSegment(
-                                            session_id=session_id,
-                                            raw_text=raw_t,
-                                            corrected_text=corr_t,
-                                            confidence=conf,
-                                            is_final=True,
-                                            speech_final=s_final,
-                                            processor_version=proc_ver,
-                                        ))
-                                        await db.commit()
-                                except Exception as seg_err:
-                                    logger.debug(f"[TranscriptSegment] Persist skipped: {seg_err}")
-                            asyncio.create_task(_persist_segment(
-                                norm.raw_text, transcript, norm.confidence, norm.speech_final, corr_res["processor_version"]
-                            ))
-
-                        # Predictive Question Engine: Live speculation on interim speech tokens
-                        if not bool(data.get("is_final")) and len(transcript.split()) >= 3:
+                        async for raw in dg_ws:
                             try:
-                                from app.services.predictive_engine import predictive_engine
-                                pred = predictive_engine.predict_from_interim(transcript)
-                                if pred.get("predicted") and pred.get("confidence", 0) >= 0.50:
-                                    await client_ws.send_json({
-                                        "type": "predictive_preview",
-                                        "predicted_question": pred["question"],
-                                        "confidence": pred["confidence"],
-                                        "category": pred["category"],
-                                        "intent": pred["intent"]
-                                    })
-                            except Exception as pred_err:
-                                logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
+                                data = json.loads(raw)
+                            except Exception:
+                                continue
 
-                        # Properly distinguish the two Deepgram finality signals:
-                        # is_final: This segment/endpoint is finalized (can happen multiple times per sentence)
-                        # speech_final: The speaker has actually stopped talking (true end of turn)
-                        dg_is_final = bool(data.get("is_final"))
-                        dg_speech_final = bool(data.get("speech_final"))
-                        # Combined: treat as "final" for display purposes only if segment is finalized
-                        is_final = dg_is_final
-                        # speech_final is the definitive "speaker done" signal
-                        speech_final = dg_speech_final
+                            try:
+                                # Handle case where payload is a list or contains a list of events
+                                if not isinstance(data, dict):
+                                    if isinstance(data, list) and data and isinstance(data[0], dict):
+                                        data = data[0]
+                                    else:
+                                        continue
 
-                        logger.info(
-                            f"[Deepgram] Session {session_id} - chars={len(transcript)}, "
-                            f"is_final={dg_is_final}, speech_final={dg_speech_final}"
-                        )
+                                msg_type = data.get("type")
 
-                        # Accumulate utterance parts for Redis (only finalized segments)
-                        if dg_is_final:
-                            current_utterance_parts.append(transcript)
+                                # Handle Deepgram UtteranceEnd event (fired when utterance_end_ms silence detected)
+                                # This is the most reliable "speaker stopped talking" signal
+                                if msg_type == "UtteranceEnd":
+                                    logger.debug(f"[Deepgram] Session {session_id} - UtteranceEnd event received")
+                                    try:
+                                        await _send_ws_event(client_ws, session_id, {
+                                            "protocol_version": 1,
+                                            "event": "asr.utterance_end",
+                                            "type": "utterance_end",
+                                            "session_id": session_id,
+                                        })
+                                    except Exception:
+                                        pass
+                                    continue
 
-                        # Only commit to Redis when the speaker truly stops talking (speech_final)
-                        # This prevents the same sentence being appended 3-4 times
-                        if dg_speech_final and current_utterance_parts:
-                            # Join all finalized segments that formed this utterance
-                            complete_utterance = " ".join(current_utterance_parts).strip()
-                            current = await redis_cache.get_transcript(session_id) or ""
-                            updated = f"{current} {complete_utterance}".strip()
-                            await redis_cache.set_transcript(session_id, updated)
-                            current_utterance_parts.clear()
+                                # Ignore non-transcript Deepgram lifecycle and VAD events
+                                # (e.g. SpeechStarted has channel: [0, 0] which is a list of channel indices, not a channel dict)
+                                if msg_type in ("SpeechStarted", "Metadata", "CloseStream", "Flushed"):
+                                    logger.debug(f"[Deepgram] Session {session_id} - {msg_type} event received")
+                                    continue
 
-                            # Compute real pause duration from inter-transcript gap
-                            now_ts = time.time()
-                            last_ts = _last_transcript_time.get(session_id, now_ts)
-                            actual_pause = now_ts - last_ts
-                            _last_transcript_time[session_id] = now_ts
+                                norm = DeepgramService.normalize_event(data)
+                                if not norm:
+                                    continue
 
-                            # Run pipeline on the CURRENT utterance so prediction and intent reflect this question
-                            asyncio.create_task(run_background_pipeline(session_id, complete_utterance, client_ws, actual_pause))
-                        elif dg_is_final and not dg_speech_final:
-                            # For non-speech_final is_final segments, still update timestamp
-                            _last_transcript_time[session_id] = time.time()
+                                # Context-aware correction with confidence abstention (Item 22)
+                                corr_res = correct_transcript_with_confidence(
+                                    norm.raw_text,
+                                    software,
+                                    asr_confidence=norm.confidence,
+                                )
+                                transcript = corr_res["corrected_text"]
 
-                        await client_ws.send_json({
-                            "type": "transcript",
-                            "text": transcript,
-                            "is_final": is_final,
-                            "speech_final": speech_final,
-                        })
-                    except Exception as frame_err:
-                        logger.warning(f"[Deepgram] Session {session_id} - error processing message: {frame_err}")
-                        continue
+                                # Persist immutable raw transcript segment asynchronously on final segments (Item 21)
+                                seq_counter += 1
+                                current_seq = seq_counter
+                                if norm.is_final:
+                                    async def _persist_segment(raw_t: str, corr_t: str, conf: float, s_final: bool, proc_ver: str, seq_num: int):
+                                        try:
+                                            from app.db.database import SessionLocal
+                                            from app.db.models import TranscriptSegment
+                                            if SessionLocal is None:
+                                                return
+                                            async with SessionLocal() as db:
+                                                db.add(TranscriptSegment(
+                                                    session_id=session_id,
+                                                    tenant_id=str(principal.get("user_id")) if principal and principal.get("user_id") else None,
+                                                    sequence=seq_num,
+                                                    raw_text=raw_t,
+                                                    corrected_text=corr_t,
+                                                    confidence=conf,
+                                                    is_final=True,
+                                                    speech_final=s_final,
+                                                    processor_version=proc_ver,
+                                                ))
+                                                await db.commit()
+                                        except Exception as seg_err:
+                                            logger.warning(f"[TranscriptSegment] Persist failed for session {session_id}: {seg_err}")
+                                    asyncio.create_task(_persist_segment(
+                                        norm.raw_text, transcript, norm.confidence, norm.speech_final, corr_res["processor_version"], current_seq
+                                    ))
 
-            async def deepgram_keepalive():
-                # Deepgram closes the stream (NET-0001) after ~10s without data. The browser only sends
-                # audio while its MediaRecorder runs and never sends KeepAlive, so cover silent gaps here.
-                while True:
-                    await asyncio.sleep(5)
-                    await dg_ws.send(json.dumps({"type": "KeepAlive"}))
+                                # Predictive Question Engine: Debounced live speculation on interim speech tokens (Item 24)
+                                if not bool(data.get("is_final")) and len(transcript.split()) >= 3:
+                                    now_preview = time.time()
+                                    if (now_preview - last_preview_ts) >= 0.6:
+                                        try:
+                                            from app.services.predictive_engine import predictive_engine
+                                            pred = predictive_engine.predict_from_interim(transcript)
+                                            if pred.get("predicted") and pred.get("confidence", 0) >= 0.50 and pred["question"] != last_preview_q:
+                                                last_preview_ts = now_preview
+                                                last_preview_q = pred["question"]
+                                                await _send_ws_event(client_ws, session_id, {
+                                                    "protocol_version": 1,
+                                                    "event": "question.preview",
+                                                    "type": "predictive_preview",
+                                                    "session_id": session_id,
+                                                    "predicted_question": pred["question"],
+                                                    "confidence": pred["confidence"],
+                                                    "category": pred["category"],
+                                                    "intent": pred["intent"]
+                                                })
+                                        except Exception as pred_err:
+                                            logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
 
-            keepalive_task = asyncio.create_task(deepgram_keepalive())
-            try:
-                await asyncio.gather(browser_to_deepgram(), deepgram_to_browser())
-            finally:
-                keepalive_task.cancel()
+                                # Properly distinguish the two Deepgram finality signals:
+                                # is_final: This segment/endpoint is finalized (can happen multiple times per sentence)
+                                # speech_final: The speaker has actually stopped talking (true end of turn)
+                                dg_is_final = bool(data.get("is_final"))
+                                dg_speech_final = bool(data.get("speech_final"))
+                                # Combined: treat as "final" for display purposes only if segment is finalized
+                                is_final = dg_is_final
+                                # speech_final is the definitive "speaker done" signal
+                                speech_final = dg_speech_final
 
-    except WebSocketDisconnect:
-        logger.info(f"WebSocket client disconnected for session {session_id} cleanly.")
-    except Exception as exc:
-        logger.error(f"Deepgram proxy failed: {exc}")
-        try:
-            await client_ws.send_json({"type": "status", "message": f"Deepgram error: {str(exc)}"})
-            await client_ws.close()
-        except Exception:
-            pass
+                                logger.info(
+                                    f"[Deepgram] Session {session_id} - chars={len(transcript)}, "
+                                    f"is_final={dg_is_final}, speech_final={dg_speech_final}"
+                                )
+
+                                # Accumulate utterance parts for Redis (only finalized segments)
+                                if dg_is_final:
+                                    current_utterance_parts.append(transcript)
+
+                                # Only commit to Redis when the speaker truly stops talking (speech_final)
+                                # This prevents the same sentence being appended 3-4 times
+                                if dg_speech_final and current_utterance_parts:
+                                    # Join all finalized segments that formed this utterance
+                                    complete_utterance = " ".join(current_utterance_parts).strip()
+                                    current = await redis_cache.get_transcript(session_id) or ""
+                                    updated = f"{current} {complete_utterance}".strip()
+                                    await redis_cache.set_transcript(session_id, updated)
+                                    current_utterance_parts.clear()
+
+                                    # Compute real pause duration from inter-transcript gap
+                                    now_ts = time.time()
+                                    last_ts = _last_transcript_time.get(session_id, now_ts)
+                                    actual_pause = now_ts - last_ts
+                                    _last_transcript_time[session_id] = now_ts
+
+                                    # Run pipeline on the CURRENT utterance so prediction and intent reflect this question
+                                    asyncio.create_task(run_background_pipeline(session_id, complete_utterance, client_ws, actual_pause))
+                                elif dg_is_final and not dg_speech_final:
+                                    # For non-speech_final is_final segments, still update timestamp
+                                    _last_transcript_time[session_id] = time.time()
+
+                                await _send_ws_event(client_ws, session_id, {
+                                    "protocol_version": 1,
+                                    "event": "transcript.final" if is_final else "transcript.partial",
+                                    "type": "transcript",
+                                    "session_id": session_id,
+                                    "sequence": current_seq,
+                                    "text": transcript,
+                                    "is_final": is_final,
+                                    "speech_final": speech_final,
+                                })
+                            except Exception as frame_err:
+                                logger.warning(f"[Deepgram] Session {session_id} - error processing message: {frame_err}")
+                                continue
+
+                    async def deepgram_keepalive():
+                        # Deepgram closes the stream (NET-0001) after ~10s without data. The browser only sends
+                        # audio while its MediaRecorder runs and never sends KeepAlive, so cover silent gaps here.
+                        while True:
+                            await asyncio.sleep(5)
+                            await dg_ws.send(json.dumps({"type": "KeepAlive"}))
+
+                    keepalive_task = asyncio.create_task(deepgram_keepalive())
+                    try:
+                        await asyncio.gather(browser_to_deepgram(), deepgram_to_browser())
+                        break
+                    finally:
+                        keepalive_task.cancel()
+
+            except WebSocketDisconnect:
+                logger.info(f"WebSocket client disconnected for session {session_id} cleanly.")
+                break
+            except Exception as exc:
+                reconnect_mgr.record_disconnect()
+                if reconnect_mgr.can_retry():
+                    delay = reconnect_mgr.next_backoff_seconds()
+                    gap = reconnect_mgr.create_gap_marker("deepgram", reason=str(exc)[:120])
+                    logger.warning(f"Deepgram disconnected for {session_id}; reconnecting in {delay}s: {exc}")
+                    await _send_ws_event(client_ws, session_id, {
+                        "protocol_version": 1,
+                        "event": "asr.reconnecting",
+                        "type": "status",
+                        "session_id": session_id,
+                        "message": gap.text,
+                        "retry_delay_s": delay,
+                    })
+                    await asyncio.sleep(delay)
+                    continue
+                logger.error(f"Deepgram proxy failed after retries: {exc}")
+                try:
+                    await _send_ws_event(client_ws, session_id, {"type": "status", "message": f"Deepgram error: {str(exc)}"})
+                    await client_ws.close()
+                except Exception:
+                    pass
+                break
     finally:
         writer_task.cancel()
         _outbound_queues.pop(session_id, None)
@@ -1006,8 +1106,21 @@ async def session_deepgram_ws(client_ws: WebSocket, session_id: str):
 
 
 @router.post("/api/v1/ws/ticket")
-async def issue_websocket_ticket(session_id: str, current_user=Depends(__import__("app.core.deps", fromlist=["get_current_user"]).get_current_user)):
+async def issue_websocket_ticket(
+    session_id: str,
+    current_user=Depends(__import__("app.core.deps", fromlist=["get_current_user"]).get_current_user),
+    db=Depends(db_module.get_db),
+):
     """Issues a short-lived, single-use WebSocket handshake ticket (Item 15)."""
+    try:
+        sid_uuid = uuid.UUID(session_id)
+        from app.core.deps import verify_session_ownership
+        sess = await verify_session_ownership(sid_uuid, current_user, db, allow_anonymous_legacy=False)
+        if (sess.status or "").lower() in ("ended", "completed"):
+            from fastapi import HTTPException, status as http_status
+            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Cannot issue ticket for an ended session.")
+    except ValueError:
+        pass
     ticket = await ValkeySessionCoordinator.issue_ws_ticket(session_id=session_id, user_id=str(current_user.id), ttl_seconds=60)
     return {"ticket": ticket, "expires_in": 60}
 

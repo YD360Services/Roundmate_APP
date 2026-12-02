@@ -1,5 +1,5 @@
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 import uuid
@@ -18,22 +18,22 @@ except ImportError:
     docx = None
 
 from app.db.database import get_db
+from app.db.models import Resume, User
 from app.db.repositories import ResumeRepository
 from app.schemas.resume import ResumeCreate, ResumeResponse
-from app.core.user_utils import normalize_user_id
+from app.core.deps import get_current_user, _is_admin_email
 
 router = APIRouter()
 
 @router.post("/resumes", response_model=ResumeResponse)
 async def upload_resume(
     payload: ResumeCreate,
-    user_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     repo = ResumeRepository(db)
     resume = await repo.create(
-        user_id=normalized_user_id,
+        user_id=current_user.id,
         file_name=payload.file_name,
         parsed_content=payload.parsed_content
     )
@@ -60,10 +60,9 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
 @router.post("/resumes/upload", response_model=ResumeResponse)
 async def upload_resume_file(
     file: UploadFile = File(...),
-    user_id: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     file_bytes = await file.read()
     file_name = file.filename or "resume.pdf"
     
@@ -93,7 +92,7 @@ async def upload_resume_file(
 
     repo = ResumeRepository(db)
     resume = await repo.create(
-        user_id=normalized_user_id,
+        user_id=current_user.id,
         file_name=file_name,
         parsed_content=parsed_content
     )
@@ -109,22 +108,28 @@ async def upload_resume_file(
 
 @router.get("/resumes", response_model=List[ResumeResponse])
 async def list_resumes(
-    user_id: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     repo = ResumeRepository(db)
-    resumes = await repo.list_by_user(user_id=normalized_user_id)
-    return resumes
+    resumes = await repo.list_by_user(user_id=current_user.id)
+    return resumes[offset:offset + limit]
 
 @router.patch("/resumes/{resume_id}/activate", response_model=ResumeResponse)
 async def activate_resume(
     resume_id: uuid.UUID,
-    user_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    existing = await db.get(Resume, resume_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
+    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
     repo = ResumeRepository(db)
-    resume = await repo.activate(user_id=user_id, resume_id=resume_id)
+    resume = await repo.activate(user_id=existing.user_id, resume_id=resume_id)
     if not resume:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -135,8 +140,14 @@ async def activate_resume(
 @router.delete("/resumes/{resume_id}")
 async def delete_resume(
     resume_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    existing = await db.get(Resume, resume_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
+    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
     repo = ResumeRepository(db)
     deleted = await repo.delete(resume_id)
     if not deleted:

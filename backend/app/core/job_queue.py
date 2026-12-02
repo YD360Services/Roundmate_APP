@@ -80,6 +80,7 @@ class JobQueueManager:
 
         # Persist to Valkey broker list if Redis/Valkey is active
         from app.cache.redis import redis_cache
+        pushed_to_redis = False
         if redis_cache._redis_available and redis_cache._client:
             try:
                 await redis_cache._client.rpush("rm:arq:jobs", json.dumps({
@@ -89,11 +90,14 @@ class JobQueueManager:
                     "idempotency_key": job.idempotency_key,
                     "correlation_id": job.correlation_id,
                     "tenant_id": job.tenant_id,
+                    "max_retries": job.max_retries,
                 }))
+                pushed_to_redis = True
             except Exception as e:
                 logger.debug(f"[JobQueue] Valkey push fallback to local queue: {e}")
 
-        await self._queue.put(job)
+        if not pushed_to_redis:
+            await self._queue.put(job)
         return job_id
 
     async def process_single_job(self, job: Job) -> bool:
@@ -144,11 +148,33 @@ class JobQueueManager:
         self._workers.clear()
 
     async def _worker_loop(self, worker_name: str):
+        from app.cache.redis import redis_cache
         while self._is_running:
             try:
-                job: Job = await self._queue.get()
-                await self.process_single_job(job)
-                self._queue.task_done()
+                # 1. Drain Redis/Valkey list when connected
+                if redis_cache._redis_available and redis_cache._client:
+                    raw = await redis_cache._client.lpop("rm:arq:jobs")
+                    if raw:
+                        data = json.loads(raw)
+                        job = Job(
+                            id=data["id"],
+                            job_type=data["job_type"],
+                            payload=data.get("payload", {}),
+                            idempotency_key=data.get("idempotency_key"),
+                            correlation_id=data.get("correlation_id"),
+                            tenant_id=data.get("tenant_id"),
+                            max_retries=data.get("max_retries", 3),
+                        )
+                        await self.process_single_job(job)
+                        continue
+
+                # 2. Drain in-memory queue (with short timeout so Redis is polled)
+                try:
+                    job: Job = await asyncio.wait_for(self._queue.get(), timeout=0.5)
+                    await self.process_single_job(job)
+                    self._queue.task_done()
+                except asyncio.TimeoutError:
+                    continue
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -191,6 +217,12 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 QuestionAnswer,
                 ConversationTurn,
                 AnswerGeneration,
+                Resume,
+                KnowledgeDocument,
+                JobDescription,
+                MockInterview,
+                CandidateProfile,
+                CandidateProject,
             )
             from sqlalchemy import delete, select
             import uuid as _uuid
@@ -199,8 +231,14 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 async with database.SessionLocal() as db:
                     if user_id:
                         await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.user_id == str(user_id)))
+                        await db.execute(delete(CandidateProject).where(CandidateProject.user_id == str(user_id)))
+                        await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))
                         try:
                             uid_uuid = _uuid.UUID(str(user_id))
+                            await db.execute(delete(Resume).where(Resume.user_id == uid_uuid))
+                            await db.execute(delete(KnowledgeDocument).where(KnowledgeDocument.user_id == uid_uuid))
+                            await db.execute(delete(JobDescription).where(JobDescription.user_id == uid_uuid))
+                            await db.execute(delete(MockInterview).where(MockInterview.user_id == uid_uuid))
                             sess_rows = await db.execute(select(SessionModel.id).where(SessionModel.user_id == uid_uuid))
                             sess_ids = [r[0] for r in sess_rows.all()]
                             if sess_ids:
@@ -224,5 +262,68 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"status": "deleted", "stores": deleted_stores}
 
 
+async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Indexes uploaded knowledge/resume documents into semantic RAG chunks."""
+    from app.db import database
+    from app.services.rag_service import rag_service
+    if database.SessionLocal is None:
+        return {"status": "skipped", "reason": "no_db"}
+    async with database.SessionLocal() as db:
+        count = await rag_service.index_document(
+            db=db,
+            user_id=payload.get("user_id"),
+            source_type=payload.get("source_type", "knowledge"),
+            source_id=payload.get("source_id", str(uuid.uuid4())),
+            content=payload.get("content", ""),
+        )
+        await db.commit()
+    return {"status": "indexed", "chunks": count}
+
+
+async def execute_session_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Generates and persists an end-of-session interview summary."""
+    from app.db import database
+    from app.db.repositories import SessionRepository
+    from app.api.sessions import generate_session_summary_if_needed
+    sid = payload.get("session_id")
+    if not sid or database.SessionLocal is None:
+        return {"status": "skipped"}
+    async with database.SessionLocal() as db:
+        repo = SessionRepository(db)
+        summary = await generate_session_summary_if_needed(uuid.UUID(str(sid)), db, repo)
+    return {"status": "completed", "has_summary": bool(summary)}
+
+
+async def execute_candidate_profile_refresh(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Refreshes candidate profile/memories when consent is granted."""
+    user_id = payload.get("user_id")
+    if not user_id:
+        return {"status": "skipped"}
+    from app.cache.redis import redis_cache
+    raw_consent = await redis_cache.get_cached_item(f"rm:privacy:consent:{user_id}")
+    if not raw_consent or not json.loads(raw_consent).get("opt_in_consent", False):
+        return {"status": "skipped", "reason": "no_consent"}
+    return {"status": "refreshed", "user_id": str(user_id)}
+
+
+async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Computes aggregated token usage & cost summary for a user/session."""
+    from app.db import database
+    from app.db.models import AITokenUsage
+    from sqlalchemy import func, select
+    if database.SessionLocal is None:
+        return {"status": "skipped"}
+    async with database.SessionLocal() as db:
+        stmt = select(func.count(AITokenUsage.id), func.coalesce(func.sum(AITokenUsage.total_tokens), 0))
+        if payload.get("user_id"):
+            stmt = stmt.where(AITokenUsage.user_id == str(payload["user_id"]))
+        row = (await db.execute(stmt)).first()
+    return {"status": "reconciled", "records": int(row[0] or 0), "total_tokens": int(row[1] or 0)}
+
+
 job_queue = JobQueueManager()
 job_queue.register_handler("privacy_deletion", execute_privacy_deletion)
+job_queue.register_handler("document_ingestion", execute_document_ingestion)
+job_queue.register_handler("session_summary", execute_session_summary)
+job_queue.register_handler("candidate_profile_refresh", execute_candidate_profile_refresh)
+job_queue.register_handler("usage_reconciliation", execute_usage_reconciliation)

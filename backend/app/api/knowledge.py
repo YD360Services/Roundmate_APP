@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 import uuid
 import json
 
 from app.db.database import get_db
+from app.db.models import KnowledgeDocument, User
 from app.db.repositories import KnowledgeRepository
 from app.schemas.knowledge import KnowledgeCreate, KnowledgeResponse
-from app.core.user_utils import normalize_user_id
+from app.core.deps import get_current_user, _is_admin_email
 
 router = APIRouter()
 
@@ -15,13 +16,12 @@ router = APIRouter()
 @router.post("/knowledge", response_model=KnowledgeResponse)
 async def create_knowledge(
     payload: KnowledgeCreate,
-    user_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     repo = KnowledgeRepository(db)
     doc = await repo.create(
-        user_id=normalized_user_id,
+        user_id=current_user.id,
         name=payload.document_name,
         doc_type=payload.document_type,
         content=payload.content
@@ -40,19 +40,26 @@ async def create_knowledge(
 
 @router.get("/knowledge", response_model=List[KnowledgeResponse])
 async def list_knowledge(
-    user_id: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     repo = KnowledgeRepository(db)
-    docs = await repo.list_by_user(user_id=normalized_user_id)
-    return docs
+    docs = await repo.list_by_user(user_id=current_user.id)
+    return docs[offset:offset + limit]
 
 @router.delete("/knowledge/{document_id}")
 async def delete_knowledge(
     document_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    existing = await db.get(KnowledgeDocument, document_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this document.")
     repo = KnowledgeRepository(db)
     deleted = await repo.delete(document_id)
     if not deleted:
@@ -66,10 +73,9 @@ async def delete_knowledge(
 async def upload_knowledge_file(
     file: UploadFile = File(...),
     document_type: str = Form("document"),  # "document" or "prompt"
-    user_id: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    normalized_user_id = normalize_user_id(user_id)
     file_bytes = await file.read()
     file_name = file.filename or "document.txt"
     
@@ -101,7 +107,7 @@ async def upload_knowledge_file(
 
     repo = KnowledgeRepository(db)
     doc = await repo.create(
-        user_id=normalized_user_id,
+        user_id=current_user.id,
         name=file_name,
         doc_type=document_type,
         content=parsed_content

@@ -1,5 +1,5 @@
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from typing import Optional
@@ -10,6 +10,7 @@ import time
 from app.db.database import get_db
 from app.db.repositories import UserRepository
 from app.cache.redis import redis_cache
+from app.core.security import decode_token_claims, revoke_token_jti
 
 router = APIRouter()
 logger = logging.getLogger("roundmate.auth")
@@ -207,11 +208,19 @@ class LogoutRequest(BaseModel):
 @router.post("/auth/logout")
 async def logout(
     payload: LogoutRequest,
+    authorization: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Explicitly logs out the user across all devices by clearing active session tokens.
+    Explicitly logs out the user across all devices by clearing active session tokens
+    and revoking the caller's JWT jti if a Bearer token was provided.
     """
+    if authorization:
+        parts = authorization.strip().split()
+        raw_token = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else parts[0]
+        claims = decode_token_claims(raw_token)
+        if claims and claims.get("jti"):
+            await revoke_token_jti(claims["jti"])
     user_repo = UserRepository(db)
     user = None
     if payload.user_id:
