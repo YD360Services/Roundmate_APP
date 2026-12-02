@@ -48,19 +48,26 @@ async def health_check():
         "latency_ms": db_latency_ms
     }
 
-    # 2. Cache Layer Probe
+    # 2. Cache Layer Probe (Live Redis/Valkey + Hit/Miss Stats)
     cache_status = "ready"
+    cache_latency_ms = None
+    cache_stats = {}
     try:
+        t0 = time.perf_counter()
         await redis_cache.set("health:probe", "ok", ttl_seconds=10)
         probe_val = await redis_cache.get("health:probe")
+        cache_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         if probe_val != "ok":
             cache_status = "degraded"
+        cache_stats = await redis_cache.get_cache_stats()
     except Exception as ce:
         cache_status = f"error: {str(ce)[:50]}"
+        cache_stats = {"type": "unknown", "connected": False}
 
     checks["cache"] = {
         "status": cache_status,
-        "type": "in_memory_ttl_lru"
+        "latency_ms": cache_latency_ms,
+        **cache_stats,
     }
 
     # 3. Upstream AI Providers Config
@@ -82,3 +89,66 @@ async def health_check():
 
     status_code = status.HTTP_200_OK if is_healthy else status.HTTP_503_SERVICE_UNAVAILABLE
     return JSONResponse(status_code=status_code, content=response_payload)
+
+
+@router.get("/health/redis-e2e", tags=["Health"])
+async def redis_e2e_check():
+    """
+    Ad-Hoc End-to-End Redis/Valkey Verification Endpoint (no Render Shell required).
+    Tests miss, write, hit, delete, version bumps, one-time WS tickets, and fencing.
+    """
+    import uuid
+    from app.cache.redis import ValkeySessionCoordinator, SessionFenceManager
+
+    t0 = time.perf_counter()
+    test_key = f"adhoc:e2e:{uuid.uuid4()}"
+    sid = f"e2e-sess-{uuid.uuid4()}"
+
+    # 1. Miss -> Write -> Hit -> Delete
+    miss_val = await redis_cache.get(test_key)
+    await redis_cache.set(test_key, "e2e-ok", ttl_seconds=30)
+    hit_val = await redis_cache.get(test_key)
+    await redis_cache.delete_cached_item(test_key)
+    after_del = await redis_cache.get(test_key)
+
+    # 2. Question-scoped version & cancellation
+    qv, gv = await ValkeySessionCoordinator.bump_question_version(sid, "q1")
+    gv_cancel = await ValkeySessionCoordinator.cancel_generation(sid, "gen-e2e", question_id="q1")
+    is_cancelled = await ValkeySessionCoordinator.is_cancelled("gen-e2e")
+
+    # 3. One-time WS ticket
+    ticket = await ValkeySessionCoordinator.issue_ws_ticket(sid, "e2e-user")
+    first_consume = await ValkeySessionCoordinator.consume_ws_ticket(ticket, sid)
+    replay_consume = await ValkeySessionCoordinator.consume_ws_ticket(ticket, sid)
+
+    # 4. Session fencing
+    e1 = await SessionFenceManager.acquire_epoch(sid)
+    e2 = await SessionFenceManager.acquire_epoch(sid)
+    old_valid = await SessionFenceManager.validate_epoch(sid, e1)
+    new_valid = await SessionFenceManager.validate_epoch(sid, e2)
+
+    stats = await redis_cache.get_cache_stats()
+    all_passed = (
+        miss_val is None
+        and hit_val == "e2e-ok"
+        and after_del is None
+        and (qv, gv) == (2, 2)
+        and gv_cancel == 3
+        and is_cancelled is True
+        and first_consume is not None
+        and replay_consume is None
+        and not old_valid
+        and new_valid
+    )
+
+    return {
+        "status": "passed" if all_passed else "failed",
+        "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        "cache_stats": stats,
+        "steps": {
+            "miss_then_hit_then_delete": (miss_val is None and hit_val == "e2e-ok" and after_del is None),
+            "version_bump_and_cancel": ((qv, gv) == (2, 2) and gv_cancel == 3 and is_cancelled),
+            "one_time_ws_ticket": (first_consume is not None and replay_consume is None),
+            "session_epoch_fencing": (not old_valid and new_valid),
+        },
+    }

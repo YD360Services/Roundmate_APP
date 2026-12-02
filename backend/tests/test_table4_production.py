@@ -139,6 +139,34 @@ class TestTable4ProductionReadiness(unittest.IsolatedAsyncioTestCase):
         # Replay attempt fails
         self.assertIsNone(await ValkeySessionCoordinator.consume_ws_ticket(ticket, expected_session_id=sid))
 
+    async def test_08_llm_adapter_rules_router_and_circuit_breakers(self):
+        """Items 41-43: Verifies provider-neutral adapter, rules-based router, concurrency guard, jitter & circuit breakers."""
+        from app.services.llm_adapter import get_llm_adapter, BaseLLMAdapter
+        from app.core.model_registry import ModelRegistry
+
+        for p in ("google", "openai", "anthropic", "groq"):
+            adapter = get_llm_adapter(p)
+            self.assertIsInstance(adapter, BaseLLMAdapter)
+            caps = adapter.capabilities()
+            self.assertTrue(caps["streaming"])
+
+        reg = ModelRegistry()
+        # Low complexity + cost ceiling picks budget flash/grok rather than expensive reasoning model
+        cheap = reg.select_model(complexity="low", max_cost_per_m_out=0.5)
+        self.assertLessEqual(cheap.cost_per_m_out, 0.5)
+
+        # Model-level 429 isolates only that model; peer model on same provider stays healthy
+        reg.record_failure("openai", "gpt-6.1-terra", error_code=429, retry_after=15.0)
+        self.assertFalse(reg.is_model_healthy("openai", "gpt-6.1-terra"))
+        self.assertTrue(reg.is_model_healthy("openai", "gpt-6-luna"))
+
+        # Concurrency guard & jitter & failover supersession invariant
+        async with reg.provider_concurrency_guard("google"):
+            delay = reg.compute_retry_delay_with_jitter(1)
+            self.assertGreater(delay, 0.0)
+        self.assertTrue(reg.requires_new_generation_on_failover(visible_output_started=True))
+        self.assertFalse(reg.requires_new_generation_on_failover(visible_output_started=False))
+
 
 if __name__ == "__main__":
     unittest.main()

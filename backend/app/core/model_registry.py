@@ -1,5 +1,8 @@
+import asyncio
+import random
 import time
 import logging
+from contextlib import asynccontextmanager
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
 
@@ -30,6 +33,13 @@ class ModelRegistry:
         self._provider_cooldowns: Dict[str, float] = {}   # provider -> cooldown timestamp
         self._model_failures: Dict[str, int] = {}
         self._provider_failures: Dict[str, int] = {}
+        self._provider_semaphores: Dict[str, asyncio.Semaphore] = {}
+        self._provider_concurrency_limits: Dict[str, int] = {
+            "openai": 20,
+            "google": 30,
+            "anthropic": 15,
+            "groq": 25,
+        }
         self._failure_threshold = 3
         self._default_cooldown_seconds = 30.0
         self._init_default_models()
@@ -195,5 +205,68 @@ class ModelRegistry:
                 return cand.real_api_model
         # If all cooled down, return zero-budget flash
         return "gemini-3.8-flash"
+
+    def select_model(
+        self,
+        complexity: str = "medium",
+        min_context_window: int = 8000,
+        max_cost_per_m_out: Optional[float] = None,
+        require_vision: bool = False,
+    ) -> ModelMetadata:
+        """
+        LLD v1.3 Item 42: Rules-based model router (zero extra LLM calls).
+        Filters by capability, context budget, cost ceiling, and live health.
+        """
+        eligible = []
+        for m in self._registry.values():
+            if not self.is_model_healthy(m.provider, m.real_api_model):
+                continue
+            if m.context_window < min_context_window:
+                continue
+            if require_vision and not m.supports_vision:
+                continue
+            if max_cost_per_m_out is not None and m.cost_per_m_out > max_cost_per_m_out:
+                continue
+            eligible.append(m)
+
+        if not eligible:
+            return self._registry["gemini-3.8-flash"]
+
+        if complexity == "low":
+            eligible.sort(key=lambda m: (m.cost_per_m_out, m.recommended_rank))
+        elif complexity == "high":
+            eligible.sort(key=lambda m: m.recommended_rank)
+        else:
+            eligible.sort(key=lambda m: (m.recommended_rank, m.cost_per_m_out))
+        return eligible[0]
+
+    @staticmethod
+    def compute_retry_delay_with_jitter(attempt: int, base_s: float = 0.25, max_s: float = 3.0) -> float:
+        """Bounded exponential backoff with full jitter for transient provider errors."""
+        exp = min(max_s, base_s * (2 ** max(0, attempt)))
+        return round(exp * random.uniform(0.5, 1.0), 3)
+
+    @asynccontextmanager
+    async def provider_concurrency_guard(self, provider: str, timeout_s: float = 5.0):
+        """Enforces per-provider concurrency limits without starving other providers."""
+        limit = self._provider_concurrency_limits.get(provider, 20)
+        sem = self._provider_semaphores.get(provider)
+        if sem is None:
+            sem = asyncio.Semaphore(limit)
+            self._provider_semaphores[provider] = sem
+        await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
+        try:
+            yield
+        finally:
+            sem.release()
+
+    @staticmethod
+    def requires_new_generation_on_failover(visible_output_started: bool) -> bool:
+        """
+        LLD v1.3 Item 43 invariant:
+        If visible tokens already reached the client, a provider switch MUST create a
+        new generation_version and supersede the prior output rather than splicing streams.
+        """
+        return bool(visible_output_started)
 
 model_registry = ModelRegistry()

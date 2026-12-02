@@ -66,6 +66,8 @@ class RedisCache:
         self._ws_lock = threading.Lock()
         self._client = None
         self._redis_available = False
+        self._hits = 0
+        self._misses = 0
 
     # ------------------------------------------------------------------
     # Lifecycle (Render Key Value / Valkey with local LRU fallback)
@@ -102,12 +104,56 @@ class RedisCache:
     # Internal read/write helpers (Valkey atomic or in-memory fallback)
     # ------------------------------------------------------------------
     async def _get(self, key: str) -> Optional[str]:
+        val = None
         if self._redis_available and self._client:
             try:
-                return await self._client.get(key)
+                val = await self._client.get(key)
+                if val is not None:
+                    self._hits += 1
+                else:
+                    self._misses += 1
+                return val
             except Exception as e:
                 logger.debug(f"Valkey _get error ({key}): {e}")
-        return self._local_cache.get(key)
+        val = self._local_cache.get(key)
+        if val is not None:
+            self._hits += 1
+        else:
+            self._misses += 1
+        return val
+
+    async def get(self, key: str) -> Optional[str]:
+        return await self._get(key)
+
+    async def set(self, key: str, value: str, ttl_seconds: int = 14400):
+        await self._set(key, value, ttl=ttl_seconds)
+
+    async def get_cache_stats(self) -> Dict[str, Any]:
+        """Returns live Redis/Valkey keyspace hit/miss ratio or local LRU fallback stats."""
+        if self._redis_available and self._client:
+            try:
+                stats = await self._client.info("stats")
+                hits = int(stats.get("keyspace_hits", 0))
+                misses = int(stats.get("keyspace_misses", 0))
+                total = hits + misses
+                return {
+                    "type": "valkey_redis",
+                    "connected": True,
+                    "hits": hits,
+                    "misses": misses,
+                    "hit_ratio_pct": round((hits / total) * 100, 2) if total else 0.0,
+                }
+            except Exception as e:
+                logger.debug(f"Valkey stats error: {e}")
+
+        total = self._hits + self._misses
+        return {
+            "type": "in_memory_ttl_lru",
+            "connected": False,
+            "hits": self._hits,
+            "misses": self._misses,
+            "hit_ratio_pct": round((self._hits / total) * 100, 2) if total else 0.0,
+        }
 
     async def _set(self, key: str, value: str, ttl: int = 14400):
         if self._redis_available and self._client:
