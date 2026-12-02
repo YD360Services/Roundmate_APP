@@ -182,18 +182,44 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
     if user_id or tenant_id:
         try:
             from app.db import database
-            from app.db.models import SemanticEmbedding, SourceProvenance
-            from sqlalchemy import delete
+            from app.db.models import (
+                SemanticEmbedding,
+                SourceProvenance,
+                Session as SessionModel,
+                TranscriptBlock,
+                TranscriptSegment,
+                QuestionAnswer,
+                ConversationTurn,
+                AnswerGeneration,
+            )
+            from sqlalchemy import delete, select
+            import uuid as _uuid
+
             if database.SessionLocal is not None:
                 async with database.SessionLocal() as db:
                     if user_id:
                         await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.user_id == str(user_id)))
+                        try:
+                            uid_uuid = _uuid.UUID(str(user_id))
+                            sess_rows = await db.execute(select(SessionModel.id).where(SessionModel.user_id == uid_uuid))
+                            sess_ids = [r[0] for r in sess_rows.all()]
+                            if sess_ids:
+                                sid_strs = [str(s) for s in sess_ids]
+                                await db.execute(delete(TranscriptBlock).where(TranscriptBlock.session_id.in_(sess_ids)))
+                                await db.execute(delete(QuestionAnswer).where(QuestionAnswer.session_id.in_(sess_ids)))
+                                await db.execute(delete(TranscriptSegment).where(TranscriptSegment.session_id.in_(sid_strs)))
+                                await db.execute(delete(ConversationTurn).where(ConversationTurn.session_id.in_(sid_strs)))
+                                await db.execute(delete(AnswerGeneration).where(AnswerGeneration.session_id.in_(sid_strs)))
+                                await db.execute(delete(SessionModel).where(SessionModel.id.in_(sess_ids)))
+                        except ValueError:
+                            pass
                     if tenant_id:
                         await db.execute(delete(SourceProvenance).where(SourceProvenance.tenant_id == str(tenant_id)))
                     await db.commit()
-                    deleted_stores.append("postgres_vectors_provenance")
+                    deleted_stores.append("postgres_all_user_data")
         except Exception as e:
-            logger.debug(f"[PrivacyDeletion] DB cleanup skipped/partial: {e}")
+            logger.error(f"[PrivacyDeletion] DB cleanup failed: {e}")
+            return {"status": "partial_error", "stores": deleted_stores, "error": str(e)}
 
     return {"status": "deleted", "stores": deleted_stores}
 

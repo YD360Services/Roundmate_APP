@@ -770,7 +770,7 @@ function createWindow() {
 
   // Handle request for Deepgram key (offline mode)
   ipcMain.handle('get-deepgram-key', () => {
-    return env.DEEPGRAM_API_KEY || '3cad982200a3b1b6be970a367c19c5032092d982';
+    return env.DEEPGRAM_API_KEY || '';
   });
 
   // ── Native Deepgram nova-3 Live Transcription Bridge ───
@@ -780,7 +780,7 @@ function createWindow() {
   ipcMain.on('start-transcription', (event, config = {}) => {
     warmBackendConnection();
     const language = config.language || 'en';
-    const dgKey = env.DEEPGRAM_API_KEY || 'b8c9477ee765b08e755f320c169f3d6fed7b585d';
+    const dgKey = env.DEEPGRAM_API_KEY || '';
 
     // If socket is already open and ready, inform client immediately
     if (liveSTTSocket && liveSTTSocket.readyState === WebSocket.OPEN) {

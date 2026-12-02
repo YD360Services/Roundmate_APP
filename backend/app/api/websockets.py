@@ -1,4 +1,4 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from typing import Optional, Dict, Any, List
 import asyncio
 import json
@@ -139,7 +139,7 @@ async def stream_answer_over_websocket(
     answer_id = answer_id or str(uuid.uuid4())
     question_id = question_id or str(uuid.uuid4())
 
-    active_q_v, active_g_v = await ValkeySessionCoordinator.get_state(session_id)
+    active_q_v, active_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
     if active_g_v != version or _generation_versions.get(session_id, 0) != version:
         logger.info(f"[WS] Aborting obsolete generation version {version} (active={active_g_v}) for session {session_id}")
         return
@@ -182,7 +182,7 @@ async def stream_answer_over_websocket(
 
         async for chunk in stream_llm(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model):
             # STALE TOKEN GUARD: if prediction or generation was superseded/cancelled mid-stream, abort immediately
-            chk_q_v, chk_g_v = await ValkeySessionCoordinator.get_state(session_id)
+            chk_q_v, chk_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
             if chk_g_v != version or _generation_versions.get(session_id, 0) != version:
                 logger.info(f"[WS] Dropping stale token for superseded version {version} in session {session_id}")
                 if is_provisional:
@@ -497,16 +497,24 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
             return None
         return ticket_data
 
+    # Origin check in production/staging when Origin header is present
+    origin = client_ws.headers.get("origin")
+    if origin and getattr(settings, "ENVIRONMENT", "local") in ("production", "staging"):
+        allowed_origins = settings.get_cors_origins()
+        if "*" not in allowed_origins and origin not in allowed_origins:
+            logger.warning(f"[WS:Auth] Rejected disallowed Origin '{origin}' for session {session_id}")
+            return None
+
     # Fallback: allow authenticated bearer token or local dev compatibility
     auth_header = client_ws.headers.get("authorization")
     token_param = client_ws.query_params.get("token")
     if auth_header or token_param:
         raw_token = (auth_header.replace("Bearer ", "") if auth_header else token_param).strip()
         try:
-            from app.core.security import decode_access_token
-            payload = decode_access_token(raw_token)
-            if payload:
-                return {"user_id": payload.get("sub"), "session_id": session_id}
+            from app.core.security import decode_token_claims
+            claims = decode_token_claims(raw_token)
+            if claims:
+                return {"user_id": claims.get("sub"), "session_id": session_id}
         except Exception as e:
             logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}: {e}")
             return None
@@ -713,9 +721,10 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                     if evt_name in ("answer.request", "request_answer"):
                                         question_text = data.get("question") or ""
                                         model_req = data.get("model")
+                                        q_id = data.get("question_id") or "default"
                                         pred_id = data.get("prediction_id") or str(uuid.uuid4())
                                         ans_id = data.get("answer_id") or str(uuid.uuid4())
-                                        curr_ver = await redis_cache.increment_generation_version(session_id)
+                                        _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
                                         _generation_versions[session_id] = curr_ver
 
                                         # Cancel any previously running answer generation for this session
@@ -733,7 +742,8 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                                 prediction_id=pred_id,
                                                 version=curr_ver,
                                                 source_type=data.get("source_type", "transcript"),
-                                                answer_id=ans_id
+                                                answer_id=ans_id,
+                                                question_id=q_id,
                                             )
                                         )
                                         _active_generation_tasks[session_id] = gen_task
@@ -907,7 +917,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                         speech_final = dg_speech_final
 
                         logger.info(
-                            f"[Deepgram] Session {session_id} - Transcript: '{transcript}', "
+                            f"[Deepgram] Session {session_id} - chars={len(transcript)}, "
                             f"is_final={dg_is_final}, speech_final={dg_speech_final}"
                         )
 
@@ -993,6 +1003,13 @@ async def legacy_deepgram_ws(client_ws: WebSocket):
 @router.websocket("/ws/audio/{session_id}")
 async def session_deepgram_ws(client_ws: WebSocket, session_id: str):
     await run_websocket_proxy(client_ws, session_id)
+
+
+@router.post("/api/v1/ws/ticket")
+async def issue_websocket_ticket(session_id: str, current_user=Depends(__import__("app.core.deps", fromlist=["get_current_user"]).get_current_user)):
+    """Issues a short-lived, single-use WebSocket handshake ticket (Item 15)."""
+    ticket = await ValkeySessionCoordinator.issue_ws_ticket(session_id=session_id, user_id=str(current_user.id), ttl_seconds=60)
+    return {"ticket": ticket, "expires_in": 60}
 
 
 async def graceful_drain_websockets():

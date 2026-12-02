@@ -38,9 +38,7 @@ async def lifespan(app: FastAPI):
     # Connect to Redis / Valkey (falls back to in-memory LRU if REDIS_URL is unset)
     await redis_cache.connect()
     from app.core.job_queue import job_queue
-    if not redis_cache._redis_available:
-        logger.info("Redis not configured; starting in-process background job workers.")
-        await job_queue.start_workers()
+    await job_queue.start_workers()
     
     # Initialize database tables with fallback support
     from app.db.database import verify_and_initialize_db, close_database_pool

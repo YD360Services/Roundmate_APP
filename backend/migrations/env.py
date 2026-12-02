@@ -18,8 +18,13 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-# Set database connection string dynamically from config/env
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Set database connection string dynamically from config/env (normalized for asyncpg)
+_db_url = settings.DATABASE_URL
+if _db_url.startswith("postgres://"):
+    _db_url = _db_url.replace("postgres://", "postgresql+asyncpg://", 1)
+elif _db_url.startswith("postgresql://") and not _db_url.startswith("postgresql+asyncpg://"):
+    _db_url = _db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+config.set_main_option("sqlalchemy.url", _db_url)
 
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
