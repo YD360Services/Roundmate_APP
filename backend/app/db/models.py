@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float
+from sqlalchemy import String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float, LargeBinary
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 from app.db.database import Base
@@ -265,6 +265,46 @@ class PlatformHealthCheck(Base):
     troubleshooting: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PlatformTestReport(Base):
+    """Full report of the LATEST automated test run for one platform (one row per platform).
+
+    A new run replaces the previous report and its screenshots, so admins always see the most
+    recent run, whether it passed, failed or aborted. See app/api/platform_reports.py.
+    """
+    __tablename__ = "platform_test_reports"
+
+    platform_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)  # operational | warning | failed
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    steps_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    passed_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_count: Mapped[int] = mapped_column(Integer, default=0)
+    host: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PlatformTestScreenshot(Base):
+    """A screenshot attached to a platform's latest test report. Deleted when the report is replaced."""
+    __tablename__ = "platform_test_screenshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    platform_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("platform_test_reports.platform_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    caption: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    content_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class SemanticEmbedding(Base):

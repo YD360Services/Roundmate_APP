@@ -1,0 +1,7 @@
+dxcam==0.3.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+playwright==1.65.2
+pywin32==312
+windows-capture==2.0.1
