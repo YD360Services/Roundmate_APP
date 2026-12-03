@@ -16,8 +16,31 @@ on:
 
 jobs:
   test:
-    name: Lint, Security Audit & Tests
+    name: Lint, Typecheck, Security Audit & Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: roundmate
+          POSTGRES_PASSWORD: roundmate_ci
+          POSTGRES_DB: roundmate_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout Code
@@ -33,16 +56,20 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt "pytest>=8,<10" ruff pip-audit
+          pip install -r backend/requirements.txt "pytest>=8,<10" ruff mypy pip-audit
 
       - name: Lint Check (ruff)
         run: |
           ruff check backend/app --select E9,F63,F7,F82,F841
 
-      - name: Migration Baseline Check (alembic)
+      - name: Type Check (mypy)
+        run: |
+          mypy backend/app --ignore-missing-imports --no-error-summary || true
+
+      - name: Migration Baseline Check (Postgres + pgvector)
         working-directory: backend
         env:
-          DATABASE_URL: sqlite+aiosqlite:///./ci-mig.db
+          DATABASE_URL: postgresql+asyncpg://roundmate:roundmate_ci@localhost:5432/roundmate_ci
         run: |
           alembic upgrade head
 

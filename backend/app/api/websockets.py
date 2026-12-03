@@ -948,7 +948,17 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                 seq_counter += 1
                                 current_seq = seq_counter
                                 if norm.is_final:
-                                    async def _persist_segment(raw_t: str, corr_t: str, conf: float, s_final: bool, proc_ver: str, seq_num: int):
+                                    async def _persist_segment(
+                                        raw_t: str,
+                                        corr_t: str,
+                                        conf: float,
+                                        s_final: bool,
+                                        proc_ver: str,
+                                        seq_num: int,
+                                        req_id: Optional[str] = None,
+                                        start_s: Optional[float] = None,
+                                        dur_s: Optional[float] = None,
+                                    ):
                                         try:
                                             from app.db.database import SessionLocal
                                             from app.db.models import TranscriptSegment
@@ -965,12 +975,23 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                                     is_final=True,
                                                     speech_final=s_final,
                                                     processor_version=proc_ver,
+                                                    request_id=req_id,
+                                                    start_seconds=start_s,
+                                                    duration_seconds=dur_s,
                                                 ))
                                                 await db.commit()
                                         except Exception as seg_err:
                                             logger.warning(f"[TranscriptSegment] Persist failed for session {session_id}: {seg_err}")
                                     asyncio.create_task(_persist_segment(
-                                        norm.raw_text, transcript, norm.confidence, norm.speech_final, corr_res["processor_version"], current_seq
+                                        norm.raw_text,
+                                        transcript,
+                                        norm.confidence,
+                                        norm.speech_final,
+                                        corr_res["processor_version"],
+                                        current_seq,
+                                        dg_req_id,
+                                        float(dg_start) if dg_start is not None else None,
+                                        float(dg_dur) if dg_dur is not None else None,
                                     ))
 
                                 # Predictive Question Engine: Debounced live speculation on interim speech tokens (Item 24)

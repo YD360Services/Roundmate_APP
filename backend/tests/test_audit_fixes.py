@@ -216,6 +216,35 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_check())
 
+    def test_module_boundary_protocols_and_transcript_columns(self):
+        from app.core.interfaces import CacheBackendProtocol, JobQueueProtocol
+        from app.cache.redis import redis_cache
+        from app.core.job_queue import job_queue
+        from app.db.models import TranscriptSegment
+
+        self.assertIsInstance(redis_cache, CacheBackendProtocol)
+        self.assertIsInstance(job_queue, JobQueueProtocol)
+        self.assertTrue(hasattr(TranscriptSegment, "request_id"))
+        self.assertTrue(hasattr(TranscriptSegment, "start_seconds"))
+        self.assertTrue(hasattr(TranscriptSegment, "duration_seconds"))
+
+    def test_phonetic_topic_correction_and_prod_degraded_notice(self):
+        from unittest.mock import patch
+        from app.services.transcript_vocab import correct_transcript_with_confidence
+        from app.services import ai_service
+
+        res = correct_transcript_with_confidence(
+            "We deployed with Kubernetis",
+            software=True,
+            asr_confidence=0.90,
+            topic_terms=["Kubernetes"],
+        )
+        self.assertIn("Kubernetes", res["corrected_text"])
+
+        with patch.object(ai_service.settings, "ENVIRONMENT", "production"):
+            msg = ai_service.fallback_answer("Explain Redis")
+            self.assertIn("Service Degraded", msg)
+
     def test_readiness_endpoint(self):
         resp = self.client.get("/ready")
         self.assertIn(resp.status_code, (200, 503))

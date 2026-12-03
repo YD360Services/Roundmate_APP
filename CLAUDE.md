@@ -128,20 +128,20 @@ Delete the `ci-test.db` the test command leaves behind. Desktop: `npm start` (El
 - **Failure behavior:** LLM timeout → circuit-break and pick an alternate before visible output. Postgres down → don't
   claim persistence; buffer only bounded retryable writes and alert. Broker down → the live path continues.
 
-## 6. Current state vs LLD (verified gaps; check before you build on them)
+## 6. Current state vs LLD (updated 2026-12-03)
 
-| Area | Today | LLD target |
+| Area | Current State | Remaining Target |
 |---|---|---|
-| Live WS | `/ws/audio/{session_id}` (+ legacy `/ws/transcribe[/{id}]`, `/ws/deepgram`) is a Deepgram proxy. **`accept()` with no auth**, session ID from path | Authenticated `session.start`, ownership bound to principal |
-| Uplink audio (web) | webm/opus from MediaRecorder; `DeepgramService` deliberately sends **no** encoding/sample_rate. Don't add them for this path | Linear16 PCM + framing envelope |
-| Events | `status`, `transcript` (`is_final`, `speech_final`), `utterance_end`, `pipeline_update` | Versioned `transcript.*` / `answer.*` events |
-| Answers | Separate HTTP `POST /api/answer/stream` (plain-text stream, optional `Q:` headline), no versions; route has rate limit but **no auth dependency** | Over the WS, versioned, provisional/final |
-| ASR | Deepgram Nova-3 (`endpointing=300`, `utterance_end_ms=1500`, keyterms for software sessions); optional Speechmatics path (`USE_SPEECHMATICS`). `settings.DEEPGRAM_MODEL` still defaults to `nova-2` but the proxy uses `nova-3` | Nova-3 only |
-| Desktop ASR | `main.js` connects to Deepgram **directly** with linear16/16 kHz (`endpointing=10`), so the provider key lives on the client | Backend-owned Deepgram connection |
-| LLM routing | Alias → real-model mapping + hard-coded per-provider fallbacks to OpenAI/Groq, then `fallback_answer()` canned text | Rules + capability registry + health/circuit breakers |
-| Cache / rate limit | In-process LRU and in-process sliding window: per-instance, lost on restart, not shared across instances | Valkey with atomic ops |
-| DB | `verify_and_initialize_db()` runs `create_all` + ad-hoc `ALTER`s at startup and **falls back to local SQLite** if Postgres fails; no pgvector | Alembic-managed Postgres + pgvector; never silently fall back |
-| Workers / OTel / SIGTERM drain | None | Required (LLD phases 1, 2, 6) |
+| Live WS | `/ws/audio/{session_id}` (+ `/ws/transcribe[/{id}]`, `/ws/deepgram`) validates `Origin`, single-use tickets (`/api/v1/ws/ticket`), JWT `iss`/`aud`/revocation, session ownership, and rejects ended sessions | Optional legacy local bypass when `WS_REQUIRE_AUTH=False` & `ENVIRONMENT=local` |
+| Uplink audio (web) | webm/opus from MediaRecorder + `AudioFrameValidator` size checks | Linear16 PCM + sequence framing |
+| Events | `send_ws_event` enforces `protocol_version: 1` envelope (`transcript.final`, `transcript.partial`, `question.preview`, `answer.final.*`) through `PriorityOutboundQueue` | Full Pydantic validation on every frame |
+| Answers | `/api/answer` & `/api/answer/stream` enforce Bearer auth, session/resume ownership, rate limits, `ResponseValidator`, `AnswerProvenanceService`, and `AITokenUsage` with `generation_id` idempotency | Provisional-to-final promotion policy on live stream |
+| ASR | Deepgram Nova-3 with `ASRReconnectManager` backoff + `gap_reason` markers; Speechmatics fallback; `TranscriptSegment` stores `request_id`, `start_seconds`, `duration_seconds` | — |
+| Desktop ASR | Hard-coded Deepgram keys removed from `main.js`; `openUnifiedSessionWS` exchanges Bearer token for `/api/v1/ws/ticket` | Complete migration of direct STT to backend gateway |
+| LLM routing | Fixed `"Opus 5.5"` -> `claude-opus-5-5`; `fallback_answer()` returns explicit degraded notice in `production`/`staging` | Wire `llm_adapter.py` + `ModelRegistry` circuit breakers directly into `ai_service.py` |
+| Cache / rate limit | Redis-backed `ValkeySessionCoordinator` (`0 -> 1` version alignment), Redis rate limiter (`X-Forwarded-For` trusted only in prod/staging), `rm:drain_checkpoint:{sid}` | Live Valkey integration verification on Render |
+| DB | Alembic `0001`–`0004` (`pgvector` + `transcript_segments` metadata); SQLite fallback disabled in `production`/`staging` | Live Render Postgres migration verification |
+| Workers / Drain | Standalone `backend/worker.py` + `roundmate-worker` & `roundmate-kv` in `render.yaml`; `LMOVE` processing lease + 5 job handlers (`privacy_deletion`, `document_ingestion`, `session_summary`, `candidate_profile_refresh`, `usage_reconciliation`) | OTLP exporter (`telemetry.py` is in-memory) |
 
 Delivery order per LLD §25: (1) Render foundation → (2) live transport → (3) transcript + conversation intelligence →
 (4) predictive generation → (5) retrieval + candidate intelligence → (6) routing + observability → (7) hardening.

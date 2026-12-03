@@ -345,6 +345,9 @@ class TranscriptSegment(Base):
     is_final: Mapped[bool] = mapped_column(Boolean, default=False)
     speech_final: Mapped[bool] = mapped_column(Boolean, default=False)
     processor_version: Mapped[str] = mapped_column(String(50), default="v1.3")
+    request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    start_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 

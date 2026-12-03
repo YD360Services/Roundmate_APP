@@ -168,6 +168,9 @@ def get_anthropic_client():
     return anthropic_client
 
 def fallback_answer(question: str) -> str:
+    env = (getattr(settings, "ENVIRONMENT", "local") or "local").lower()
+    if env in ("production", "staging"):
+        return "[Service Degraded] All configured LLM providers are currently unavailable. Please retry shortly."
     q = question.lower()
     if "redis" in q:
         return "Redis is an in-memory data store commonly used for caching, rate limiting, queues, and session storage. In a scalable system, I would use it with a cache-aside pattern: read from Redis first, fallback to the database on cache miss, then populate Redis with TTL. This reduces database load and improves latency, while TTL and invalidation policies control freshness."

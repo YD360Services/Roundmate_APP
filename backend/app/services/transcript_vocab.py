@@ -126,11 +126,36 @@ def correct_transcript(text: str, software: bool) -> str:
     return out
 
 
+def _soundex(word: str) -> str:
+    """Standard 4-character Soundex code for phonetic ASR term matching."""
+    cleaned = "".join(ch for ch in (word or "").upper() if ch.isalpha())
+    if not cleaned:
+        return ""
+    mapping = {
+        **dict.fromkeys("BFPV", "1"),
+        **dict.fromkeys("CGJKQSXZ", "2"),
+        **dict.fromkeys("DT", "3"),
+        "L": "4",
+        **dict.fromkeys("MN", "5"),
+        "R": "6",
+    }
+    first = cleaned[0]
+    digits = []
+    prev = mapping.get(first, "")
+    for ch in cleaned[1:]:
+        code = mapping.get(ch, "")
+        if code and code != prev:
+            digits.append(code)
+        prev = code
+    return (first + "".join(digits) + "000")[:4]
+
+
 def correct_transcript_with_confidence(
     text: str,
     software: bool,
     asr_confidence: float = 1.0,
     min_asr_confidence: float = 0.35,
+    topic_terms: list | None = None,
 ) -> dict:
     """
     LLD v1.3 Item 22: Context-aware transcript correction with abstention and provenance.
@@ -179,6 +204,22 @@ def correct_transcript_with_confidence(
         if matches:
             applied.append({"replacement": replacement, "count": len(matches)})
             out = pattern.sub(replacement, out)
+
+    # Phonetic topic-term fallback for near-homophones when topic_terms are supplied
+    if topic_terms:
+        topic_codes = {_soundex(t): t for t in topic_terms if len(t) >= 4}
+        words = out.split()
+        new_words = []
+        for w in words:
+            bare = w.strip(".,?!;:")
+            code = _soundex(bare)
+            if len(bare) >= 4 and code in topic_codes and bare.lower() != topic_codes[code].lower():
+                target = topic_codes[code]
+                applied.append({"replacement": target, "count": 1, "phonetic": True})
+                new_words.append(w.replace(bare, target, 1))
+            else:
+                new_words.append(w)
+        out = " ".join(new_words)
 
     return {
         "raw_text": text,

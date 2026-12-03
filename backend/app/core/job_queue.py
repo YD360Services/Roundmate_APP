@@ -151,9 +151,12 @@ class JobQueueManager:
         from app.cache.redis import redis_cache
         while self._is_running:
             try:
-                # 1. Drain Redis/Valkey list when connected
+                # 1. Drain Redis/Valkey list atomically via processing lease when connected
                 if redis_cache._redis_available and redis_cache._client:
-                    raw = await redis_cache._client.lpop("rm:arq:jobs")
+                    try:
+                        raw = await redis_cache._client.lmove("rm:arq:jobs", "rm:arq:processing", "LEFT", "RIGHT")
+                    except Exception:
+                        raw = await redis_cache._client.lpop("rm:arq:jobs")
                     if raw:
                         data = json.loads(raw)
                         job = Job(
@@ -165,7 +168,13 @@ class JobQueueManager:
                             tenant_id=data.get("tenant_id"),
                             max_retries=data.get("max_retries", 3),
                         )
-                        await self.process_single_job(job)
+                        try:
+                            await self.process_single_job(job)
+                        finally:
+                            try:
+                                await redis_cache._client.lrem("rm:arq:processing", 1, raw)
+                            except Exception:
+                                pass
                         continue
 
                 # 2. Drain in-memory queue (with short timeout so Redis is polled)
