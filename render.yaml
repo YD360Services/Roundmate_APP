@@ -10,7 +10,7 @@ services:
     plan: standard
     buildCommand: "pip install -r backend/requirements.txt"
     preDeployCommand: "cd backend && alembic upgrade head"
-    startCommand: "sh -c 'WORKERS=${WEB_CONCURRENCY:-$([ -n \"$REDIS_URL\" ] && echo 2 || echo 1)}; cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers $WORKERS --ws websockets'"
+    startCommand: "sh -c 'WORKERS=${WEB_CONCURRENCY:-$([ -n \"$REDIS_URL\" ] && echo 2 || echo 1)}; cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers $WORKERS --ws websockets --timeout-graceful-shutdown 25'"
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION

@@ -63,6 +63,7 @@ class RedisCache:
     def __init__(self):
         self._local_cache = _TTLLRUCache(maxsize=1024)
         self._ws_clients: Dict[str, Set[str]] = {}
+        self._user_ws_counts: Dict[str, int] = {}
         self._ws_lock = threading.Lock()
         self._client = None
         self._redis_available = False
@@ -369,6 +370,42 @@ class RedisCache:
                 self._ws_clients[key].add(client_id)
             else:
                 self._ws_clients[key].discard(client_id)
+
+    async def acquire_user_ws_slot(self, user_id: str, limit: int, ttl_seconds: int) -> bool:
+        """Atomically claim one of `limit` concurrent live sockets for a user (shared across workers via Valkey)."""
+        key = f"rm:user:{user_id}:ws_count"
+        if self._redis_available and self._client:
+            try:
+                count = await self._client.incr(key)
+                await self._client.expire(key, ttl_seconds)  # self-heals if a worker dies without releasing
+                if count > limit:
+                    await self._client.decr(key)
+                    return False
+                return True
+            except Exception:
+                pass
+        with self._ws_lock:
+            current = self._user_ws_counts.get(key, 0)
+            if current >= limit:
+                return False
+            self._user_ws_counts[key] = current + 1
+            return True
+
+    async def release_user_ws_slot(self, user_id: str) -> None:
+        key = f"rm:user:{user_id}:ws_count"
+        if self._redis_available and self._client:
+            try:
+                if int(await self._client.decr(key)) <= 0:
+                    await self._client.delete(key)
+                return
+            except Exception:
+                pass
+        with self._ws_lock:
+            remaining = self._user_ws_counts.get(key, 0) - 1
+            if remaining > 0:
+                self._user_ws_counts[key] = remaining
+            else:
+                self._user_ws_counts.pop(key, None)
 
     async def count_active_websockets(self, session_id: str) -> int:
         with self._ws_lock:

@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 from sqlalchemy import String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float, LargeBinary
+from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 from app.db.database import Base
@@ -322,6 +323,10 @@ class SemanticEmbedding(Base):
     chunk_text: Mapped[str] = mapped_column(Text, nullable=False)
     tsv_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, index=True)  # Pre-computed tokens for PostgreSQL GIN / SQLite FTS
     embedding_json: Mapped[str] = mapped_column(Text, nullable=False)  # JSON-encoded float array (768-dim)
+    # Which model produced the vector (e.g. "openai:text-embedding-3-small@768"). Only same-model rows are
+    # compared. NULL = legacy row from before 0006 (mixed spaces): excluded from vector search, FTS only.
+    # On Postgres the same vector is also stored in `embedding_vec vector(768)` (raw SQL, migration 0006).
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(100), index=True, nullable=True)
     metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
@@ -348,6 +353,9 @@ class TranscriptSegment(Base):
     request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     start_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # ASR discontinuity record (LLD #20): no words are invented for the gap; raw_text stays "".
+    is_gap: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default=sa_false())
+    gap_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 

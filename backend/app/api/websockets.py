@@ -105,6 +105,9 @@ async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebS
         payload["sequence"] = _get_next_seq(session_id)
     if "created_at" not in payload:
         payload["created_at"] = time.time()
+    if not payload.get("trace_id"):
+        from app.core.context import get_trace_id
+        payload["trace_id"] = get_trace_id() or f"ws-{session_id}"
 
     queue = _outbound_queues.get(session_id)
     if queue:
@@ -146,8 +149,31 @@ async def stream_answer_over_websocket(
     """
     answer_id = answer_id or str(uuid.uuid4())
     question_id = question_id or str(uuid.uuid4())
+    gen_meta: Dict[str, Any] = {"model": model, "fingerprint": None, "question_version": 0}
+
+    def _record_gen(status: str, answer_text: Optional[str] = None) -> None:
+        """answer_generations lifecycle on the live path (LLD #12/#45). Fire-and-forget, never blocks tokens."""
+        async def _write():
+            try:
+                from app.db.database import SessionLocal as _SL
+                from app.services.response_validator import AnswerProvenanceService
+                from app.services.ai_service import provider_of
+                if _SL is None:
+                    return
+                async with _SL() as gdb:
+                    await AnswerProvenanceService.persist_generation(
+                        gdb, generation_id=answer_id, session_id=session_id, question_id=question_id,
+                        question_version=int(gen_meta["question_version"] or 0), generation_version=version,
+                        is_provisional=is_provisional, status=status,
+                        provider=provider_of(gen_meta["model"] or ""), model_id=gen_meta["model"],
+                        context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
+                    )
+            except Exception as gen_err:
+                logger.debug(f"[WS] answer_generations write skipped ({type(gen_err).__name__})")
+        asyncio.create_task(_write())
 
     active_q_v, active_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
+    gen_meta["question_version"] = active_q_v
     if active_g_v != version or _generation_versions.get(session_id, 0) != version:
         logger.info(f"[WS] Aborting obsolete generation version {version} (active={active_g_v}) for session {session_id}")
         return
@@ -166,7 +192,7 @@ async def stream_answer_over_websocket(
             resolve_mode,
             session_type_from_name,
         )
-        from app.services.ai_service import stream_llm
+        from app.services.ai_service import stream_llm_with_failover
 
         async with SessionLocal() as db_session:
             sid = uuid.UUID(session_id) if len(session_id) == 36 else None
@@ -184,7 +210,15 @@ async def stream_answer_over_websocket(
                 transcript="",
             )
             resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
+            gen_meta["model"] = resolved_model
+            # Context fingerprint (LLD #39): exact identity of what the model was given. Promotion of a
+            # provisional answer to final is only allowed when this matches exactly.
+            import hashlib as _hashlib
+            gen_meta["fingerprint"] = _hashlib.sha256(
+                "".join([resolved_model, sys_prompt, context_prompt]).encode("utf-8")
+            ).hexdigest()
 
+        _record_gen("started")
         # Emit started event (provisional vs final)
         start_event = "answer.provisional.started" if is_provisional else "answer.final.started"
         await send_ws_event(session_id, {
@@ -205,7 +239,7 @@ async def stream_answer_over_websocket(
             }
         }, client_ws=client_ws)
 
-        async for chunk in stream_llm(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model):
+        async for chunk in stream_llm_with_failover(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model):
             # STALE TOKEN GUARD: if prediction or generation was superseded/cancelled mid-stream, abort immediately
             chk_q_v, chk_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
             if chk_g_v != version or _generation_versions.get(session_id, 0) != version:
@@ -221,6 +255,7 @@ async def stream_answer_over_websocket(
                         "generation_version": version,
                         "payload": {"reason": "superseded"}
                     }, client_ws=client_ws)
+                _record_gen("superseded")
                 return
 
             seq += 1
@@ -248,6 +283,7 @@ async def stream_answer_over_websocket(
 
         duration_ms = (time.time() - start_time) * 1000
         full_answer = "".join(accumulated_chunks)
+        _record_gen("completed", full_answer)
 
         if is_provisional:
             await send_ws_event(session_id, {
@@ -320,9 +356,12 @@ async def stream_answer_over_websocket(
             asyncio.create_task(_persist_qa(version, prediction_id, answer_id))
 
     except asyncio.CancelledError:
+        _record_gen("cancelled")
         logger.info(f"[WS] Generation task {prediction_id} v{version} cancelled successfully.")
     except Exception as e:
-        # Nothing is persisted on failure (persistence only runs after a completed final stream).
+        _record_gen("failed")
+        # No QA row on failure (QA persistence only runs after a completed final stream); the
+        # answer_generations row records status=failed.
         # The client gets a structured, content-free error; internal exception text stays in server logs.
         from app.services.ai_service import LLMUnavailableError, LLMStreamInterruptedError
         from app.core.context import get_trace_id
@@ -615,12 +654,107 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
     return {"user_id": None, "session_id": str(sid_uuid)}
 
 
+async def _record_question_event(session_id: str, question_id: str, question_version: int, text: str, status: str, confidence: float = 1.0) -> None:
+    """question_events lifecycle (LLD #12/#25): each (re)interpretation is a durable versioned row."""
+    try:
+        from app.db.database import SessionLocal
+        from app.db.models import QuestionEvent
+        if SessionLocal is None or not text:
+            return
+        async with SessionLocal() as db:
+            db.add(QuestionEvent(session_id=session_id, question_id=question_id, question_version=int(question_version or 0),
+                                 status=status, question_text=text, confidence=confidence))
+            await db.commit()
+    except Exception as e:
+        logger.debug(f"[WS] question_events write skipped ({type(e).__name__})")
+
+
+async def _persist_gap(session_id: str, principal: Optional[dict], reason: str) -> Optional[Any]:
+    """Durable discontinuity record (LLD #20). Never invents words: raw_text stays empty."""
+    try:
+        from app.db.database import SessionLocal
+        from app.db.models import TranscriptSegment
+        if SessionLocal is None:
+            return None
+        async with SessionLocal() as db:
+            seg = TranscriptSegment(
+                session_id=session_id,
+                tenant_id=str(principal.get("user_id")) if principal and principal.get("user_id") else None,
+                sequence=_session_sequences.get(session_id, 0),
+                speaker="system",
+                raw_text="",
+                corrected_text=None,
+                confidence=0.0,
+                is_final=True,
+                speech_final=True,
+                processor_version="asr-gap:v1",
+                is_gap=True,
+                gap_reason=reason[:120],
+            )
+            db.add(seg)
+            await db.commit()
+            return seg.id
+    except Exception as e:
+        logger.warning(f"[ASR gap] persist failed for session {session_id}: {type(e).__name__}")
+        return None
+
+
+async def _close_gap(gap_id: Any, started_at: float) -> None:
+    if gap_id is None:
+        return
+    try:
+        from app.db.database import SessionLocal
+        from app.db.models import TranscriptSegment
+        if SessionLocal is None:
+            return
+        async with SessionLocal() as db:
+            seg = await db.get(TranscriptSegment, gap_id)
+            if seg is not None:
+                seg.duration_seconds = round(time.time() - started_at, 3)
+                await db.commit()
+    except Exception as e:
+        logger.debug(f"[ASR gap] close failed: {type(e).__name__}")
+
+
 async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
+    if _draining:
+        await client_ws.close(code=1012, reason="Server restarting")
+        return
     principal = await validate_ws_handshake(client_ws, session_id)
     if principal is None:
         await client_ws.close(code=4401, reason="Unauthorized WebSocket handshake")
         return
 
+    # LLD #60 quotas: concurrent live sockets per user, and a hard cap on one socket's lifetime.
+    user_id = principal.get("user_id")
+    if user_id and not await redis_cache.acquire_user_ws_slot(
+        str(user_id), settings.WS_MAX_CONNECTIONS_PER_USER, ttl_seconds=settings.WS_MAX_SESSION_SECONDS + 600
+    ):
+        await client_ws.close(code=4429, reason="Too many live connections for this account")
+        return
+
+    async def _duration_watchdog():
+        await asyncio.sleep(settings.WS_MAX_SESSION_SECONDS)
+        try:
+            await client_ws.send_json({
+                "protocol_version": 1, "event": "error", "session_id": session_id,
+                "code": "SESSION_DURATION_LIMIT", "retryable": True,
+                "message": "Live session reached its maximum length. Reconnect to continue.",
+            })
+            await client_ws.close(code=4408, reason="Session duration limit")
+        except Exception:
+            pass
+
+    watchdog = asyncio.create_task(_duration_watchdog())
+    try:
+        await _run_websocket_proxy_inner(client_ws, session_id, principal)
+    finally:
+        watchdog.cancel()
+        if user_id:
+            await redis_cache.release_user_ws_slot(str(user_id))
+
+
+async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, principal: dict):
     await client_ws.accept()
 
     # Dedicated Single-Writer Outbound Queue with Priority Coalescing
@@ -788,6 +922,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
             await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Speechmatics failed, falling back to Deepgram"})
 
     reconnect_mgr = ASRReconnectManager(max_retries=3)
+    open_gap: Optional[tuple] = None  # (gap segment id, started_at) while ASR is disconnected
     try:
         while True:
             try:
@@ -797,6 +932,9 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                     max_size=10_000_000,
                 ) as dg_ws:
                     reconnect_mgr.reset()
+                    if open_gap is not None:
+                        await _close_gap(*open_gap)
+                        open_gap = None
                     logger.info(f"Connected to Deepgram WebSocket for session {session_id} successfully.")
                     await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})
 
@@ -825,6 +963,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                                 pred_id = data.get("prediction_id") or str(uuid.uuid4())
                                                 ans_id = data.get("answer_id") or str(uuid.uuid4())
                                                 _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
+                                                asyncio.create_task(_record_question_event(session_id, q_id, curr_ver, question_text, "finalized"))
                                                 _generation_versions[session_id] = curr_ver
 
                                                 # Cancel any previously running answer generation for this session
@@ -848,7 +987,7 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                                                 )
                                                 _active_generation_tasks[session_id] = gen_task
                                                 await _send_ws_event(client_ws, session_id, {
-                                                    "protocol_version": "2.0",
+                                                    "protocol_version": 1,
                                                     "event_id": str(uuid.uuid4()),
                                                     "event": "ack",
                                                     "reply_to": "answer.request",
@@ -1128,14 +1267,17 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                 reconnect_mgr.record_disconnect()
                 if reconnect_mgr.can_retry():
                     delay = reconnect_mgr.next_backoff_seconds()
-                    gap = reconnect_mgr.create_gap_marker("deepgram", reason=str(exc)[:120])
-                    logger.warning(f"Deepgram disconnected for {session_id}; reconnecting in {delay}s: {exc}")
+                    gap = reconnect_mgr.create_gap_marker("deepgram", reason=f"asr_disconnected:{type(exc).__name__}")
+                    logger.warning(f"Deepgram disconnected for {session_id}; reconnecting in {delay}s ({type(exc).__name__})")
+                    if open_gap is None:
+                        open_gap = (await _persist_gap(session_id, principal, gap.gap_reason or "asr_disconnected"), time.time())
                     await _send_ws_event(client_ws, session_id, {
                         "protocol_version": 1,
-                        "event": "asr.reconnecting",
+                        "event": "transcript.gap",
                         "type": "status",
                         "session_id": session_id,
-                        "message": f"[ASR reconnecting: {gap.gap_reason}]",
+                        "payload": {"reason": gap.gap_reason, "provider": "deepgram"},
+                        "message": "[ASR reconnecting: transcript may have a gap]",
                         "retry_delay_s": delay,
                     })
                     await asyncio.sleep(delay)
@@ -1198,6 +1340,65 @@ async def issue_websocket_ticket(
         raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Cannot issue ticket for an ended session.")
     ticket = await ValkeySessionCoordinator.issue_ws_ticket(session_id=str(sid_uuid), user_id=str(current_user.id), ttl_seconds=60)
     return {"ticket": ticket, "expires_in": 60}
+
+
+_draining = False
+
+
+async def notify_draining(timeout_s: float = 2.0) -> int:
+    """Tell every live client to reconnect elsewhere BEFORE uvicorn starts closing sockets (LLD #55)."""
+    global _draining
+    _draining = True
+    notified = 0
+    for sid, q in list(_outbound_queues.items()):
+        try:
+            await redis_cache.set_cached_item(
+                f"rm:drain_checkpoint:{sid}",
+                json.dumps({"seq": _session_sequences.get(sid, 0), "drained_at": time.time()}),
+                expire_seconds=300,
+            )
+            if isinstance(q, PriorityOutboundQueue):
+                await q.enqueue({
+                    "protocol_version": 1, "event": "error", "session_id": sid,
+                    "code": "SERVER_DRAINING", "retryable": True,
+                    "message": "Server restarting, please reconnect with jitter.",
+                })
+                notified += 1
+        except Exception:
+            pass
+    # Give the writer loops a moment to flush the notice.
+    deadline = time.time() + timeout_s
+    while time.time() < deadline and any(
+        isinstance(q, PriorityOutboundQueue) and not q._queue.empty() for q in _outbound_queues.values()
+    ):
+        await asyncio.sleep(0.05)
+    return notified
+
+
+def install_sigterm_drain_notice() -> None:
+    """Chain onto uvicorn's SIGTERM handler: notify clients first (<= ~2 s), then let uvicorn shut down."""
+    import signal
+    try:
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(signal.SIGTERM)
+    except Exception:
+        return
+
+    def _handler(signum, frame):
+        async def _notify_then_exit():
+            try:
+                await asyncio.wait_for(notify_draining(), timeout=3.0)
+            except Exception:
+                pass
+            if callable(previous):
+                previous(signum, frame)
+
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_notify_then_exit()))
+
+    try:
+        signal.signal(signal.SIGTERM, _handler)
+    except (ValueError, OSError):  # not main thread / unsupported platform
+        pass
 
 
 async def graceful_drain_websockets():
