@@ -43,7 +43,21 @@ async def lifespan(app: FastAPI):
     # Initialize database tables with fallback support
     from app.db.database import verify_and_initialize_db, close_database_pool
     await verify_and_initialize_db()
-    
+
+    # LLD #42: model availability and prices come from llm_model_registry (seeded on first run).
+    try:
+        from app.db import database as _database
+        from app.core.model_registry import model_registry
+        if _database.SessionLocal is not None:
+            async with _database.SessionLocal() as _db:
+                await model_registry.sync_with_db(_db)
+    except Exception as reg_err:
+        logger.warning(f"Model registry DB sync skipped ({type(reg_err).__name__}); using built-in defaults")
+
+    # Notify live WebSocket clients on SIGTERM before uvicorn closes their sockets (LLD #55).
+    from app.api.websockets import install_sigterm_drain_notice
+    install_sigterm_drain_notice()
+
     yield
     
     # Shutdown actions
@@ -54,22 +68,6 @@ async def lifespan(app: FastAPI):
     await redis_cache.disconnect()
     await close_database_pool()
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version="1.0.0",
-    lifespan=lifespan
-)
-
-# Configure CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.get_cors_origins(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Centralized RFC 7807 Standard Error Handlers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
 from app.core.errors import (
@@ -80,13 +78,15 @@ from app.core.errors import (
     unhandled_exception_handler,
 )
 from app.core.middleware import EnterpriseGatewayMiddleware
-
-app.add_exception_handler(APIException, api_exception_handler)  # type: ignore[arg-type]
-app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
-app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
-app.add_exception_handler(Exception, unhandled_exception_handler)
-
 from app.services.ai_service import LLMUnavailableError, LLMStreamInterruptedError
+
+
+async def root():
+    return {
+        "message": "Welcome to the Roundmate AI Modular Realtime API",
+        "health_check": "/health",
+        "documentation": "/docs"
+    }
 
 
 async def _llm_unavailable_handler(request: Request, exc: Exception):
@@ -103,43 +103,64 @@ async def _llm_unavailable_handler(request: Request, exc: Exception):
     )
 
 
-app.add_exception_handler(LLMUnavailableError, _llm_unavailable_handler)
-app.add_exception_handler(LLMStreamInterruptedError, _llm_unavailable_handler)
+def create_app() -> FastAPI:
+    """App factory (LLD #5): builds a fully wired app; tests may call it for an isolated instance."""
+    application = FastAPI(
+        title=settings.PROJECT_NAME,
+        version="1.0.0",
+        lifespan=lifespan
+    )
 
-# Enterprise Observability & Gateway Middleware (Trace ID Correlation, Latency Tracking, Tenant Context)
-app.add_middleware(EnterpriseGatewayMiddleware)
+    # Configure CORS
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.get_cors_origins(),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-# Register legacy websockets directly at root for current frontend compatibility
-app.include_router(websockets_router)
+    # Centralized RFC 7807 Standard Error Handlers
 
-# Register REST endpoints under both /api (legacy compatibility) and /api/v1 (LLD v1.3 contract)
-app.include_router(health_router, tags=["Health"])
-_rest_routers = [
-    (sessions_router, "Sessions"),
-    (transcripts_router, "Transcripts"),
-    (answers_router, "Answers"),
-    (screenshots_router, "Screenshots"),
-    (resumes_router, "Resumes"),
-    (knowledge_router, "Knowledge"),
-    (jds_router, "Job Descriptions"),
-    (mock_interviews_router, "Mock Interview"),
-    (auth_router, "Authentication"),
-    (admins_router, "Admins"),
-    (notifications_router, "Notifications"),
-    (tickets_router, "Support Tickets"),
-    (platform_health_router, "Platform Health"),
-    (privacy_router, "Privacy & Consent"),
-    (platform_reports_router, "Platform Test Reports"),
-]
-for _r, _tag in _rest_routers:
-    app.include_router(_r, prefix=settings.API_V1_STR, tags=[_tag])
-    if settings.API_V1_STR != "/api/v1":
-        app.include_router(_r, prefix="/api/v1", tags=[f"{_tag} v1"])
+    application.add_exception_handler(APIException, api_exception_handler)  # type: ignore[arg-type]
+    application.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
+    application.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    application.add_exception_handler(Exception, unhandled_exception_handler)
+    application.add_exception_handler(LLMUnavailableError, _llm_unavailable_handler)
+    application.add_exception_handler(LLMStreamInterruptedError, _llm_unavailable_handler)
 
-@app.api_route("/", methods=["GET", "HEAD"])
-async def root():
-    return {
-        "message": "Welcome to the Roundmate AI Modular Realtime API",
-        "health_check": "/health",
-        "documentation": "/docs"
-    }
+    # Enterprise Observability & Gateway Middleware (Trace ID Correlation, Latency Tracking, Tenant Context)
+    application.add_middleware(EnterpriseGatewayMiddleware)
+
+    # Register legacy websockets directly at root for current frontend compatibility
+    application.include_router(websockets_router)
+
+    # Register REST endpoints under both /api (legacy compatibility) and /api/v1 (LLD v1.3 contract)
+    application.include_router(health_router, tags=["Health"])
+    _rest_routers = [
+        (sessions_router, "Sessions"),
+        (transcripts_router, "Transcripts"),
+        (answers_router, "Answers"),
+        (screenshots_router, "Screenshots"),
+        (resumes_router, "Resumes"),
+        (knowledge_router, "Knowledge"),
+        (jds_router, "Job Descriptions"),
+        (mock_interviews_router, "Mock Interview"),
+        (auth_router, "Authentication"),
+        (admins_router, "Admins"),
+        (notifications_router, "Notifications"),
+        (tickets_router, "Support Tickets"),
+        (platform_health_router, "Platform Health"),
+        (privacy_router, "Privacy & Consent"),
+        (platform_reports_router, "Platform Test Reports"),
+    ]
+    for _r, _tag in _rest_routers:
+        application.include_router(_r, prefix=settings.API_V1_STR, tags=[_tag])
+        if settings.API_V1_STR != "/api/v1":
+            application.include_router(_r, prefix="/api/v1", tags=[f"{_tag} v1"])
+
+    application.add_api_route("/", root, methods=["GET", "HEAD"])
+    return application
+
+
+app = create_app()
