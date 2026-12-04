@@ -11,6 +11,17 @@ from fastapi.testclient import TestClient
 
 import app.api.mock_interviews as mock_mod
 from app.main import app
+from app.core.deps import get_current_user
+
+# These tests exercise endpoint behaviour; auth is covered by test_mock_tts_require_auth below.
+@pytest.fixture(autouse=True)
+def _signed_in(request):
+    if request.node.name.startswith('test_mock_tts_require_auth'):
+        yield
+        return
+    app.dependency_overrides[get_current_user] = lambda: object()
+    yield
+    app.dependency_overrides.pop(get_current_user, None)
 from app.services.ai_service import LLMUnavailableError
 
 FEEDBACK_BODY = {"question": "Tell me about a project.", "user_answer": "I built a cache."}
@@ -110,3 +121,13 @@ def test_chain_puts_requested_model_first_and_dedupes(monkeypatch):
     assert chain[0] == "gpt-4o-mini"
     assert len(chain) == len(set(chain))
     assert "claude-haiku-5-5" in chain
+
+
+@pytest.mark.parametrize("path", [
+    "/api/tts/speak", "/api/mock-interview/first-question", "/api/mock-interview/feedback",
+    "/api/mock-interview/evaluate", "/api/mock-interview/normalize-memories",
+    "/api/v1/mock-interview/first-question",
+])
+def test_mock_tts_require_auth(path):
+    r = TestClient(app).post(path, json={})
+    assert r.status_code == 401

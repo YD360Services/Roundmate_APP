@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 from typing import List, Dict, Optional, Any
@@ -12,8 +12,10 @@ from typing import Callable
 from app.services.ai_service import call_llm, failover_model_chain, record_model_outcome, LLMUnavailableError
 from app.core.errors import APIException
 from app.core.config import settings
+from app.core.deps import get_current_user
 
-router = APIRouter()
+# Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user.
+router = APIRouter(dependencies=[Depends(get_current_user)])
 logger = logging.getLogger("roundmate.mock_interviews")
 
 _TTS_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
