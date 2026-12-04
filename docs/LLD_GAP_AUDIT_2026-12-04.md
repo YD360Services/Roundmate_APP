@@ -52,6 +52,78 @@ All of S1–S10 are fixed in code, with regression tests in `backend/tests/test_
   - The web app (`MockInterview.tsx`) still has its own local canned fallbacks (`buildLocalFeedback`, `mockQuestionBank`).
   - Postgres-backed CI (Alembic on pgvector) was not run locally: Docker was unavailable.
 
+
+### Phases 1–7 status (2026-12-04, uncommitted; 145 tests, ruff/mypy/pip-audit clean)
+
+Code-side work for each phase is done. What's still open is listed under each phase.
+
+**Phase 1 — schema**
+- `0005_baseline_reconcile`: guarded creation of the 6 tables and 9 columns that only existed via `create_all`. Re-running over a `create_all`-built DB is a no-op (tested). Its downgrade is refused on Postgres.
+- Prod/staging startup no longer runs `create_all` or ad-hoc ALTERs. The old startup log also printed the DB URL, which can include the password; that log line is gone.
+- `0006`:
+  - Adds `semantic_embeddings.embedding_model`.
+  - On Postgres, adds `embedding_vec vector(768)` with an HNSW cosine index.
+  - Retrieval compares only same-model vectors and uses pgvector on Postgres. This fixed mixed OpenAI/Gemini/hash vector spaces, and the hash fallback using per-process `hash()`.
+- `0007`: transcript gap columns.
+- Tests: `test_migration_drift.py` covers head vs ORM, the round-trip, and the create_all no-op.
+- **Open:**
+  - The VARCHAR(36)→uuid and timestamptz conversions need a prod schema snapshot.
+  - Legacy embedding rows (NULL model) are FTS-only until re-indexed.
+
+**Phase 2 — foundation**
+- `create_app()` factory.
+- JSON logs with redaction and `trace_id` (default in prod/staging), with redacted tracebacks.
+- Prod/staging read config only from env vars, never `.env` files.
+- WS envelope: `protocol_version` is always the integer 1, and `trace_id` is on every event.
+- **Open:** OTLP exporter; ARQ migration.
+
+**Phase 3 — live transport**
+- Per-user concurrent socket quota (Valkey, default 3, close code 4429).
+- Socket duration cap (default 4 h, close code 4408).
+- ASR disconnects are persisted as gap segments (no invented text) and emit a `transcript.gap` event.
+- On SIGTERM, `SERVER_DRAINING` is sent to clients before uvicorn closes sockets, and new sockets are refused. `--timeout-graceful-shutdown 25`.
+- **Open:** PCM framing with seq/ts. This needs web and desktop client changes.
+
+**Phase 4 — routing**
+- `ModelRegistry` circuit breakers now drive `failover_model_chain` (unhealthy providers go last).
+- REST and WS answer streams fail over across providers only before the first token (`stream_llm_with_failover`). Mock-interview calls record breaker outcomes.
+- DB-backed registry: `llm_model_registry` is seeded from the in-code defaults on first start, then used as the source of truth at startup.
+  - The table drives prices (usage cost), context and streaming support. `is_active=false` stops routing to a model.
+  - Unknown providers are ignored.
+- **Open:** the seeded prices are the old defaults and are **not verified** against provider price lists. Edit the table rows to set real prices.
+
+**Phase 5 — lifecycle**
+- The WS path writes `answer_generations` (started/completed/superseded/cancelled/failed) with a context fingerprint, and `question_events` per version.
+- Multi-label classifier:
+  - 11 question types plus multiple domains, ranked by confidence, using whole-word matching.
+  - Reports answer dimensions (experience / knowledge / reasoning).
+  - Fixed a `TypeError` in `context_service`, which joined label dicts as strings.
+- Candidate facts from resumes:
+  - Rules-based, with provenance (resume id + exact source line).
+  - Imported facts stay unverified until the user confirms them; user-confirmed facts are kept on refresh.
+  - Refresh runs on resume upload, activate and delete.
+  - Source-tagged evidence is given to the prompt and to answerability checks.
+- **Open:** provisional-answer producer and the exact-fingerprint promotion policy.
+
+**Phase 6 — retrieval and privacy**
+- ACL is applied before ranking. Vector search returns only the caller's rows; unowned rows only with `include_public`.
+- FTS previously searched every user's rows when no user was given; now it returns nothing.
+- Ingestion without an owner is rejected for private types.
+- Privacy deletion now also covers `question_events`/`predictions`, notifications, per-session and login Valkey keys, and the WS quota counter. `ai_token_usage` is de-identified.
+- Failures raise so the job retries.
+- Support tickets and email-keyed notifications are deleted too. The email is resolved server-side and never put in the job payload.
+- **Open:** versioned evidence cache; durable consent.
+
+**Phase 7 — hardening**
+- Race tests: concurrent version bumps, stale generation.
+- Security tests: ticket replay, cross-session use, concurrent consume, oversized frames.
+- The DLQ is durable in Valkey (`rm:arq:dlq`), and stored errors carry no payload text.
+- Runbook corrected.
+- **Open, needs time or live systems:** golden answer set, performance P95s, backup/restore and outage drills, staged cutover.
+
+**Not addressed:**
+- `/api/mock-interview/*` and `/api/tts/speak` authentication. It needs a web-app change.
+
 ---
 
 ## 1. Schema reconciliation (as found)

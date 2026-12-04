@@ -9,7 +9,7 @@ import httpx
 import asyncio
 from typing import Callable
 
-from app.services.ai_service import call_llm, failover_model_chain, LLMUnavailableError
+from app.services.ai_service import call_llm, failover_model_chain, record_model_outcome, LLMUnavailableError
 from app.core.errors import APIException
 from app.core.config import settings
 
@@ -141,11 +141,13 @@ async def _generate_with_failover(
                 timeout=_ATTEMPT_TIMEOUT_S,
             )
         except Exception as exc:  # provider down/timeout: try the next one
+            record_model_outcome(model, ok=False, exc=exc)
             logger.warning(f"[mock] {what}: model={model} failed ({type(exc).__name__}); trying next provider")
             continue
         got_response = True
         parsed = parse(extract_json(raw))
         if parsed is not None:
+            record_model_outcome(model, ok=True)
             return parsed
         logger.warning(f"[mock] {what}: model={model} returned unusable output; trying next provider")
     if got_response:

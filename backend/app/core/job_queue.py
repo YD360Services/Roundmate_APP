@@ -17,6 +17,9 @@ logger = logging.getLogger("roundmate.job_queue")
 FORBIDDEN_LIVE_JOB_TYPES = {"live_audio", "interim_transcript", "answer_delta", "audio_frame"}
 
 
+DLQ_KEY = "rm:arq:dlq"
+
+
 @dataclass
 class Job:
     id: str
@@ -105,7 +108,7 @@ class JobQueueManager:
         if not handler:
             job.status = "DEAD_LETTER"
             job.error = f"No handler registered for '{job.job_type}'"
-            self._failed_jobs[job.id] = job
+            await self._dead_letter(job)
             return False
 
         job.status = "PROCESSING"
@@ -115,19 +118,45 @@ class JobQueueManager:
             return True
         except Exception as exc:
             job.retry_count += 1
-            job.error = str(exc)
+            job.error = type(exc).__name__  # no payload/content in the stored error
             if job.retry_count <= job.max_retries:
                 job.status = "PENDING"
                 await self._queue.put(job)
             else:
                 job.status = "DEAD_LETTER"
-                self._failed_jobs[job.id] = job
+                await self._dead_letter(job)
             return False
 
+    async def _dead_letter(self, job: Job) -> None:
+        """Keep the job for replay: in memory, and durably in Valkey (rm:arq:dlq) so a deploy doesn't lose it."""
+        self._failed_jobs[job.id] = job
+        from app.cache.redis import redis_cache
+        if redis_cache._redis_available and redis_cache._client:
+            try:
+                await redis_cache._client.hset(DLQ_KEY, job.id, json.dumps({
+                    "id": job.id, "job_type": job.job_type, "payload": job.payload,
+                    "idempotency_key": job.idempotency_key, "tenant_id": job.tenant_id,
+                    "error": job.error, "retry_count": job.retry_count, "dead_at": time.time(),
+                }))
+            except Exception as e:
+                logger.warning(f"[JobQueue] durable DLQ write failed ({type(e).__name__})")
+
     async def replay_failed_job(self, job_id: str) -> bool:
+        from app.cache.redis import redis_cache
         job = self._failed_jobs.pop(job_id, None)
+        if not job and redis_cache._redis_available and redis_cache._client:
+            raw = await redis_cache._client.hget(DLQ_KEY, job_id)
+            if raw:
+                d = json.loads(raw)
+                job = Job(id=d["id"], job_type=d["job_type"], payload=d["payload"],
+                          idempotency_key=d.get("idempotency_key"), tenant_id=d.get("tenant_id"))
         if not job:
             return False
+        if redis_cache._redis_available and redis_cache._client:
+            try:
+                await redis_cache._client.hdel(DLQ_KEY, job_id)
+            except Exception:
+                pass
         job.retry_count = 0
         job.status = "PENDING"
         job.error = None
@@ -232,18 +261,34 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 MockInterview,
                 CandidateProfile,
                 CandidateProject,
+                QuestionEvent,
+                QuestionPrediction,
+                Notification,
+                AITokenUsage,
+                SupportTicket,
+                User,
             )
-            from sqlalchemy import delete, select
+            from sqlalchemy import delete, select, update
             import uuid as _uuid
 
+            purge_session_ids: list = []
             if database.SessionLocal is not None:
                 async with database.SessionLocal() as db:
                     if user_id:
                         await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.user_id == str(user_id)))
                         await db.execute(delete(CandidateProject).where(CandidateProject.user_id == str(user_id)))
                         await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))
+                        await db.execute(delete(Notification).where(Notification.user_id == str(user_id)))
+                        # Usage rows are kept for cost accounting but de-identified (no user/session link).
+                        await db.execute(update(AITokenUsage).where(AITokenUsage.user_id == str(user_id)).values(user_id=None, session_id=None))
                         try:
                             uid_uuid = _uuid.UUID(str(user_id))
+                            # Email-keyed records: resolve the address from the account row so the
+                            # email itself never travels in the job payload.
+                            email = (await db.execute(select(User.email).where(User.id == uid_uuid))).scalar_one_or_none()
+                            if email:
+                                await db.execute(delete(SupportTicket).where(SupportTicket.user_email == email))
+                                await db.execute(delete(Notification).where(Notification.user_email == email))
                             await db.execute(delete(Resume).where(Resume.user_id == uid_uuid))
                             await db.execute(delete(KnowledgeDocument).where(KnowledgeDocument.user_id == uid_uuid))
                             await db.execute(delete(JobDescription).where(JobDescription.user_id == uid_uuid))
@@ -257,6 +302,10 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 await db.execute(delete(TranscriptSegment).where(TranscriptSegment.session_id.in_(sid_strs)))
                                 await db.execute(delete(ConversationTurn).where(ConversationTurn.session_id.in_(sid_strs)))
                                 await db.execute(delete(AnswerGeneration).where(AnswerGeneration.session_id.in_(sid_strs)))
+                                await db.execute(delete(QuestionEvent).where(QuestionEvent.session_id.in_(sid_strs)))
+                                await db.execute(delete(QuestionPrediction).where(QuestionPrediction.session_id.in_(sid_strs)))
+                                await db.execute(update(AITokenUsage).where(AITokenUsage.session_id.in_(sid_strs)).values(user_id=None, session_id=None))
+                                purge_session_ids.extend(sid_strs)
                                 await db.execute(delete(SessionModel).where(SessionModel.id.in_(sess_ids)))
                         except ValueError:
                             pass
@@ -264,11 +313,28 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                         await db.execute(delete(SourceProvenance).where(SourceProvenance.tenant_id == str(tenant_id)))
                     await db.commit()
                     deleted_stores.append("postgres_all_user_data")
+            # Ephemeral state for every deleted session (cache loss must not leave personal data behind).
+            for sid in purge_session_ids:
+                for key in (f"session:{sid}", f"transcript:{sid}", f"rm:session:{sid}:conv_state",
+                            f"rm:session:{sid}:state", f"rm:session:{sid}:recent_turns", f"rm:session:{sid}:context_summary",
+                            f"rm:drain_checkpoint:{sid}"):
+                    await redis_cache.delete_cached_item(key)
+            if purge_session_ids:
+                deleted_stores.append("valkey_user_sessions")
+            if user_id:
+                await redis_cache.delete_cached_item(f"active_login:{user_id}")
+                await redis_cache.delete_cached_item(f"active_login_device:{user_id}")
+                await redis_cache.delete_cached_item(f"rm:user:{user_id}:ws_count")
         except Exception as e:
-            logger.error(f"[PrivacyDeletion] DB cleanup failed: {e}")
-            return {"status": "partial_error", "stores": deleted_stores, "error": str(e)}
+            # Raise so the queue retries (handlers are idempotent; LLD #48). Never report success on a partial delete.
+            logger.error(f"[PrivacyDeletion] cleanup failed ({type(e).__name__}); will retry")
+            raise
 
     return {"status": "deleted", "stores": deleted_stores}
+
+
+# Only these source types may be stored without an owner (curated, non-personal shared corpora).
+PUBLIC_SOURCE_TYPES = {"interview_bank"}
 
 
 async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -277,6 +343,9 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
     from app.services.rag_service import rag_service
     if database.SessionLocal is None:
         return {"status": "skipped", "reason": "no_db"}
+    if not payload.get("user_id") and payload.get("source_type") not in PUBLIC_SOURCE_TYPES:
+        # A missing owner would create a NULL-owner (shared) chunk visible to every user (LLD #36).
+        return {"status": "rejected", "reason": "owner_required"}
     async with database.SessionLocal() as db:
         count = await rag_service.index_document(
             db=db,
@@ -304,28 +373,19 @@ async def execute_session_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def execute_candidate_profile_refresh(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Refreshes candidate profile/memories in PostgreSQL when consent is granted."""
+    """Rebuilds resume-sourced candidate facts (with provenance) from the user's active resume.
+
+    These facts stay private to the user and are only used for their own answers, so no
+    shared-intelligence opt-in is needed (that consent governs Interview Intelligence sharing)."""
     user_id = payload.get("user_id")
     if not user_id:
         return {"status": "skipped"}
-    from app.cache.redis import redis_cache
-    raw_consent = await redis_cache.get_cached_item(f"rm:privacy:consent:{user_id}")
-    if not raw_consent or not json.loads(raw_consent).get("opt_in_consent", False):
-        return {"status": "skipped", "reason": "no_consent"}
     from app.db import database
-    from app.db.models import CandidateProfile
-    from sqlalchemy import select
-    from datetime import datetime
-    if database.SessionLocal is not None:
-        async with database.SessionLocal() as db:
-            prof = (await db.execute(select(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))).scalar_one_or_none()
-            if prof:
-                prof.profile_version = (prof.profile_version or 1) + 1
-                prof.updated_at = datetime.utcnow()
-            else:
-                db.add(CandidateProfile(user_id=str(user_id), verification_status="consented", updated_at=datetime.utcnow()))
-            await db.commit()
-    return {"status": "refreshed", "user_id": str(user_id)}
+    from app.services.candidate_facts import refresh_profile_from_active_resume
+    if database.SessionLocal is None:
+        return {"status": "skipped", "reason": "no_db"}
+    async with database.SessionLocal() as db:
+        return await refresh_profile_from_active_resume(db, str(user_id))
 
 
 async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any]:

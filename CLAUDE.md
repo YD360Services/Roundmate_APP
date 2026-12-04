@@ -26,7 +26,7 @@ conversation, retrieves context and streams a natural, spoken-style answer to th
 | `backend/app/core/` | `config.py` (settings + manual `.env` scan), `security.py` (JWT), `deps.py` (`get_current_user[_optional]`, `require_admin_user`), `rate_limiter.py`, `middleware.py` (trace ID, tenant context), `errors.py` |
 | `backend/app/db/` | SQLAlchemy 2.0 async engine (`database.py`), ORM `models.py`, `repositories.py` |
 | `backend/app/cache/redis.py` | Named "redis" but actually an **in-process TTL LRU cache** (no Redis server) |
-| `backend/migrations/` | Alembic (`0001`–`0004`; head lags the ORM, see `docs/LLD_GAP_AUDIT_2026-12-04.md` §1) |
+| `backend/migrations/` | Alembic `0001`–`0007`. Head matches the ORM (enforced by `tests/test_migration_drift.py`). Prod/staging never run `create_all`; every schema change needs a guarded migration |
 | `backend/tests/` | pytest suites |
 | `main.js`, `preload.js`, `frontend/` | Electron desktop client: main process, `contextBridge` API (`window.electronAPI`), renderer (`frontend/renderer.js` ~7k lines) |
 | `stealth_keyhook.cs/.exe`, `updater.js`, `installer.nsh` | Windows key hook, auto-update, installer |
@@ -145,7 +145,7 @@ Delete the `ci-test.db` the test command leaves behind. Desktop: `npm start` (El
 | Desktop ASR | Hard-coded Deepgram keys removed from `main.js`; `openUnifiedSessionWS` exchanges Bearer token for `/api/v1/ws/ticket` | Complete migration of direct STT to backend gateway |
 | LLM routing | Fixed `"Opus 5.5"` -> `claude-opus-5-5`; `fallback_answer()` raises `LLMUnavailableError` (503 / WS `error`), no mid-stream provider splice; mock-interview endpoints fail over across providers (`failover_model_chain`, non-streaming only), then return 503/502, never canned content | Wire `llm_adapter.py` + `ModelRegistry` circuit breakers directly into `ai_service.py` |
 | Cache / rate limit | Redis-backed `ValkeySessionCoordinator` (`0 -> 1` version alignment), Redis rate limiter (`X-Forwarded-For` trusted only in prod/staging), `rm:drain_checkpoint:{sid}` | Live Valkey integration verification on Render |
-| DB | Alembic `0001`–`0004` (`pgvector` + `transcript_segments` metadata); SQLite fallback disabled in `production`/`staging` | Live Render Postgres migration verification |
+| DB | Alembic `0001`–`0007` (reconcile, embedding_model + pgvector HNSW, gap records); Alembic owns prod schema; SQLite fallback disabled in `production`/`staging` | Live Render Postgres migration verification |
 | Workers / Drain | Jobs run in-process in the web service (no Render worker service, for cost; `backend/worker.py` exists but is not deployed); `roundmate-kv` in `render.yaml`; `LMOVE` processing lease + 5 job handlers (`privacy_deletion`, `document_ingestion`, `session_summary`, `candidate_profile_refresh`, `usage_reconciliation`) | OTLP exporter (`telemetry.py` is in-memory) |
 
 Delivery order per LLD §25: (1) Render foundation → (2) live transport → (3) transcript + conversation intelligence →

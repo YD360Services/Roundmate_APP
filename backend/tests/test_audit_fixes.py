@@ -174,6 +174,7 @@ class TestAuditFixes(unittest.TestCase):
 
         mock_engine = MagicMock()
         mock_engine.begin.side_effect = RuntimeError("postgres unreachable")
+        mock_engine.connect.side_effect = RuntimeError("postgres unreachable")
 
         async def _check():
             with patch.object(database.settings, "ENVIRONMENT", "production"), \
@@ -271,14 +272,15 @@ class TestAuditFixes(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(set(job_queue._handlers.keys())))
 
-    def test_privacy_deletion_returns_partial_error_on_db_failure(self):
+    def test_privacy_deletion_raises_for_retry_on_db_failure(self):
+        """A partial delete must never be reported as done: raise so the job queue retries (LLD #48)."""
         from unittest.mock import patch
         from app.db import database
 
         async def _check():
             with patch.object(database, "SessionLocal", side_effect=RuntimeError("db down")):
-                res = await execute_privacy_deletion({"user_id": "u-1"})
-                self.assertEqual(res["status"], "partial_error")
+                with self.assertRaises(RuntimeError):
+                    await execute_privacy_deletion({"user_id": "u-1"})
 
         asyncio.run(_check())
 

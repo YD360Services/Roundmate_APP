@@ -312,7 +312,64 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "") -> L
         resolved = resolve_model_by_task(cand, system_prompt)
         if resolved and resolved not in chain:
             chain.append(resolved)
-    return chain
+    # Health-aware (LLD #43): models whose provider/model circuit is open move to the back,
+    # so they are only tried if every healthy option already failed.
+    from app.core.model_registry import model_registry
+    healthy = [m for m in chain if model_registry.is_model_healthy(provider_of(m), m)]
+    return healthy + [m for m in chain if m not in healthy]
+
+
+def provider_of(model: str) -> str:
+    """Provider family for a resolved model id (same dispatch rules as call_llm/stream_llm)."""
+    ml = (model or "").lower()
+    if "llama" in ml or "mixtral" in ml or "gemma2" in ml or "groq" in ml or "qwen" in ml or "oss" in ml or "/" in ml:
+        return "groq"
+    if "claude" in ml or "fable" in ml or "opus" in ml:
+        return "anthropic"
+    if "grok" in ml:
+        return "xai"
+    if "gpt" in ml or "o3" in ml or "terra" in ml or "sol" in ml or "luna" in ml:
+        return "openai"
+    return "google"
+
+
+def record_model_outcome(model: str, ok: bool, exc: Optional[BaseException] = None) -> None:
+    from app.core.model_registry import model_registry
+    provider = provider_of(model)
+    if ok:
+        model_registry.record_success(provider, model)
+        return
+    code = getattr(exc, "status_code", None) or getattr(exc, "status", None) or 500
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = 500
+    model_registry.record_failure(provider, model, error_code=code)
+
+
+async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False):
+    """Like stream_llm, but if a model fails BEFORE its first token, the next healthy provider's model
+    starts the answer instead. Once a token has been yielded the model is fixed for this generation;
+    a later failure raises LLMStreamInterruptedError (never splices a second model into one answer)."""
+    last_exc: Optional[BaseException] = None
+    for candidate in failover_model_chain(model, system_prompt) or [model or ""]:
+        stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
+        try:
+            first = await stream.__anext__()
+        except StopAsyncIteration:
+            record_model_outcome(candidate, ok=True)
+            return
+        except (LLMUnavailableError, Exception) as exc:
+            last_exc = exc
+            record_model_outcome(candidate, ok=False, exc=exc)
+            logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
+            continue
+        record_model_outcome(candidate, ok=True)
+        yield first
+        async for chunk in stream:
+            yield chunk
+        return
+    raise LLMUnavailableError("All configured LLM providers are unavailable") from last_exc
 
 
 async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:

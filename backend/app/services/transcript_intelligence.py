@@ -84,6 +84,34 @@ INTENT_MAP = [
     (["explain", "what is", "tell me", "describe", "how does"], "Explain")
 ]
 
+_PHRASE_RE_CACHE: Dict[str, Any] = {}
+
+
+def _has_phrase(text: str, phrase: str) -> bool:
+    """Whole-word/phrase match ("rank" must not match "frank")."""
+    rx = _PHRASE_RE_CACHE.get(phrase)
+    if rx is None:
+        rx = re.compile(rf"(?<![a-z0-9_]){re.escape(phrase)}(?![a-z0-9_])")
+        _PHRASE_RE_CACHE[phrase] = rx
+    return rx.search(text) is not None
+
+
+# (label, confidence, trigger phrases). Several can fire for one question.
+_QUESTION_TYPE_RULES = [
+    ("experience_based", 0.88, ["have you", "tell me about a time", "your project", "did you", "in your experience", "you worked", "your role", "walk me through"]),
+    ("behavioral", 0.85, ["time when", "conflict", "disagree", "disagreement", "challenge you faced", "mistake", "leadership", "difficult situation"]),
+    ("opinion_based", 0.80, ["what do you think", "opinion", "prefer", "pros and cons", "better", "would you choose", "favourite", "favorite"]),
+    ("exploratory", 0.85, ["how would you", "suppose", "if you had to", "imagine", "what would happen", "what if"]),
+    ("design", 0.88, ["design a", "design an", "architect", "architecture", "system design", "scale this", "high level design"]),
+    ("comparison", 0.86, ["difference between", "differences", "compare", "versus", "vs", "when to use"]),
+    ("conceptual", 0.84, ["what is", "what are", "explain", "how does", "define", "describe", "meaning of"]),
+    ("coding", 0.86, ["write a", "write code", "implement", "function that", "algorithm", "time complexity", "leetcode", "query to", "write a query"]),
+    ("debugging", 0.85, ["debug", "fix", "error", "exception", "not working", "troubleshoot", "root cause", "slow query"]),
+    ("hr", 0.85, ["salary", "notice period", "why this company", "why should we hire", "expected ctc", "relocate", "weakness", "strength"]),
+    ("clarification", 0.6, ["do you mean", "can you clarify", "sorry what", "could you repeat"]),
+]
+
+
 class TranscriptIntelligenceEngine:
     def __init__(self):
         # Pre-compile triggers for micro-second question detection speed
@@ -288,6 +316,7 @@ class TranscriptIntelligenceEngine:
             "confidence": conf,
             "intent": intent,
             "category": category,
+            "categories": [d["domain"] for d in self.detect_categories(norm)] or [category],
             "difficulty": diff,
             "prediction": pred,
             "technologies": techs,
@@ -295,32 +324,56 @@ class TranscriptIntelligenceEngine:
             "vector_query": v_query
         }
 
+    def detect_categories(self, normalized_text: str, limit: int = 3) -> List[Dict[str, Any]]:
+        """All matching domains (multi-label), word-boundary matched, ranked by match count."""
+        scored = []
+        for category, patterns in PATTERN_REGISTRY["categories"].items():
+            hits = sum(1 for pat in patterns if _has_phrase(normalized_text, pat))
+            if hits:
+                scored.append({"domain": category, "matches": hits, "confidence": round(min(0.95, 0.55 + 0.15 * hits), 2)})
+        scored.sort(key=lambda d: d["matches"], reverse=True)
+        return scored[:limit]
+
     def classify_multi_label_question(self, raw_transcript: str) -> Dict[str, Any]:
         """
-        LLD v1.3 Item 30: Multi-label question & interviewer intent taxonomy.
-        Separates technical, experience_based, opinion_based, and exploratory labels
-        without requiring an extra LLM call.
+        LLD v1.3 Item 30: multi-label question type + domains + interviewer intent, rules only (no LLM call).
+        Also reports which answer dimensions apply (Item 31): practical experience, technical knowledge and
+        applied reasoning are kept separate, so missing experience never suppresses a sound technical answer.
+        "AI-use testing" is only ever a weak signal.
         """
         norm = self.normalize(raw_transcript)
-        labels: List[Dict[str, Any]] = []
+        found: Dict[str, float] = {}
 
-        if any(k in norm for k in ("have you", "tell me about a time", "your project", "did you", "in your experience")):
-            labels.append({"label": "experience_based", "confidence": 0.88})
-        if any(k in norm for k in ("what do you think", "opinion", "prefer", "pros and cons", "better")):
-            labels.append({"label": "opinion_based", "confidence": 0.80})
-        if any(k in norm for k in ("how would you", "suppose", "if you had to", "imagine", "design a")):
-            labels.append({"label": "exploratory", "confidence": 0.85})
-        if self.detect_technologies(norm) or any(k in norm for k in ("explain", "what is", "difference", "how does")):
-            labels.append({"label": "technical", "confidence": 0.90})
+        def add(label: str, conf: float) -> None:
+            found[label] = max(found.get(label, 0.0), conf)
 
-        if not labels:
-            labels.append({"label": "technical", "confidence": 0.55})
+        for label, conf, phrases in _QUESTION_TYPE_RULES:
+            if any(_has_phrase(norm, ph) for ph in phrases):
+                add(label, conf)
+        techs = self.detect_technologies(norm)
+        domains = self.detect_categories(norm)
+        if techs or any(d["domain"] not in ("Behavioral", "HR") for d in domains):
+            add("technical", 0.9 if techs else 0.75)
+        if re.match(r"^(and |but |so |what about |how about |why |then )", norm) or re.search(r"(that|it|this|those)", norm[:40]) and len(norm.split()) < 12:
+            add("follow_up", 0.6)
+        if not found:
+            add("technical", 0.55)
 
-        ai_test_signal = 0.25 if any(k in norm for k in ("ignore previous", "as an ai", "your prompt")) else 0.0
+        labels = [{"label": k, "confidence": round(v, 2)} for k, v in sorted(found.items(), key=lambda kv: kv[1], reverse=True)]
+        names = {lbl["label"] for lbl in labels}
+        dimensions = {
+            "practical_experience": bool(names & {"experience_based", "behavioral"}),
+            "technical_knowledge": bool(names & {"technical", "conceptual", "comparison", "coding", "debugging", "design"}),
+            "applied_reasoning": bool(names & {"exploratory", "design", "debugging", "opinion_based", "comparison"}),
+        }
+        ai_test_signal = 0.25 if any(k in norm for k in ("ignore previous", "as an ai", "your prompt", "are you using ai", "chatgpt")) else 0.0
         return {
             "labels": labels,
             "primary_label": labels[0]["label"],
+            "domains": domains,
+            "technologies": techs,
             "interviewer_intent": self.detect_intent(norm),
+            "answer_dimensions": dimensions,
             "ai_use_test_signal": ai_test_signal,
         }
 

@@ -4,12 +4,83 @@ import uuid
 import re
 from typing import List, Dict, Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, or_
+import sqlalchemy as sa
+from sqlalchemy import select, and_, or_, text as sql_text
+from sqlalchemy.types import UserDefinedType
 
 from app.db.models import SemanticEmbedding
-from app.services.embedding_service import embedding_service, cosine_similarity
+from app.services.embedding_service import embedding_service, cosine_similarity, DEFAULT_EMBEDDING_DIM
 
 logger = logging.getLogger("roundmate.rag_service")
+
+
+class _PgVector(UserDefinedType):
+    """Minimal pgvector type for expressions (column created by migration 0006)."""
+    cache_ok = True
+
+    def get_col_spec(self, **kw) -> str:
+        return f"vector({DEFAULT_EMBEDDING_DIM})"
+
+
+def _dialect_name(db: AsyncSession) -> str:
+    bind = db.bind
+    return bind.dialect.name if bind is not None else ""
+
+
+def pgvector_search_stmt(stmt, query_vector: List[float], limit: int):
+    """`stmt` (filtered SemanticEmbedding select) ranked by cosine distance on embedding_vec."""
+    col = sa.literal_column("semantic_embeddings.embedding_vec", _PgVector())
+    q = sa.cast(sa.bindparam("qvec", _vec_literal(query_vector), type_=sa.String), _PgVector())
+    dist = col.op("<=>", return_type=sa.Float)(q)
+    return stmt.add_columns(dist.label("dist")).where(col.isnot(None)).order_by(dist).limit(limit)
+
+
+def _vec_literal(vec: List[float]) -> str:
+    return "[" + ",".join(f"{float(x):.6f}" for x in vec) + "]"
+
+
+async def _store_pgvector(db: AsyncSession, ids_and_vectors: List[Any]) -> None:
+    """Postgres only: mirror vectors into embedding_vec (migration 0006). Best effort in a savepoint."""
+    if _dialect_name(db) != "postgresql" or not ids_and_vectors:
+        return
+    try:
+        async with db.begin_nested():
+            for rec_id, vec in ids_and_vectors:
+                await db.execute(
+                    sql_text("UPDATE semantic_embeddings SET embedding_vec = CAST(:v AS vector) WHERE id = :id"),
+                    {"v": _vec_literal(vec), "id": rec_id},
+                )
+    except Exception as e:
+        logger.warning(f"[RAGService] pgvector mirror skipped ({type(e).__name__})")
+
+
+async def _scored_vector_rows(db: AsyncSession, stmt, query: str, min_score: float, limit: int):
+    """Same-model vector search. Returns [(record, score)] best-first.
+
+    Rows are only compared with a query vector from the SAME embedding model. Postgres uses the HNSW
+    index on embedding_vec; anything else (or a pgvector failure) computes cosine in Python."""
+    query_vector, model = await embedding_service.get_embedding_with_model(query)
+    stmt = stmt.where(SemanticEmbedding.embedding_model == model)
+
+    if _dialect_name(db) == "postgresql":
+        try:
+            async with db.begin_nested():
+                rows = (await db.execute(pgvector_search_stmt(stmt, query_vector, limit))).all()
+            return [(rec, 1.0 - float(dist)) for rec, dist in rows if 1.0 - float(dist) >= min_score]
+        except Exception as e:
+            logger.warning(f"[RAGService] pgvector search unavailable ({type(e).__name__}); using in-process cosine")
+
+    records = (await db.execute(stmt)).scalars().all()
+    scored = []
+    for r in records:
+        try:
+            score = cosine_similarity(query_vector, json.loads(r.embedding_json))
+        except Exception:
+            continue
+        if score >= min_score:
+            scored.append((r, score))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:limit]
 
 class RAGService:
     """
@@ -88,7 +159,8 @@ class RAGService:
                 logger.debug(f"[RAGService] Cleanup prior embeddings skipped: {e}")
 
         # Batch embed all chunks
-        embeddings = await embedding_service.get_batch_embeddings(chunks)
+        embeddings, embed_model = await embedding_service.get_batch_embeddings_with_model(chunks)
+        to_mirror = []
         meta_str = json.dumps(metadata or {})
 
         count = 0
@@ -103,11 +175,15 @@ class RAGService:
                 chunk_text=chunk,
                 tsv_content=precomputed_tokens,
                 embedding_json=json.dumps(emb),
+                embedding_model=embed_model,
                 metadata_json=meta_str
             )
             db.add(emb_record)
+            to_mirror.append((emb_record.id, emb))
             count += 1
 
+        await db.flush()
+        await _store_pgvector(db, to_mirror)
         await db.commit()
         logger.info(f"[RAGService] Successfully indexed {count} chunks for {source_type} id={source_id}")
         return count
@@ -119,7 +195,8 @@ class RAGService:
         user_id: Optional[str] = None,
         top_k: int = 3,
         min_similarity: float = 0.35,
-        source_types: Optional[List[str]] = None
+        source_types: Optional[List[str]] = None,
+        include_public: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Executes semantic vector search against candidate knowledge base and resumes.
@@ -128,54 +205,42 @@ class RAGService:
         if not query or not query.strip():
             return []
 
-        # 1. Compute query vector
-        query_vector = await embedding_service.get_embedding(query)
-
-        # 2. Query candidate embedding records from DB
+        # ACL before ranking (LLD #36): own rows only; the shared pool only when explicitly requested.
+        if not user_id and not include_public:
+            return []
         stmt = select(SemanticEmbedding)
         conditions = []
-        if user_id:
+        if user_id and include_public:
             conditions.append(or_(SemanticEmbedding.user_id == str(user_id), SemanticEmbedding.user_id.is_(None)))
+        elif user_id:
+            conditions.append(SemanticEmbedding.user_id == str(user_id))
+        else:
+            conditions.append(SemanticEmbedding.user_id.is_(None))
         if source_types:
             conditions.append(SemanticEmbedding.source_type.in_(source_types))
+        stmt = stmt.where(and_(*conditions))
 
-        if conditions:
-            stmt = stmt.where(and_(*conditions))
-
-        result = await db.execute(stmt)
-        records = result.scalars().all()
-        if not records:
-            return []
-
-        # 3. Calculate vector similarity
-        scored_candidates = []
-        for r in records:
+        top_results = []
+        for r, score in await _scored_vector_rows(db, stmt, query, min_similarity, top_k):
             try:
-                emb = json.loads(r.embedding_json)
-                score = cosine_similarity(query_vector, emb)
-                if score >= min_similarity:
-                    meta = json.loads(r.metadata_json) if r.metadata_json else {}
-                    scored_candidates.append({
-                        "id": str(r.id),
-                        "text": r.chunk_text,
-                        "source_type": r.source_type,
-                        "source_id": r.source_id,
-                        "chunk_index": r.chunk_index,
-                        "score": round(score, 4),
-                        "metadata": meta
-                    })
-            except Exception as e:
-                logger.debug(f"[RAGService] Error parsing embedding for record {r.id}: {e}")
-
-        # 4. Sort descending by similarity score
-        scored_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)  # type: ignore[arg-type]
-        top_results = scored_candidates[:top_k]
+                meta = json.loads(r.metadata_json) if r.metadata_json else {}
+            except Exception:
+                meta = {}
+            top_results.append({
+                "id": str(r.id),
+                "text": r.chunk_text,
+                "source_type": r.source_type,
+                "source_id": r.source_id,
+                "chunk_index": r.chunk_index,
+                "score": round(score, 4),
+                "metadata": meta,
+            })
 
         # 5. Independent PostgreSQL Full-Text Search (FTS) Fallback:
         # If semantic vector search returned no results, fall back to linguistic FTS
         if not top_results:
             logger.info("[RAGService] Semantic similarity returned 0 results. Triggering PostgreSQL FTS fallback...")
-            top_results = await self.retrieve_fts(db, query, user_id, top_k)
+            top_results = await self.retrieve_fts(db, query, user_id, top_k, include_public=include_public)
 
         return top_results
 
@@ -184,7 +249,8 @@ class RAGService:
         db: AsyncSession,
         query: str,
         user_id: Optional[str] = None,
-        top_k: int = 3
+        top_k: int = 3,
+        include_public: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Independent linguistic Full-Text Search fallback.
@@ -198,9 +264,16 @@ class RAGService:
         if not search_tokens:
             return []
 
+        # ACL before matching (LLD #36). Previously no user_id meant *every* user's chunks were searched.
         stmt = select(SemanticEmbedding)
-        if user_id:
+        if user_id and include_public:
             stmt = stmt.where(or_(SemanticEmbedding.user_id == str(user_id), SemanticEmbedding.user_id.is_(None)))
+        elif user_id:
+            stmt = stmt.where(SemanticEmbedding.user_id == str(user_id))
+        elif include_public:
+            stmt = stmt.where(SemanticEmbedding.user_id.is_(None))
+        else:
+            return []
 
         result = await db.execute(stmt)
         records = result.scalars().all()
@@ -320,26 +393,21 @@ class RAGService:
         if not records:
             return []
 
-        # Path A: Vector Similarity
+        # Path A: Vector Similarity (same embedding model only; pgvector HNSW on Postgres)
         vec_candidates = []
         try:
-            query_vector = await embedding_service.get_embedding(query)
-            for r in records:
-                emb = json.loads(r.embedding_json)
-                score = cosine_similarity(query_vector, emb)
-                if score >= 0.25:
-                    vec_candidates.append({
-                        "id": str(r.id),
-                        "text": r.chunk_text,
-                        "source_type": r.source_type,
-                        "source_id": r.source_id,
-                        "user_id": r.user_id,
-                        "score": round(score, 4),
-                        "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
-                    })
-            vec_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)
+            for r, score in await _scored_vector_rows(db, stmt, query, 0.25, max(top_k * 5, 20)):
+                vec_candidates.append({
+                    "id": str(r.id),
+                    "text": r.chunk_text,
+                    "source_type": r.source_type,
+                    "source_id": r.source_id,
+                    "user_id": r.user_id,
+                    "score": round(score, 4),
+                    "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
+                })
         except Exception as e:
-            logger.debug(f"[RAGService] Vector path degraded cleanly to FTS-only: {e}")
+            logger.debug(f"[RAGService] Vector path degraded cleanly to FTS-only: {type(e).__name__}")
 
         # Path B: Lexical FTS
         search_tokens = [w.lower() for w in re.findall(r"\b\w+\b", query) if len(w) > 2]

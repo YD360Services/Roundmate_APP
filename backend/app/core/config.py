@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "local"  # local | test | staging | production
     API_V1_STR: str = "/api"
     WS_REQUIRE_AUTH: bool = False
+    # Live-session quotas (LLD #60): concurrent sockets per user, hard cap on one socket's duration.
+    WS_MAX_CONNECTIONS_PER_USER: int = 3
+    WS_MAX_SESSION_SECONDS: int = 4 * 3600
     
     # Security
     JWT_SECRET: str = ""
@@ -76,6 +79,9 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = ""
 
+    # "json" (structured, default in production/staging) or "text".
+    LOG_FORMAT: str = ""
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
@@ -112,6 +118,11 @@ class Settings(BaseSettings):
         if not self.PAYU_SALT:
             self.PAYU_SALT = env.get("PAYU_SALT") or env.get("PAYU_MERCHANT_SALT") or ""
                 
+        # Production/staging: platform env vars (Render) are the only source. Never read stray .env files
+        # from the server's filesystem (LLD #4: typed config, no hidden sources).
+        if (self.ENVIRONMENT or "local").lower() in ("production", "staging"):
+            return
+
         # Candidate .env search paths (prioritize Round-Mate-AI.env when present)
         paths = [
             os.path.join(os.path.dirname(__file__), "..", "..", "..", "Round-Mate-AI.env"),

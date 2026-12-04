@@ -2,9 +2,13 @@
 LLD v1.3 Item 59: Structured Logging with Automated Secret & PII Redaction.
 Never logs raw audio, full transcripts, prompts, API keys, or bearer tokens.
 """
+import json
 import logging
+import os
 import re
 import sys
+from datetime import datetime, timezone
+from typing import Any, Dict
 
 
 class RedactingLogFilter(logging.Filter):
@@ -33,15 +37,50 @@ class RedactingLogFilter(logging.Filter):
         return True
 
 
+class JsonLogFormatter(logging.Formatter):
+    """One JSON object per line: ts, level, logger, msg, trace_id, user_id (no content fields)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        from app.core.context import current_trace_id, current_user_id
+        payload: Dict[str, Any] = {
+            "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": RedactingLogFilter.redact_text(record.getMessage()),
+        }
+        trace_id = current_trace_id.get()
+        if trace_id:
+            payload["trace_id"] = trace_id
+        user_id = current_user_id.get()
+        if user_id:
+            payload["user_id"] = str(user_id)
+        if record.exc_info:
+            payload["exc_type"] = record.exc_info[0].__name__ if record.exc_info[0] else None
+            payload["exc"] = RedactingLogFilter.redact_text(self.formatException(record.exc_info))
+        return json.dumps(payload, ensure_ascii=False)
+
+
+class RedactingTextFormatter(logging.Formatter):
+    def formatException(self, ei) -> str:
+        return RedactingLogFilter.redact_text(super().formatException(ei))
+
+
+def _use_json() -> bool:
+    from app.core.config import settings
+    fmt = (settings.LOG_FORMAT or os.environ.get("LOG_FORMAT", "")).lower()
+    if fmt:
+        return fmt == "json"
+    return (settings.ENVIRONMENT or "local").lower() in ("production", "staging")
+
+
 def setup_logging():
     handler = logging.StreamHandler(sys.stdout)
     handler.addFilter(RedactingLogFilter())
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[handler],
+    handler.setFormatter(
+        JsonLogFormatter() if _use_json() else RedactingTextFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     )
+
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("websockets").setLevel(logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)

@@ -19,7 +19,7 @@ from app.services.context_orchestrator import context_orchestrator
 from app.services.ai_service import (
     call_gemini,
     call_llm,
-    stream_llm,
+    stream_llm_with_failover,
     resolve_model_by_task,
     LLMUnavailableError,
     LLMStreamInterruptedError,
@@ -423,7 +423,9 @@ async def generate_answer(
             c_tok = max(1, len(answer) // 4)
             m_low = (resolved_model or "gemini").lower()
             provider_name = "gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai")
-            cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
+            from app.core.model_registry import model_registry
+            reg_cost = model_registry.estimate_cost(resolved_model or "", p_tok, c_tok)
+            cost = reg_cost if reg_cost is not None else (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
             db.add(AITokenUsage(
                 user_id=str(get_user_id()) if get_user_id() else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
                 session_id=str(ctx.session_uuid),
@@ -512,7 +514,7 @@ async def generate_answer_stream(
 
     import time as _time
     stream_t0 = _time.perf_counter()
-    llm_stream = stream_llm(
+    llm_stream = stream_llm_with_failover(
         prompt=ctx.context_message,
         system_prompt=sys_prompt,
         model=payload.model,
@@ -591,6 +593,8 @@ async def generate_answer_stream(
                         p_len = len(sys_prompt) + len(ctx.context_message)
                         p_tok = max(1, p_len // 4)
                         c_tok = max(1, len(answer) // 4)
+                        from app.core.model_registry import model_registry
+                        reg_cost = model_registry.estimate_cost(resolved_model or "", p_tok, c_tok)
                         cost = 0.0
                         m_low = (resolved_model or "gemini").lower()
                         if "flash" in m_low: cost = (p_tok * 0.075 + c_tok * 0.30) / 1_000_000
@@ -599,6 +603,8 @@ async def generate_answer_stream(
                         elif "fable" in m_low or "sonnet" in m_low: cost = (p_tok * 3.00 + c_tok * 15.00) / 1_000_000
                         elif "astra" in m_low or "terra" in m_low or "gpt-4o" in m_low: cost = (p_tok * 2.50 + c_tok * 10.00) / 1_000_000
                         else: cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
+                        if reg_cost is not None:
+                            cost = reg_cost  # DB-backed registry pricing wins over the legacy heuristics
 
                         from app.db.models import AITokenUsage
                         from app.core.context import get_trace_id, get_user_id
