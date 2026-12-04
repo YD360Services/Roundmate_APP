@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger("roundmate.model_registry")
 
+_KNOWN_PROVIDERS = {"openai", "google", "anthropic", "groq", "xai"}
+
 @dataclass
 class ModelMetadata:
     id: str
@@ -42,6 +44,7 @@ class ModelRegistry:
         }
         self._failure_threshold = 3
         self._default_cooldown_seconds = 30.0
+        self._disabled: set = set()  # real_api_model ids switched off in llm_model_registry (is_active=false)
         self._init_default_models()
 
     def _init_default_models(self):
@@ -121,13 +124,73 @@ class ModelRegistry:
             self._registry[m.id] = m
 
     def get_model(self, model_id: str) -> Optional[ModelMetadata]:
-        return self._registry.get(model_id)
+        return self._registry.get(model_id) or next(
+            (m for m in self._registry.values() if m.real_api_model == model_id), None
+        )
+
+    def estimate_cost(self, model_id: str, prompt_tokens: int, completion_tokens: int) -> Optional[float]:
+        """USD cost from registry pricing (DB-backed when synced). None if the model is unknown."""
+        meta = self.get_model(model_id)
+        if meta is None:
+            return None
+        return (prompt_tokens * meta.cost_per_m_in + completion_tokens * meta.cost_per_m_out) / 1_000_000
+
+    async def sync_with_db(self, db) -> Dict[str, int]:
+        """LLD #42: the llm_model_registry table is the source of truth for models and prices.
+
+        - Empty table: seeded from the in-code defaults (so ops can then edit prices/availability in SQL).
+        - Active rows: override context window, streaming support and per-1M prices (or add new models).
+        - Inactive rows: the model is treated as unhealthy and never routed to.
+        Rows with an unknown provider or empty id are ignored (validated, never trusted blindly)."""
+        from sqlalchemy import select
+        from app.db.models import LLMModelRegistryRecord
+
+        rows = (await db.execute(select(LLMModelRegistryRecord))).scalars().all()
+        seeded = 0
+        if not rows:
+            seen = set()
+            for m in self._registry.values():
+                if m.real_api_model in seen:
+                    continue
+                seen.add(m.real_api_model)
+                db.add(LLMModelRegistryRecord(
+                    provider=m.provider, model_id=m.real_api_model, supports_streaming=m.supports_streaming,
+                    context_window=m.context_window, input_cost_per_1m=m.cost_per_m_in,
+                    output_cost_per_1m=m.cost_per_m_out, is_active=True,
+                ))
+                seeded += 1
+            await db.commit()
+            rows = (await db.execute(select(LLMModelRegistryRecord))).scalars().all()
+
+        applied = disabled = ignored = 0
+        self._disabled = set()
+        for r in rows:
+            if not r.model_id or r.provider not in _KNOWN_PROVIDERS:
+                ignored += 1
+                continue
+            if not r.is_active:
+                self._disabled.add(r.model_id)
+                disabled += 1
+                continue
+            meta = self.get_model(r.model_id)
+            if meta is None:
+                meta = ModelMetadata(id=r.model_id, provider=r.provider, real_api_model=r.model_id, display_name=r.model_id)
+                self._registry[r.model_id] = meta
+            meta.context_window = r.context_window
+            meta.supports_streaming = r.supports_streaming
+            meta.cost_per_m_in = r.input_cost_per_1m
+            meta.cost_per_m_out = r.output_cost_per_1m
+            applied += 1
+        logger.info(f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored}")
+        return {"seeded": seeded, "applied": applied, "disabled": disabled, "ignored": ignored}
 
     def is_model_healthy(self, provider: str, model_id: str) -> bool:
         """
         Checks if a model or its upstream provider is currently healthy.
         Separates model-specific quota rate-limits from whole-provider outages.
         """
+        if model_id in self._disabled:
+            return False
         # 1. Check if the entire provider is cooling down (e.g. 503 outage or 401 auth failure)
         prov_cooldown = self._provider_cooldowns.get(provider, 0.0)
         if time.time() < prov_cooldown:
