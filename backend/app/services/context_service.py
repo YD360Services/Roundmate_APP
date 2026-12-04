@@ -73,12 +73,35 @@ async def build_session_context(
     pronoun_res = context_orchestrator.resolve_pronoun_reference(
         latest_question, active_entities=conv_state.get("entities", [])
     )
+    # Structured, provenance-tagged project evidence (LLD #13). Falls back to raw resume text.
+    if user_id:
+        try:
+            from app.services.candidate_facts import candidate_evidence_text
+            evidence = await candidate_evidence_text(db, str(user_id))
+            if evidence:
+                context["candidate_evidence"] = evidence
+                # Put source-tagged evidence ahead of raw resume text so first-person claims can cite it.
+                raw_resume = context.get("resume_context") or ""
+                context["resume_context"] = (
+                    "Candidate project evidence (source-tagged; unconfirmed items are not verified):\n"
+                    + evidence
+                    + (f"\n\n{raw_resume}" if raw_resume else "")
+                )
+        except Exception as ev_err:
+            logger.debug(f"[context] candidate evidence unavailable ({type(ev_err).__name__})")
     answerability = context_orchestrator.classify_answerability_mode(
         pronoun_res["resolved_question"],
-        candidate_projects_text=context.get("resume_context", ""),
+        candidate_projects_text=context.get("candidate_evidence") or context.get("resume_context", ""),
     )
     q_class = transcript_engine.classify_multi_label_question(latest_question)
-    secondary_labels = [lbl for lbl in (q_class.get("labels") or []) if lbl != q_class.get("primary_label")]
+    # Labels are dicts; the old code compared/joined dicts as strings and raised TypeError here.
+    secondary_labels = [
+        lbl["label"] for lbl in (q_class.get("labels") or [])
+        if isinstance(lbl, dict) and lbl.get("label") != q_class.get("primary_label")
+    ]
+    context["question_labels"] = [lbl["label"] for lbl in (q_class.get("labels") or []) if isinstance(lbl, dict)]
+    context["question_domains"] = [d["domain"] for d in (q_class.get("domains") or [])]
+    context["answer_dimensions"] = q_class.get("answer_dimensions") or {}
     if secondary_labels:
         existing_focus = context.get("reasoning_focus", "")
         context["reasoning_focus"] = f"{existing_focus} Secondary dimensions: {', '.join(secondary_labels)}.".strip()

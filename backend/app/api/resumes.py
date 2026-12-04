@@ -25,6 +25,18 @@ from app.core.deps import get_current_user, _is_admin_email
 
 router = APIRouter()
 
+async def _enqueue_profile_refresh(user_id) -> None:
+    """Resume facts (LLD #13) follow the active resume: refresh on upload/activate/delete."""
+    try:
+        from app.core.job_queue import job_queue
+        await job_queue.enqueue(
+            "candidate_profile_refresh", {"user_id": str(user_id)},
+            idempotency_key=f"profile:{user_id}:{uuid.uuid4().hex[:8]}", tenant_id=str(user_id),
+        )
+    except Exception as e:
+        logger.debug(f"[resumes] profile refresh enqueue skipped ({type(e).__name__})")
+
+
 @router.post("/resumes", response_model=ResumeResponse)
 async def upload_resume(
     payload: ResumeCreate,
@@ -47,6 +59,7 @@ async def upload_resume(
         )
     except Exception:
         pass
+    await _enqueue_profile_refresh(current_user.id)
     return resume
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
@@ -121,6 +134,7 @@ async def upload_resume_file(
     except Exception as cache_err:
         logger.warning(f"Failed to cache uploaded resume: {cache_err}")
 
+    await _enqueue_profile_refresh(current_user.id)
     return resume
 
 @router.get("/resumes", response_model=List[ResumeResponse])
@@ -152,6 +166,7 @@ async def activate_resume(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resume not found"
         )
+    await _enqueue_profile_refresh(existing.user_id)
     return resume
 
 @router.delete("/resumes/{resume_id}")
@@ -172,4 +187,5 @@ async def delete_resume(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resume not found"
         )
+    await _enqueue_profile_refresh(existing.user_id)
     return {"status": "success", "message": "Resume deleted"}
