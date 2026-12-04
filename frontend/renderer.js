@@ -222,10 +222,14 @@ function safeSetItem(key, value) {
   }
 }
 
-function getAuthHeaders(extra = {}) {
-  const tok = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN)
+function getLoginToken() {
+  return (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN)
     ? AUTH_TOKEN
     : (safeGetItem('stealth_login_token') || safeGetItem('roundmate_token') || '');
+}
+
+function getAuthHeaders(extra = {}) {
+  const tok = getLoginToken();
   return tok ? { 'Authorization': `Bearer ${tok}`, ...extra } : { ...extra };
 }
 
@@ -3012,7 +3016,8 @@ startSessionBtn.addEventListener('click', async () => {
         audio_source: 'browser_tab_audio',
         model: preferredModel,
         auto_answer: autoAnswer,
-        save_transcript: saveTranscript
+        save_transcript: saveTranscript,
+        auth_token: getLoginToken()
       });
       if (session && session.token) {
         sessionToken = session.token;
@@ -3771,7 +3776,7 @@ function downsampleAndConvertToInt16(inputBuffer, inputSampleRate, targetSampleR
   return result.buffer;
 }
 
-// Function to ensure PCM Audio Processor is streaming mixed audio to Deepgram
+// Function to ensure PCM Audio Processor is streaming mixed audio to the backend live socket
 function ensureMediaRecorderRunning(forceRestart = false) {
   if (!audioCtx || audioCtx.state === 'closed') return;
 
@@ -3819,7 +3824,7 @@ async function toggleMicRecording() {
   await toggleSource('mic');
 }
 
-// Ensure Web Audio context, destination node, and Deepgram WebSocket are ready
+// Ensure Web Audio context, destination node, and the backend live socket are ready
 async function ensureAudioPipelineReady() {
   if (!audioCtx || audioCtx.state === 'closed') {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -3839,24 +3844,35 @@ async function ensureAudioPipelineReady() {
     mixedAudioGainNode.connect(audioDestNode);
   }
 
+  // Live audio goes through the backend socket for this session (auth, quotas and token metering
+  // apply there); main.js streams the PCM and relays transcript.partial / transcript.final back.
   const selectedLanguage = document.getElementById('setup-language-select')?.value || 'en';
-  window.electronAPI.startTranscription({ language: selectedLanguage });
+  window.electronAPI.startTranscription({
+    language: selectedLanguage,
+    sessionId: backendUrl ? activeSessionId : '',
+    token: getLoginToken(),
+  });
 
   if (!isSTTListenersBound) {
     isSTTListenersBound = true;
 
     window.electronAPI.onTranscriptionStatus((data) => {
-      console.log(`[Deepgram STT] Status: ${data.status} (Provider: ${data.provider})`);
+      console.log(`[Live STT] Status: ${data.status} (Provider: ${data.provider})`);
       recordBtn.style.pointerEvents = 'auto';
       if (micBtnAi) micBtnAi.style.pointerEvents = 'auto';
 
       if (data.status === 'listening') {
         ensureMediaRecorderRunning(true);
-      } else if (data.status === 'error' || data.status === 'closed') {
-        const errMsg = data.error || data.reason || '401 Unauthorized';
-        console.warn(`[Deepgram STT] Connection ${data.status}: ${errMsg}`);
-        if (errMsg.includes('401') || data.status === 'error') {
-          showInlineError('Deepgram API Key is invalid or out of credits (401 Unauthorized). Please update DEEPGRAM_API_KEY in .env file.', transcriptBlock);
+      } else if (data.status === 'error' && data.code === 'NO_BACKEND_SESSION') {
+        showInlineError('Live transcription needs a signed-in session. Sign in and start a new session to transcribe.', transcriptBlock);
+      } else if (data.status === 'error') {
+        console.warn(`[Live STT] Connection error: ${data.error || ''}`);
+        showInlineError('Could not connect to live transcription. Check your connection and try again.', transcriptBlock);
+      } else if (data.status === 'closed') {
+        // 44xx closes arrive as unified-ws-event errors (handled below); this is a drop that ran out of retries.
+        console.warn(`[Live STT] Connection closed (code ${data.code || ''}): ${data.reason || ''}`);
+        if (isRecording) {
+          showInlineError('Live transcription disconnected. Toggle the mic or audio off and on to reconnect.', transcriptBlock);
         }
       }
     });
@@ -3873,6 +3889,12 @@ async function ensureAudioPipelineReady() {
           console.log(`[PredictivePreview] ${msg.predicted_question} (${msg.confidence || 0})`);
         } else if ((evt === 'transcript.final' || evt === 'transcript.partial') && msg.text) {
           handleTranscriptChunk(msg.text, evt === 'transcript.final');
+        } else if (evt === 'error' && (msg.code === 'TOKENS_EXHAUSTED' || msg.payload?.code === 'TOKENS_EXHAUSTED')) {
+          // The server stopped live time: the session token balance ran out (close code 4402).
+          showInlineError('Your session tokens are used up. Top up or upgrade in the RoundMate web app to continue.', transcriptBlock);
+          Promise.resolve().then(() => endSession()).catch((e) => console.warn('[Entitlement] endSession failed:', e && e.message));
+        } else if (evt === 'error' && msg.code === 'SESSION_REFUSED') {
+          showInlineError(msg.message || 'The server refused this live session.', transcriptBlock);
         }
       });
     }

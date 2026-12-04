@@ -213,6 +213,39 @@ def build_system_prompt(
     return "\n\n".join(s.strip() for s in sections if s and s.strip())
 
 
+_CHARS_PER_TOKEN = 4  # rough estimate; good enough for a budget, not for billing
+
+# Trim order when over budget (LLD #39): lowest value per token goes first. Conversation history
+# keeps its most recent end; documents keep their beginning.
+_TRIM_ORDER = ("transcript", "history", "knowledge", "jd", "resume")
+_KEEP_TAIL = {"transcript", "history"}
+
+
+def _trim(body: str, max_chars: int, keep_tail: bool) -> str:
+    if len(body) <= max_chars:
+        return body
+    if max_chars <= 1:
+        return ""
+    keep = max_chars - 1  # the "…" marker counts toward the budget
+    return ("…" + body[-keep:]) if keep_tail else (body[:keep] + "…")
+
+
+def fit_context_to_budget(parts: Dict[str, str], token_budget: int) -> Dict[str, str]:
+    """Shrink sections, lowest-priority first, until the estimated tokens fit the budget."""
+    budget_chars = max(0, int(token_budget) * _CHARS_PER_TOKEN)
+    out = {k: (v or "") for k, v in parts.items()}
+    over = sum(len(v) for v in out.values()) - budget_chars
+    for key in _TRIM_ORDER:
+        if over <= 0:
+            break
+        body = out.get(key, "")
+        if not body:
+            continue
+        out[key] = _trim(body, max(0, len(body) - over), key in _KEEP_TAIL)
+        over -= len(body) - len(out[key])
+    return out
+
+
 def build_context_message(
     question: str,
     role_info: str = "",
@@ -221,20 +254,34 @@ def build_context_message(
     knowledge_context: str = "",
     history: str = "",
     transcript: str = "",
+    token_budget: Optional[int] = None,
 ) -> str:
-    """User message: the candidate's background as plain data, then the question. No instructions."""
+    """User message: the candidate's background as plain data, then the question. No instructions.
+    The question and role line are never trimmed; the other sections are fitted to `token_budget`
+    (default settings.CONTEXT_TOKEN_BUDGET), lowest-priority first (LLD #39)."""
+    from app.core.config import settings
+    parts = {
+        "jd": "" if _is_empty(jd_context) else jd_context.strip(),
+        "resume": "" if _is_empty(resume_context) else resume_context.strip(),
+        "knowledge": "" if _is_empty(knowledge_context) else knowledge_context.strip(),
+        "history": "" if _is_empty(history) else history.strip(),
+        "transcript": "" if _is_empty(transcript) else transcript.strip(),
+    }
+    fixed_tokens = (len(question or "") + (0 if _is_empty(role_info) else len(role_info))) // _CHARS_PER_TOKEN
+    budget = int(token_budget if token_budget is not None else settings.CONTEXT_TOKEN_BUDGET)
+    parts = fit_context_to_budget(parts, max(0, budget - fixed_tokens))
     sections = []
     if not _is_empty(role_info):
         sections.append(role_info.strip())
-    for title, body in (
-        ("Job description", jd_context),
-        ("Candidate background (resume)", resume_context),
-        ("Candidate's prepared answers and notes", knowledge_context),
-        ("Already asked earlier in this interview (don't repeat these answers)", history),
-        ("Conversation so far", transcript),
+    for title, key in (
+        ("Job description", "jd"),
+        ("Candidate background (resume)", "resume"),
+        ("Candidate's prepared answers and notes", "knowledge"),
+        ("Already asked earlier in this interview (don't repeat these answers)", "history"),
+        ("Conversation so far", "transcript"),
     ):
-        if not _is_empty(body):
-            sections.append(f"## {title}\n{body.strip()}")
+        if parts[key]:
+            sections.append(f"## {title}\n{parts[key]}")
     sections.append(f"## Question to answer now\n{(question or '').strip()}")
     return "\n\n".join(sections)
 

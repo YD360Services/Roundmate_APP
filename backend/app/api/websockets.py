@@ -8,7 +8,7 @@ import uuid
 import time
 
 from app.core.config import settings
-from app.services.deepgram_service import DeepgramService, ASRReconnectManager
+from app.services.deepgram_service import DeepgramService, ASRReconnectManager, normalize_speechmatics_event, parse_raw_audio_format
 from app.services.audio_validator import AudioFrameValidator
 from app.services.transcript_vocab import correct_transcript, correct_transcript_with_confidence, is_software_role, keyterms
 from app.cache.redis import redis_cache, ValkeySessionCoordinator
@@ -90,6 +90,22 @@ class PriorityOutboundQueue:
         self._queue.task_done()
 
 
+def _validate_envelope(payload: dict) -> bool:
+    """Check an outbound frame against WSStandardEnvelope (LLD #16). A frame that fails is still sent
+    (dropping it would stall the client) but is logged by event name and counted, never by content."""
+    from pydantic import ValidationError
+    from app.schemas.websocket_events import WSStandardEnvelope
+    try:
+        WSStandardEnvelope.model_validate(payload)
+        return True
+    except ValidationError as ve:
+        from app.core.telemetry import metrics_registry
+        metrics_registry.incr("ws.envelope_invalid")
+        fields = ",".join(str(e.get("loc", ("?",))[0]) for e in ve.errors())
+        logger.warning(f"[WS:Envelope] invalid frame event={payload.get('event')} fields={fields}")
+        return False
+
+
 async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebSocket] = None):
     """
     Serializes all outbound WebSocket events through PriorityOutboundQueue,
@@ -97,6 +113,11 @@ async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebS
     """
     if "protocol_version" not in payload:
         payload["protocol_version"] = 1
+    # LLD #16: `type` is canonical, `event` is the alias the desktop client reads. Keep them equal.
+    if not payload.get("event") and payload.get("type"):
+        payload["event"] = payload["type"]
+    if not payload.get("type") and payload.get("event"):
+        payload["type"] = payload["event"]
     if "event_id" not in payload:
         payload["event_id"] = str(uuid.uuid4())
     if "session_id" not in payload:
@@ -108,6 +129,7 @@ async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebS
     if not payload.get("trace_id"):
         from app.core.context import get_trace_id
         payload["trace_id"] = get_trace_id() or f"ws-{session_id}"
+    _validate_envelope(payload)
 
     queue = _outbound_queues.get(session_id)
     if queue:
@@ -150,26 +172,66 @@ async def stream_answer_over_websocket(
     answer_id = answer_id or str(uuid.uuid4())
     question_id = question_id or str(uuid.uuid4())
     gen_meta: Dict[str, Any] = {"model": model, "fingerprint": None, "question_version": 0}
+    gen_write_lock = asyncio.Lock()
 
-    def _record_gen(status: str, answer_text: Optional[str] = None) -> None:
-        """answer_generations lifecycle on the live path (LLD #12/#45). Fire-and-forget, never blocks tokens."""
+    def _record_gen(status: str, answer_text: Optional[str] = None, validation_status: Optional[str] = None) -> None:
+        """answer_generations lifecycle on the live path (LLD #12/#45). Fire-and-forget, never blocks tokens.
+        Writes for one generation run in order under a lock: otherwise "started" and "completed" race,
+        both insert, the unique generation_id rejects one, and a fast answer's final status is lost."""
+        async def _write():
+            async with gen_write_lock:
+                try:
+                    from app.db.database import SessionLocal as _SL
+                    from app.services.response_validator import AnswerProvenanceService
+                    from app.services.ai_service import provider_of
+                    if _SL is None:
+                        return
+                    async with _SL() as gdb:
+                        await AnswerProvenanceService.persist_generation(
+                            gdb, generation_id=answer_id, session_id=session_id, question_id=question_id,
+                            question_version=int(gen_meta["question_version"] or 0), generation_version=version,
+                            is_provisional=is_provisional, status=status,
+                            provider=provider_of(gen_meta["model"] or ""), model_id=gen_meta["model"],
+                            context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
+                            validation_status=validation_status,
+                        )
+                except Exception as gen_err:
+                    logger.debug(f"[WS] answer_generations write skipped ({type(gen_err).__name__})")
+        asyncio.create_task(_write())
+
+    def _record_usage(duration_ms: int, answer_text: str) -> None:
+        """ai_token_usage for WS answers (LLD #14), idempotent on generation_id. Fire-and-forget."""
         async def _write():
             try:
+                from sqlalchemy import select
                 from app.db.database import SessionLocal as _SL
-                from app.services.response_validator import AnswerProvenanceService
+                from app.db.models import AITokenUsage
                 from app.services.ai_service import provider_of
+                from app.core.model_registry import model_registry
+                from app.core.context import get_trace_id
                 if _SL is None:
                     return
-                async with _SL() as gdb:
-                    await AnswerProvenanceService.persist_generation(
-                        gdb, generation_id=answer_id, session_id=session_id, question_id=question_id,
-                        question_version=int(gen_meta["question_version"] or 0), generation_version=version,
-                        is_provisional=is_provisional, status=status,
-                        provider=provider_of(gen_meta["model"] or ""), model_id=gen_meta["model"],
-                        context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
-                    )
-            except Exception as gen_err:
-                logger.debug(f"[WS] answer_generations write skipped ({type(gen_err).__name__})")
+                m = gen_meta["model"] or "unknown"
+                p_tok = max(1, int(gen_meta.get("prompt_chars") or 0) // 4)
+                c_tok = max(1, len(answer_text) // 4)
+                reg_cost = model_registry.estimate_cost(m, p_tok, c_tok)
+                cost = reg_cost if reg_cost is not None else 0.0
+                async with _SL() as udb:
+                    exists = (await udb.execute(
+                        select(AITokenUsage.id).where(AITokenUsage.generation_id == answer_id)
+                    )).first()
+                    if exists:
+                        return
+                    udb.add(AITokenUsage(
+                        user_id=gen_meta.get("user_id"), session_id=session_id,
+                        endpoint="/ws/answer", model=m, provider=provider_of(m) or "unknown",
+                        prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=p_tok + c_tok,
+                        estimated_cost_usd=round(float(cost), 6), duration_ms=duration_ms,
+                        trace_id=get_trace_id(), generation_id=answer_id,
+                    ))
+                    await udb.commit()
+            except Exception as u_err:
+                logger.debug(f"[WS] ai_token_usage write skipped ({type(u_err).__name__})")
         asyncio.create_task(_write())
 
     active_q_v, active_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
@@ -179,8 +241,11 @@ async def stream_answer_over_websocket(
         return
 
     start_time = time.time()
-    accumulated_chunks = []
+    accumulated_chunks: List[str] = []
     seq = 0
+    answer_chars = 0
+    truncated = False
+    max_chars = int(settings.WS_MAX_ANSWER_CHARS)
 
     try:
         from app.db.database import SessionLocal
@@ -211,6 +276,13 @@ async def stream_answer_over_websocket(
             )
             resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
             gen_meta["model"] = resolved_model
+            gen_meta["allow_first_person_claims"] = bool(
+                (ctx_dict.get("answerability") or {}).get("allow_first_person_claims", True)
+            )
+            gen_meta["user_id"] = str(sess_obj.user_id) if sess_obj is not None and getattr(sess_obj, "user_id", None) else None
+            gen_meta["prompt_chars"] = len(sys_prompt) + len(context_prompt)
+            gen_meta["intent"] = (ctx_dict.get("question_classification") or {}).get("primary_label")
+            gen_meta["resolution"] = ctx_dict.get("pronoun_resolution")
             # Context fingerprint (LLD #39): exact identity of what the model was given. Promotion of a
             # provisional answer to final is only allowed when this matches exactly.
             import hashlib as _hashlib
@@ -258,7 +330,14 @@ async def stream_answer_over_websocket(
                 _record_gen("superseded")
                 return
 
+            if not chunk:
+                continue
+            if answer_chars + len(chunk) > max_chars:
+                # LLD #31: bounded answer. Send what fits, then stop the provider stream.
+                chunk = chunk[: max(0, max_chars - answer_chars)]
+                truncated = True
             seq += 1
+            answer_chars += len(chunk)
             accumulated_chunks.append(chunk)
 
             delta_event = "answer.provisional.delta" if is_provisional else "answer.final.delta"
@@ -272,18 +351,37 @@ async def stream_answer_over_websocket(
                 "generation_id": answer_id,
                 "answer_id": answer_id,
                 "generation_version": version,
-                "seq": seq,
-                "text": chunk,
                 "payload": {
+                    "delta_index": seq,
                     "delta_text": chunk,
                     "accumulated_length": len("".join(accumulated_chunks)),
                     "is_speculative": is_provisional
                 }
             }, client_ws=client_ws)
+            if truncated:
+                break
 
         duration_ms = (time.time() - start_time) * 1000
         full_answer = "".join(accumulated_chunks)
-        _record_gen("completed", full_answer)
+        if not full_answer.strip():
+            # LLD #31: an empty stream is a failed generation, not an empty answer.
+            from app.services.ai_service import LLMStreamInterruptedError
+            raise LLMStreamInterruptedError("empty model output")
+        # LLD #14/#15: deterministic first-person claim guard on the live path (same check as REST).
+        from app.services.response_validator import ResponseValidator
+        claim = ResponseValidator.check_unsupported_first_person_claims(
+            full_answer, bool(gen_meta.get("allow_first_person_claims", True))
+        )
+        validation = {
+            "first_person_claims_ok": bool(claim["valid"]),
+            "flagged_count": len(claim["flagged_phrases"]),
+            "truncated": truncated,
+        }
+        if not claim["valid"]:
+            from app.core.telemetry import metrics_registry
+            metrics_registry.incr("answers.claim_guard_flagged")
+        _record_gen("completed", full_answer, "passed" if claim["valid"] else "flagged")
+        _record_usage(int(duration_ms), full_answer)
 
         if is_provisional:
             await send_ws_event(session_id, {
@@ -297,7 +395,8 @@ async def stream_answer_over_websocket(
                 "payload": {
                     "full_text": full_answer,
                     "tokens": max(1, len(full_answer) // 4),
-                    "duration_ms": duration_ms
+                    "duration_ms": duration_ms,
+                    "validation": validation,
                 }
             }, client_ws=client_ws)
         else:
@@ -311,14 +410,12 @@ async def stream_answer_over_websocket(
                 "generation_id": answer_id,
                 "answer_id": answer_id,
                 "generation_version": version,
-                "full_answer": full_answer,
-                "tokens": max(1, len(full_answer) // 4),
-                "duration_ms": duration_ms,
                 "payload": {
                     "full_text": full_answer,
                     "tokens": max(1, len(full_answer) // 4),
                     "duration_ms": duration_ms,
-                    "model_resolved": resolved_model
+                    "model_resolved": resolved_model,
+                    "validation": validation,
                 }
             }, client_ws=client_ws)
 
@@ -348,6 +445,24 @@ async def stream_answer_over_websocket(
                             answer=full_answer,
                             source_type=source_type
                         )
+                        # conversation_turns (LLD #12/#29): one durable row per finalized Q/A turn.
+                        from sqlalchemy import func, select
+                        from app.db.models import ConversationTurn
+                        n_turns = (await db.execute(
+                            select(func.count(ConversationTurn.id)).where(ConversationTurn.session_id == session_id)
+                        )).scalar() or 0
+                        db.add(ConversationTurn(
+                            session_id=session_id,
+                            tenant_id=gen_meta.get("user_id"),
+                            turn_index=int(n_turns) + 1,
+                            question_id=question_id,
+                            final_question=question,
+                            final_answer=full_answer,
+                            generation_id=target_answer_id,
+                            intent=(str(gen_meta["intent"])[:100] if gen_meta.get("intent") else None),
+                            latency_ms=int(duration_ms),
+                            resolution_json=json.dumps(gen_meta["resolution"]) if gen_meta.get("resolution") else None,
+                        ))
                         await db.commit()
                         logger.info(f"[WS:Persist] Atomically committed QA exchange for answer {target_answer_id} v{target_version}")
                 except Exception as p_err:
@@ -669,6 +784,62 @@ async def _record_question_event(session_id: str, question_id: str, question_ver
         logger.debug(f"[WS] question_events write skipped ({type(e).__name__})")
 
 
+async def _record_prediction(session_id: str, prediction_id: str, question: str, confidence: float) -> None:
+    """question_predictions (LLD #12/#24): every previewed speculative question, for survival-rate tracking."""
+    try:
+        import hashlib
+        from app.db.database import SessionLocal
+        from app.db.models import QuestionPrediction
+        if SessionLocal is None or not question:
+            return
+        async with SessionLocal() as db:
+            db.add(QuestionPrediction(
+                prediction_id=prediction_id, session_id=session_id, question_id="default",
+                predicted_question=question, confidence=float(confidence or 0.0),
+                fingerprint=hashlib.sha256(question.strip().lower().encode("utf-8")).hexdigest(),
+            ))
+            await db.commit()
+    except Exception as e:
+        logger.debug(f"[WS] question_predictions write skipped ({type(e).__name__})")
+
+
+async def _mark_prediction_promoted(session_id: str, prediction_id: Optional[str], question_id: str) -> None:
+    """A client answer.request that echoes a preview's prediction_id promotes that prediction."""
+    if not prediction_id:
+        return
+    try:
+        from sqlalchemy import update
+        from app.db.database import SessionLocal
+        from app.db.models import QuestionPrediction
+        if SessionLocal is None:
+            return
+        async with SessionLocal() as db:
+            await db.execute(update(QuestionPrediction).where(
+                QuestionPrediction.session_id == session_id, QuestionPrediction.prediction_id == prediction_id,
+            ).values(was_promoted=True, question_id=question_id))
+            await db.commit()
+    except Exception as e:
+        logger.debug(f"[WS] prediction promotion skipped ({type(e).__name__})")
+
+
+async def _send_question_preview(client_ws: WebSocket, session_id: str, pred: dict) -> None:
+    prediction_id = str(uuid.uuid4())
+    asyncio.create_task(_record_prediction(session_id, prediction_id, pred["question"], pred.get("confidence", 0.0)))
+    await _send_ws_event(client_ws, session_id, {
+        "protocol_version": 1,
+        "event": "question.preview",
+        "type": "predictive_preview",
+        "session_id": session_id,
+        "prediction_id": prediction_id,
+        "predicted_question": pred["question"],
+        "confidence": pred["confidence"],
+        "category": pred["category"],
+        "intent": pred["intent"],
+        "payload": {"prediction_id": prediction_id, "predicted_question": pred["question"],
+                    "confidence": pred["confidence"]},
+    })
+
+
 async def _persist_gap(session_id: str, principal: Optional[dict], reason: str) -> Optional[Any]:
     """Durable discontinuity record (LLD #20). Never invents words: raw_text stays empty."""
     try:
@@ -716,42 +887,181 @@ async def _close_gap(gap_id: Any, started_at: float) -> None:
         logger.debug(f"[ASR gap] close failed: {type(e).__name__}")
 
 
+class LiveSessionMeter:
+    """Meters connected live time per session against the user's server-side entitlement.
+
+    Block k (LIVE_TOKEN_BLOCK_COST tokens for LIVE_TOKEN_BLOCK_MINUTES) is charged once the
+    session's metered time reaches k blocks; block 0 at start. Metered seconds live in Valkey
+    (`rm:session:{id}:metered_s`) and charges in token_ledger (unique per session+block), so
+    reconnects, drains and other workers continue the same meter instead of charging again.
+    In "shadow" mode a failed charge is only logged and counted; in "enforce" it ends the session.
+    """
+    TICK_S = 30
+
+    def __init__(self, user_id: str, session_id: str):
+        self.user_id, self.session_id = user_id, session_id
+        self.key = f"rm:session:{session_id}:metered_s"
+        self.paid = 0
+        self.unlimited = False
+        self._last = time.monotonic()
+
+    async def _charge_next(self) -> bool:
+        from app.db import database
+        from app.services import entitlements as ent
+        from app.core.telemetry import metrics_registry
+        async with database.SessionLocal() as db:
+            res = await ent.charge_live_block(db, self.user_id, self.session_id, self.paid)
+        if res.reason == "unlimited":
+            self.unlimited = True
+            return True
+        if res.ok:
+            self.paid += 1
+            metrics_registry.incr("entitlement.blocks_charged" if res.reason == "charged" else "entitlement.blocks_reused")
+            return True
+        metrics_registry.incr("entitlement.insufficient_tokens")
+        logger.info(f"[Entitlement] {ent.mode()}: insufficient tokens user_id={self.user_id} block={self.paid}")
+        if ent.mode() == "shadow":
+            # Shadow never blocks: count the block as unpaid and move on, so the next attempt is
+            # the next half hour, not every tick.
+            self.paid += 1
+        return False
+
+    async def open(self) -> bool:
+        """Charge whatever is due at connect (block 0 for a new session). False = not entitled."""
+        from app.db import database
+        from app.services import entitlements as ent
+        try:
+            async with database.SessionLocal() as db:
+                self.paid = await ent.paid_blocks(db, self.session_id)
+            used = int(await redis_cache._get(self.key) or 0)
+            if used >= ent.block_due_at(self.paid):
+                return await self._charge_next()
+            return True
+        except Exception as e:
+            # Billing must not take the live path down: fail open, but loudly.
+            logger.error(f"[Entitlement] check failed ({type(e).__name__}); allowing session")
+            return True
+
+    async def flush(self) -> int:
+        now = time.monotonic()
+        elapsed, self._last = now - self._last, now
+        if elapsed < 1:
+            return int(await redis_cache._get(self.key) or 0)
+        return await redis_cache._incr_by(self.key, int(round(elapsed)), ttl=2 * 86400)
+
+    async def run(self, client_ws: WebSocket) -> None:
+        from app.services import entitlements as ent
+        while True:
+            await asyncio.sleep(self.TICK_S)
+            if self.unlimited:
+                await self.flush()
+                continue
+            try:
+                used = await self.flush()
+                if used < ent.block_due_at(self.paid) or await self._charge_next():
+                    continue
+            except Exception as e:
+                logger.error(f"[Entitlement] meter tick failed ({type(e).__name__})")
+                continue
+            if ent.mode() != "enforce":
+                continue
+            try:
+                await client_ws.send_json({
+                    "protocol_version": 1, "event": "error", "type": "error", "session_id": self.session_id,
+                    "code": "TOKENS_EXHAUSTED", "retryable": False,
+                    "message": "Your session tokens are used up. Top up or upgrade to continue.",
+                    "payload": {"code": "TOKENS_EXHAUSTED", "retryable": False},
+                })
+                await client_ws.close(code=4402, reason="Session tokens used up")
+            except Exception:
+                pass
+            return
+
+
+async def reject_ws(client_ws: WebSocket, code: int, reason: str) -> None:
+    """Refuse a socket so the client actually sees `code` (LLD #44).
+
+    Closing before accept() makes Starlette answer the HTTP upgrade with 403, and browsers then
+    report close code 1006 with no reason, so the client cannot tell "log in again" (4401) from
+    "too many sockets" (4429) or "restarting" (1012). Accept first, then close with the code.
+    """
+    from starlette.websockets import WebSocketState
+    try:
+        if getattr(client_ws, "client_state", None) == WebSocketState.CONNECTING:
+            await client_ws.accept()
+        await client_ws.close(code=code, reason=reason)
+    except Exception as e:
+        logger.debug(f"[WS] reject close failed: {type(e).__name__}")
+
+
 async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
     if _draining:
-        await client_ws.close(code=1012, reason="Server restarting")
+        await reject_ws(client_ws, 1012, "Server restarting")
         return
+    # Auth runs on the handshake before accept(); no audio is read from an unauthenticated socket.
     principal = await validate_ws_handshake(client_ws, session_id)
     if principal is None:
-        await client_ws.close(code=4401, reason="Unauthorized WebSocket handshake")
+        await reject_ws(client_ws, 4401, "Unauthorized WebSocket handshake")
         return
 
-    # LLD #60 quotas: concurrent live sockets per user, and a hard cap on one socket's lifetime.
+    # LLD #60 quotas, per plan (plan_limits table; NULL falls back to the global settings):
+    # concurrent live sockets, one socket's lifetime, daily live-audio minutes, daily answers.
+    from app.services import plan_limits as plan_quota
     user_id = principal.get("user_id")
-    if user_id and not await redis_cache.acquire_user_ws_slot(
-        str(user_id), settings.WS_MAX_CONNECTIONS_PER_USER, ttl_seconds=settings.WS_MAX_SESSION_SECONDS + 600
-    ):
-        await client_ws.close(code=4429, reason="Too many live connections for this account")
+    limits = await plan_quota.limits_for_user(user_id)
+    principal["limits"] = limits
+    audio_left = await plan_quota.audio_seconds_remaining(user_id, limits)
+    if audio_left is not None and audio_left <= 0:
+        await reject_ws(client_ws, 4430, "Daily live-audio limit reached for this plan")
         return
+
+    # Entitlement (option A): the server decides whether this user may run live time, and meters it.
+    from app.services import entitlements as ent
+    meter: Optional[LiveSessionMeter] = None
+    if user_id and ent.mode() != "off":
+        meter = LiveSessionMeter(str(user_id), session_id)
+        if not await meter.open() and ent.mode() == "enforce":
+            await reject_ws(client_ws, 4402, "Not enough session tokens. Top up or upgrade to continue.")
+            return
+    if user_id and not await redis_cache.acquire_user_ws_slot(
+        str(user_id), limits.concurrent_sockets, ttl_seconds=limits.session_seconds + 600
+    ):
+        await reject_ws(client_ws, 4429, "Too many live connections for this account")
+        return
+
+    run_for = limits.session_seconds if audio_left is None else min(limits.session_seconds, audio_left)
+    daily_cap_hit = audio_left is not None and audio_left < limits.session_seconds
 
     async def _duration_watchdog():
-        await asyncio.sleep(settings.WS_MAX_SESSION_SECONDS)
+        await asyncio.sleep(run_for)
+        code, close_code, message = (
+            ("DAILY_AUDIO_LIMIT", 4430, "Daily live-audio limit for this plan reached.")
+            if daily_cap_hit else
+            ("SESSION_DURATION_LIMIT", 4408, "Live session reached its maximum length. Reconnect to continue.")
+        )
         try:
             await client_ws.send_json({
-                "protocol_version": 1, "event": "error", "session_id": session_id,
-                "code": "SESSION_DURATION_LIMIT", "retryable": True,
-                "message": "Live session reached its maximum length. Reconnect to continue.",
+                "protocol_version": 1, "event": "error", "type": "error", "session_id": session_id,
+                "code": code, "retryable": not daily_cap_hit, "message": message,
             })
-            await client_ws.close(code=4408, reason="Session duration limit")
+            await client_ws.close(code=close_code, reason=message[:120])
         except Exception:
             pass
 
+    started = time.monotonic()
     watchdog = asyncio.create_task(_duration_watchdog())
+    meter_task = asyncio.create_task(meter.run(client_ws)) if meter is not None else None
     try:
         await _run_websocket_proxy_inner(client_ws, session_id, principal)
     finally:
         watchdog.cancel()
+        if meter_task is not None:
+            meter_task.cancel()
+            if meter is not None:
+                await meter.flush()
         if user_id:
             await redis_cache.release_user_ws_slot(str(user_id))
+            await plan_quota.record_audio_seconds(user_id, time.monotonic() - started)
 
 
 async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, principal: dict):
@@ -779,7 +1089,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             pass
 
     writer_task = asyncio.create_task(dedicated_writer_loop())
-    
+    await resume_from_drain_checkpoint(session_id)
+
     # Extract language from query params (e.g. ?language=hi or ?lang=te)
     requested_lang = (
         client_ws.query_params.get('language') or 
@@ -788,7 +1099,14 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     ).strip()
 
     software = await _session_is_software(session_id)
-    dg_url = DeepgramService.get_websocket_url(language=requested_lang, keyterms=keyterms(software))
+    # Audio format: the web app sends webm/opus (no params); the desktop sends raw PCM and says so
+    # with ?encoding=linear16&sample_rate=16000. Values outside the allow-list fall back to containerized.
+    raw_audio = parse_raw_audio_format(
+        client_ws.query_params.get('encoding'), client_ws.query_params.get('sample_rate')
+    )
+    dg_url = DeepgramService.get_websocket_url(
+        language=requested_lang, keyterms=keyterms(software), audio_format=raw_audio
+    )
     client_id = str(uuid.uuid4())
     # Track this active socket connection in Redis
     await redis_cache.track_websocket(session_id, client_id, register=True)
@@ -820,9 +1138,10 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                 sm_lang = requested_lang.split("-")[0].lower() if requested_lang else "en"
                 start_msg = {
                     "message": "StartRecognition",
-                    "audio_format": {
-                        "type": "file"
-                    },
+                    "audio_format": (
+                        {"type": "raw", "encoding": "pcm_s16le", "sample_rate": raw_audio["sample_rate"]}
+                        if raw_audio else {"type": "file"}
+                    ),
                     "transcription_config": {
                         "language": sm_lang,
                         "operating_point": "enhanced",
@@ -852,24 +1171,11 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         except Exception:
                             continue
                             
-                        msg_type = data.get("message")
-                        if msg_type in ("AddTranscript", "AddPartialTranscript"):
-                            transcript = data.get("metadata", {}).get("transcript", "").strip()
-                            if not transcript and data.get("results"):
-                                words = []
-                                for res_item in data.get("results", []):
-                                    alts = res_item.get("alternatives", [])
-                                    if alts and alts[0].get("content"):
-                                        words.append(alts[0]["content"])
-                                transcript = " ".join(words).strip()
-
-                            if not transcript:
-                                continue
-                            transcript = correct_transcript(transcript, software)
-
-                            is_final = (msg_type == "AddTranscript")
-                            # In Speechmatics, AddTranscript is always a complete finalized segment
-                            speech_final = is_final
+                        sm_norm = normalize_speechmatics_event(data)
+                        if sm_norm is not None:
+                            transcript = correct_transcript(sm_norm.raw_text, software)
+                            is_final = sm_norm.is_final
+                            speech_final = sm_norm.speech_final
 
                             # Predictive Question Engine: Live speculation on interim speech tokens
                             if not is_final and len(transcript.split()) >= 3:
@@ -877,16 +1183,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                     from app.services.predictive_engine import predictive_engine
                                     pred = predictive_engine.predict_from_interim(transcript)
                                     if pred.get("predicted") and pred.get("confidence", 0) >= 0.50:
-                                        await _send_ws_event(client_ws, session_id, {
-                                            "protocol_version": 1,
-                                            "event": "question.preview",
-                                            "type": "predictive_preview",
-                                            "session_id": session_id,
-                                            "predicted_question": pred["question"],
-                                            "confidence": pred["confidence"],
-                                            "category": pred["category"],
-                                            "intent": pred["intent"]
-                                        })
+                                        await _send_question_preview(client_ws, session_id, pred)
                                 except Exception as pred_err:
                                     logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
 
@@ -958,6 +1255,17 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
 
                                             # 1. Answer Request over WebSocket (Unified Gateway)
                                             if evt_name in ("answer.request", "request_answer"):
+                                                from app.services import plan_limits as plan_quota
+                                                if not await plan_quota.consume_answer(
+                                                    principal.get("user_id"), principal.get("limits") or plan_quota.PlanLimits("*")
+                                                ):
+                                                    await send_ws_event(session_id, {
+                                                        "protocol_version": 1, "event": "error", "session_id": session_id,
+                                                        "code": "DAILY_ANSWER_LIMIT", "retryable": False,
+                                                        "message": "Daily answer limit for this plan reached.",
+                                                        "payload": {"code": "DAILY_ANSWER_LIMIT", "retryable": False},
+                                                    }, client_ws=client_ws)
+                                                    continue
                                                 question_text = data.get("question") or ""
                                                 model_req = data.get("model")
                                                 q_id = data.get("question_id") or "default"
@@ -965,6 +1273,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                                 ans_id = data.get("answer_id") or str(uuid.uuid4())
                                                 _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
                                                 asyncio.create_task(_record_question_event(session_id, q_id, curr_ver, question_text, "finalized"))
+                                                asyncio.create_task(_mark_prediction_promoted(session_id, data.get("prediction_id"), q_id))
                                                 _generation_versions[session_id] = curr_ver
 
                                                 # Cancel any previously running answer generation for this session
@@ -1103,13 +1412,10 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                 norm = DeepgramService.normalize_event(data)
                                 if not norm:
                                     continue
-                                dg_req_id = (data.get("metadata") or {}).get("request_id")
-                                dg_start = data.get("start")
-                                dg_dur = data.get("duration")
-                                if dg_req_id or dg_start is not None:
-                                    logger.debug(
-                                        f"[Deepgram] Session {session_id} req_id={dg_req_id} start={dg_start} dur={dg_dur}"
-                                    )
+                                # LLD #19: everything below reads the normalized event, never raw Deepgram fields.
+                                dg_req_id = norm.request_id
+                                dg_start = (norm.start_ms / 1000.0) if norm.start_ms is not None else None
+                                dg_dur = (norm.duration_ms / 1000.0) if norm.duration_ms is not None else None
 
                                 # Context-aware correction with confidence abstention (Item 22)
                                 corr_res = correct_transcript_with_confidence(
@@ -1133,6 +1439,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                         req_id: Optional[str] = None,
                                         start_s: Optional[float] = None,
                                         dur_s: Optional[float] = None,
+                                        corr_reason: Optional[str] = None,
+                                        corr_json: Optional[str] = None,
                                     ):
                                         try:
                                             from app.db.database import SessionLocal
@@ -1153,6 +1461,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                                     request_id=req_id,
                                                     start_seconds=start_s,
                                                     duration_seconds=dur_s,
+                                                    correction_reason=corr_reason,
+                                                    correction_json=corr_json,
                                                 ))
                                                 await db.commit()
                                         except Exception as seg_err:
@@ -1167,10 +1477,15 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                         dg_req_id,
                                         float(dg_start) if dg_start is not None else None,
                                         float(dg_dur) if dg_dur is not None else None,
+                                        str(corr_res.get("reason") or "")[:120] or None,
+                                        json.dumps({
+                                            "replacements": corr_res.get("replacements") or [],
+                                            "asr_alternatives": norm.alternatives,
+                                        }),
                                     ))
 
                                 # Predictive Question Engine: Debounced live speculation on interim speech tokens (Item 24)
-                                if not bool(data.get("is_final")) and len(transcript.split()) >= 3:
+                                if not norm.is_final and len(transcript.split()) >= 3:
                                     now_preview = time.time()
                                     if (now_preview - last_preview_ts) >= 0.6:
                                         try:
@@ -1179,24 +1494,15 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                             if pred.get("predicted") and pred.get("confidence", 0) >= 0.50 and pred["question"] != last_preview_q:
                                                 last_preview_ts = now_preview
                                                 last_preview_q = pred["question"]
-                                                await _send_ws_event(client_ws, session_id, {
-                                                    "protocol_version": 1,
-                                                    "event": "question.preview",
-                                                    "type": "predictive_preview",
-                                                    "session_id": session_id,
-                                                    "predicted_question": pred["question"],
-                                                    "confidence": pred["confidence"],
-                                                    "category": pred["category"],
-                                                    "intent": pred["intent"]
-                                                })
+                                                await _send_question_preview(client_ws, session_id, pred)
                                         except Exception as pred_err:
                                             logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
 
                                 # Properly distinguish the two Deepgram finality signals:
                                 # is_final: This segment/endpoint is finalized (can happen multiple times per sentence)
                                 # speech_final: The speaker has actually stopped talking (true end of turn)
-                                dg_is_final = bool(data.get("is_final"))
-                                dg_speech_final = bool(data.get("speech_final"))
+                                dg_is_final = norm.is_final
+                                dg_speech_final = norm.speech_final
                                 # Combined: treat as "final" for display purposes only if segment is finalized
                                 is_final = dg_is_final
                                 # speech_final is the definitive "speaker done" signal
@@ -1308,11 +1614,11 @@ async def transcribe_session_ws(client_ws: WebSocket, session_id: str):
 # refuse the connection; clients must use /ws/audio/{session_id} or /ws/transcribe/{session_id}.
 @router.websocket("/ws/transcribe")
 async def transcribe_default_ws(client_ws: WebSocket):
-    await client_ws.close(code=4404, reason="Session id required: use /ws/audio/{session_id}")
+    await reject_ws(client_ws, 4404, "Session id required: use /ws/audio/{session_id}")
 
 @router.websocket("/ws/deepgram")
 async def legacy_deepgram_ws(client_ws: WebSocket):
-    await client_ws.close(code=4404, reason="Session id required: use /ws/audio/{session_id}")
+    await reject_ws(client_ws, 4404, "Session id required: use /ws/audio/{session_id}")
 
 # Scalable path endpoint (future integrations)
 @router.websocket("/ws/audio/{session_id}")
@@ -1344,6 +1650,35 @@ async def issue_websocket_ticket(
 
 
 _draining = False
+
+
+async def resume_from_drain_checkpoint(session_id: str) -> Optional[dict]:
+    """LLD #55: on reconnect after a drain, continue where the old worker stopped.
+
+    The checkpoint the draining worker wrote carries the last outbound sequence; this worker starts
+    above it (so `sequence` never goes backwards for the client) and tells the client what it can
+    rely on: the last sequence it was sent and the current question/generation versions. The
+    checkpoint is single use. Returns the resume payload, or None if there was nothing to resume."""
+    key = f"rm:drain_checkpoint:{session_id}"
+    try:
+        raw = await redis_cache.getdel(key)  # atomic: two reconnecting workers can't both resume
+        if not raw:
+            return None
+        cp = json.loads(raw)
+    except Exception as e:
+        logger.debug(f"[WS:Resume] checkpoint unreadable ({type(e).__name__})")
+        return None
+    last_seq = int(cp.get("seq") or 0)
+    if _session_sequences.get(session_id, 0) < last_seq:
+        _session_sequences[session_id] = last_seq
+    q_v, g_v = await ValkeySessionCoordinator.get_state(session_id)
+    payload = {"resumed": True, "last_sequence": last_seq, "drained_at": cp.get("drained_at"),
+               "question_version": q_v, "generation_version": g_v}
+    await send_ws_event(session_id, {
+        "protocol_version": 1, "event": "session.resumed", "session_id": session_id,
+        "question_version": q_v, "generation_version": g_v, "payload": payload,
+    })
+    return payload
 
 
 async def notify_draining(timeout_s: float = 2.0) -> int:

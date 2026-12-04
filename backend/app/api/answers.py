@@ -7,6 +7,7 @@ import uuid
 import os
 from datetime import datetime
 from typing import List, Optional
+from app.core.config import settings
 from pydantic import BaseModel
 
 from app.db.database import get_db
@@ -38,7 +39,7 @@ from app.core.rate_limiter import rate_limit
 router = APIRouter()
 logger = logging.getLogger("roundmate.answers")
 
-ENABLE_PROMPT_LOGGING = os.getenv("ENABLE_PROMPT_LOGGING", "false").lower() in ("true", "1")
+ENABLE_PROMPT_LOGGING = bool(settings.ENABLE_PROMPT_LOGGING)
 
 def _log_prompt_to_file(question: str, system_prompt: str, user_prompt: str, prompt_type: str, source_type: str):
     """Write the exact system + user prompt sent to the LLM asynchronously to eliminate disk I/O from the hot path."""
@@ -337,12 +338,21 @@ async def _prepare_answer_context(
     )
 
 
+async def _enforce_daily_answer_limit(current_user: User, db: AsyncSession) -> None:
+    """LLD #60: per-plan daily answer cap (plan_limits.daily_answers; NULL = unlimited)."""
+    from app.services import plan_limits as plan_quota
+    limits = await plan_quota.get_plan_limits(db, getattr(current_user, "plan", None))
+    if not await plan_quota.consume_answer(str(current_user.id), limits):
+        raise HTTPException(status_code=429, detail="Daily answer limit for this plan reached.")
+
+
 @router.post("/answer", response_model=AnswerResponse, dependencies=[Depends(rate_limit(max_requests=120, window_seconds=60, key_prefix="answer"))])
 async def generate_answer(
     payload: AnswerRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await _enforce_daily_answer_limit(current_user, db)
     ctx = await _prepare_answer_context(payload, db, current_user=current_user)
     sys_prompt = ctx.system_prompt(output="json")
 
@@ -453,6 +463,7 @@ async def generate_answer(
                 model_id=resolved_model or "unknown",
                 context_fingerprint=ctx.context_fingerprint,
                 answer_text=answer,
+                validation_status="passed" if val_res["valid"] else "flagged",
             )
         except Exception as usage_err:
             logger.debug(f"Failed to record token usage in /answer: {usage_err}")
@@ -492,6 +503,7 @@ async def generate_answer_stream(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await _enforce_daily_answer_limit(current_user, db)
     ctx = await _prepare_answer_context(payload, db, current_user=current_user)
     # Screenshots keep the JSON contract (the client parses it); everything else streams plain text.
     use_headline = bool(payload.headline) and ctx.mode != "screenshot"
@@ -654,6 +666,7 @@ async def generate_answer_stream(
                                 model_id=resolved_model or "unknown",
                                 context_fingerprint=ctx.context_fingerprint,
                                 answer_text=answer,
+                                validation_status="passed" if val_res["valid"] else "flagged",
                             )
                             await db_session.commit()
                     except Exception as t_err:

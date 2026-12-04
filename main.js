@@ -350,12 +350,6 @@ if (geminiKey) {
   console.warn('[Stealth Init] Warning: GEMINI_KEY is missing in .env');
 }
 
-if (env.DEEPGRAM_API_KEY) {
-  console.log('[Stealth Init] Deepgram API key successfully loaded');
-} else {
-  console.warn('[Stealth Init] Warning: DEEPGRAM_API_KEY is missing in .env');
-}
-
 const defaultModels = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-1.5-flash-latest', 'gemini-pro'];
 
 // Native HTTPS request to Gemini API
@@ -768,111 +762,63 @@ function createWindow() {
     }
   });
 
-  // Handle request for Deepgram key (offline mode)
-  ipcMain.handle('get-deepgram-key', () => {
-    return env.DEEPGRAM_API_KEY || '';
-  });
-
-  // ── Native Deepgram nova-3 Live Transcription Bridge ───
-  let liveSTTSocket = null;
+  // ── Live transcription through the backend unified socket ───
+  // Audio goes to the backend (/ws/transcribe/{session_id}), which holds the ASR key, checks auth and
+  // quotas, and meters live time (close 4402 = tokens used up). The renderer streams 16 kHz linear16
+  // PCM; the socket URL says so (?encoding=linear16&sample_rate=16000). Transcripts come back as
+  // unified-ws-event transcript.partial / transcript.final messages.
   let audioChunkCount = 0;
 
   ipcMain.on('start-transcription', (event, config = {}) => {
     warmBackendConnection();
-    const language = config.language || 'en';
-    const dgKey = env.DEEPGRAM_API_KEY || '';
-
-    // If socket is already open and ready, inform client immediately
-    if (liveSTTSocket && liveSTTSocket.readyState === WebSocket.OPEN) {
-      event.sender.send('transcription-status', { status: 'listening', provider: 'deepgram' });
+    const sessionId = (config.sessionId || '').trim();
+    const token = (config.token || '').trim() || desktopAuthToken;
+    if (token) desktopAuthToken = token;
+    if (!sessionId || !token) {
+      event.sender.send('transcription-status', {
+        status: 'error', provider: 'backend', code: 'NO_BACKEND_SESSION',
+        error: 'Live transcription needs a signed-in backend session.',
+      });
       return;
     }
 
-    if (liveSTTSocket) {
-      try { liveSTTSocket.close(); } catch (e) { }
-      liveSTTSocket = null;
+    if (unifiedSessionWS && unifiedSessionWS.readyState === WebSocket.OPEN && unifiedSessionId === sessionId) {
+      event.sender.send('transcription-status', { status: 'listening', provider: 'backend' });
+      return;
+    }
+    if (unifiedSessionWS && unifiedSessionWS.readyState === WebSocket.CONNECTING && unifiedSessionId === sessionId) {
+      return; // 'listening' is sent when it opens
     }
 
+    closeUnifiedSessionWS();
     audioChunkCount = 0;
-    // Multilingual configuration matching high-performance Nova-3 pipeline
-    const cleanLang = (language || 'en').trim().toLowerCase();
-    let langQuery = '';
-    if (cleanLang === 'multi' || cleanLang === 'auto') {
-      langQuery = '&detect_language=true';
-    } else if (cleanLang) {
-      langQuery = `&language=${encodeURIComponent(cleanLang)}`;
-    }
-
-    // endpointing=10 emits final speech packets immediately on 10ms silence detection
-    const dgUrl = `wss://api.deepgram.com/v1/listen?endpointing=10&interim_results=true&smart_format=true&model=nova-3&encoding=linear16&sample_rate=16000&channels=1${langQuery}`;
-
-    console.log(`[Deepgram STT] Connecting to live WebSocket: ${dgUrl}`);
-    try {
-      liveSTTSocket = new WebSocket(dgUrl, {
-        headers: { Authorization: `Token ${dgKey}` }
-      });
-
-      liveSTTSocket.on('open', () => {
-        console.log('[Deepgram STT] Connected successfully to Deepgram WebSocket (Linear16 PCM)!');
-        event.sender.send('transcription-status', { status: 'listening', provider: 'deepgram' });
-      });
-
-      liveSTTSocket.on('message', (msgBuffer) => {
-        try {
-          const data = JSON.parse(msgBuffer.toString());
-          const alt = (data.channel && data.channel.alternatives && data.channel.alternatives[0])
-            || (data.results && data.results.channels && data.results.channels[0] && data.results.channels[0].alternatives && data.results.channels[0].alternatives[0]);
-          const transcript = alt ? alt.transcript : '';
-          const isFinal = (data.is_final !== undefined) ? data.is_final : (data.speech_final || false);
-
-          if (transcript && transcript.trim()) {
-            const prefix = isFinal ? '[ FINAL ]' : '[Interim]';
-            const detectedLang = data.channel?.detected_language || data.results?.channels?.[0]?.detected_language || cleanLang;
-            console.log(`[Deepgram STT] ${prefix} "${transcript.trim()}" (lang: ${detectedLang})`);
-            event.sender.send('transcription-chunk', { text: transcript.trim(), is_final: isFinal, language: detectedLang });
-          }
-        } catch (e) {
-          console.error('[Deepgram STT] Error parsing Deepgram message:', e.message);
-        }
-      });
-
-      liveSTTSocket.on('error', (err) => {
-        console.error('[Deepgram STT] WebSocket Error:', err.message || err);
-        event.sender.send('transcription-status', { status: 'error', provider: 'deepgram', error: err.message || '401 Unauthorized' });
-      });
-
-      liveSTTSocket.on('close', (code, reason) => {
-        const reasonStr = reason ? reason.toString() : '';
-        console.log(`[Deepgram STT] WebSocket Closed (code: ${code}, reason: ${reasonStr})`);
-        event.sender.send('transcription-status', { status: 'closed', provider: 'deepgram', code, reason: reasonStr });
-      });
-    } catch (err) {
-      console.error('[Deepgram STT] Failed to initialize connection:', err.message);
-      event.sender.send('transcription-status', { status: 'error', provider: 'deepgram', error: err.message });
-    }
+    unifiedWsShouldReconnect = true;
+    unifiedWsReconnectAttempts = 0;
+    openUnifiedSessionWS(event.sender, sessionId, token, {
+      language: config.language || 'en',
+      encoding: 'linear16',
+      sampleRate: 16000,
+    });
   });
 
   ipcMain.on('send-audio-chunk', (event, chunkBuffer) => {
-    if (liveSTTSocket && liveSTTSocket.readyState === WebSocket.OPEN) {
+    if (unifiedSessionWS && unifiedSessionWS.readyState === WebSocket.OPEN && unifiedWsAudio) {
       try {
         const buf = Buffer.from(chunkBuffer);
-        liveSTTSocket.send(buf);
+        unifiedSessionWS.send(buf);
         audioChunkCount++;
-        if (audioChunkCount === 1 || audioChunkCount % 40 === 0) {
-          console.log(`[Deepgram STT] Actively streaming audio... (${audioChunkCount} chunks sent, ${buf.length} bytes each)`);
+        if (audioChunkCount === 1 || audioChunkCount % 200 === 0) {
+          console.log(`[Live STT] Streaming audio to backend (${audioChunkCount} chunks, ${buf.length} bytes each)`);
         }
       } catch (e) {
-        console.error('[Deepgram STT] Error sending audio buffer:', e.message);
+        console.error('[Live STT] Error sending audio buffer:', e.message);
       }
     }
   });
 
   ipcMain.on('stop-transcription', () => {
-    if (liveSTTSocket) {
-      console.log('[Deepgram STT] Stopping transcription session...');
-      try { liveSTTSocket.close(); } catch (e) { }
-      liveSTTSocket = null;
-    }
+    if (unifiedSessionWS) console.log('[Live STT] Stopping transcription session...');
+    closeUnifiedSessionWS();
   });
 
   ipcMain.handle('get-saved-bounds', () => {
@@ -973,7 +919,12 @@ function createWindow() {
   });
 
   // Helper: make an authenticated request to the backend
+  // The signed-in desktop user's login token (the renderer passes it when it creates a session or
+  // starts live audio). Backend session/transcript routes require it; it is never logged.
+  let desktopAuthToken = '';
+
   function backendRequest(method, path, body, token) {
+    token = token || desktopAuthToken;
     const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
     if (!backendUrl) return Promise.reject(new Error('BACKEND_URL not configured.'));
 
@@ -1023,6 +974,9 @@ function createWindow() {
   // Create a new session on the backend → returns { session_id, token }
   ipcMain.handle('create-backend-session', async (event, userId, config) => {
     warmBackendConnection();
+    if (config && typeof config.auth_token === 'string' && config.auth_token.trim()) {
+      desktopAuthToken = config.auth_token.trim();
+    }
     try {
       let companyName = config?.company_name || 'Stealth AI';
       let roleName = config?.role_name || 'Software Engineer';
@@ -1451,15 +1405,32 @@ function createWindow() {
 
   // ── LLD v1.3 Unified Session WebSocket Gateway (with draining reconnect & cancellation) ──
   let unifiedSessionWS = null;
+  let unifiedSessionId = '';
+  let unifiedWsAudio = false;   // true when this socket carries live audio (start-transcription)
   let unifiedWsReconnectAttempts = 0;
   let unifiedWsShouldReconnect = false;
   let unifiedWsHeartbeat = null;
   let unifiedLastSeq = 0;
+  let unifiedWsGeneration = 0;  // bumped on every close; a stale open (ticket still in flight) drops itself
 
-  async function openUnifiedSessionWS(sender, sessionId, token) {
+  function closeUnifiedSessionWS(code = 1000, reason = 'Client ended') {
+    unifiedWsGeneration += 1;
+    unifiedWsShouldReconnect = false;
+    if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
+    if (unifiedSessionWS) {
+      try { unifiedSessionWS.close(code, reason); } catch {}
+      unifiedSessionWS = null;
+    }
+    unifiedSessionId = '';
+    unifiedWsAudio = false;
+  }
+
+  // opts (live audio only): { language, encoding: 'linear16', sampleRate: 16000 }
+  async function openUnifiedSessionWS(sender, sessionId, token, opts = null) {
+    const generation = unifiedWsGeneration;
     const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
     const wsBase = backendUrl.replace(/^http/i, 'ws').replace(/\/$/, '');
-    let qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const params = new URLSearchParams();
     if (token) {
       try {
         const resp = await fetch(`${backendUrl.replace(/\/$/, '')}/api/v1/ws/ticket?session_id=${encodeURIComponent(sessionId)}`, {
@@ -1468,20 +1439,33 @@ function createWindow() {
         });
         if (resp.ok) {
           const data = await resp.json();
-          if (data && data.ticket) {
-            qs = `?ticket=${encodeURIComponent(data.ticket)}`;
-          }
+          if (data && data.ticket) params.set('ticket', data.ticket);
         }
-      } catch { /* fallback to token query param */ }
+      } catch { /* fallback to the Authorization header */ }
     }
+    if (opts) {
+      if (opts.language) params.set('language', opts.language);
+      if (opts.encoding) params.set('encoding', opts.encoding);
+      if (opts.sampleRate) params.set('sample_rate', String(opts.sampleRate));
+    }
+    // A stop/disconnect/restart may have happened while the ticket request was in flight.
+    if (generation !== unifiedWsGeneration) return;
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const wsUrl = `${wsBase}/ws/transcribe/${encodeURIComponent(sessionId)}${qs}`;
 
     try {
       const ws = new WebSocket(wsUrl, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
       unifiedSessionWS = ws;
+      unifiedSessionId = sessionId;
+      unifiedWsAudio = Boolean(opts);
 
       ws.on('open', () => {
         unifiedWsReconnectAttempts = 0;
+        // Sequence numbers are per server process; a new socket starts a new stream.
+        unifiedLastSeq = 0;
+        if (opts && sender && !sender.isDestroyed()) {
+          sender.send('transcription-status', { status: 'listening', provider: 'backend' });
+        }
         ws.send(JSON.stringify({ protocol_version: 1, event: 'session.start', session_id: sessionId }));
         if (unifiedWsHeartbeat) clearInterval(unifiedWsHeartbeat);
         unifiedWsHeartbeat = setInterval(() => {
@@ -1513,15 +1497,40 @@ function createWindow() {
         } catch { /* ignore non-JSON */ }
       });
 
-      ws.on('close', () => {
+      ws.on('error', (err) => {
+        console.error('[UnifiedWS] Socket error:', err && err.message ? err.message : err);
+      });
+
+      ws.on('close', (code, reason) => {
+        // A socket we already replaced or closed on purpose: nothing to report or retry.
+        if (unifiedSessionWS !== ws) return;
         if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
+        // 44xx = the server refused or ended this session on purpose (auth, quota, out of tokens).
+        // Reconnecting would only be refused again, so stop and tell the renderer why.
+        if (code >= 4400 && code < 4500) {
+          unifiedWsShouldReconnect = false;
+          if (sender && !sender.isDestroyed()) {
+            sender.send('unified-ws-event', {
+              protocol_version: 1, type: 'error', event: 'error', session_id: sessionId,
+              code: code === 4402 ? 'TOKENS_EXHAUSTED' : 'SESSION_REFUSED', close_code: code,
+              message: reason ? reason.toString() : '', retryable: false,
+            });
+          }
+          return;
+        }
         if (unifiedWsShouldReconnect && unifiedWsReconnectAttempts < 5) {
           unifiedWsReconnectAttempts += 1;
           const baseDelay = Math.min(8000, 500 * Math.pow(2, unifiedWsReconnectAttempts - 1));
           const jitter = Math.floor(Math.random() * 400);
           setTimeout(() => {
-            if (unifiedWsShouldReconnect) openUnifiedSessionWS(sender, sessionId, token);
+            if (unifiedWsShouldReconnect && unifiedSessionWS === ws) openUnifiedSessionWS(sender, sessionId, token, opts);
           }, baseDelay + jitter);
+          return;
+        }
+        if (opts && sender && !sender.isDestroyed()) {
+          sender.send('transcription-status', {
+            status: 'closed', provider: 'backend', code, reason: reason ? reason.toString() : '',
+          });
         }
       });
     } catch (err) {
@@ -1530,6 +1539,7 @@ function createWindow() {
   }
 
   ipcMain.handle('ws-connect-session', async (event, { sessionId, token }) => {
+    closeUnifiedSessionWS();
     unifiedWsShouldReconnect = true;
     unifiedLastSeq = 0;
     openUnifiedSessionWS(event.sender, sessionId, token);
@@ -1551,12 +1561,7 @@ function createWindow() {
   });
 
   ipcMain.handle('ws-disconnect-session', async () => {
-    unifiedWsShouldReconnect = false;
-    if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
-    if (unifiedSessionWS) {
-      try { unifiedSessionWS.close(1000, 'Client ended'); } catch {}
-      unifiedSessionWS = null;
-    }
+    closeUnifiedSessionWS();
     return { ok: true };
   });
 

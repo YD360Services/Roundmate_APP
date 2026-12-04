@@ -137,9 +137,10 @@ async def require_admin_session(
     if len(token) < 16:
         raise unauthorized
 
-    result = await db.execute(select(User).where(User.active_session_token == token))
+    from app.core.session_tokens import lookup_values, session_expired
+    result = await db.execute(select(User).where(User.active_session_token.in_(lookup_values(token))))
     user = result.scalars().first()
-    if not user or not user.email:
+    if not user or not user.email or session_expired(user):
         raise unauthorized
 
     email = user.email.lower().strip()

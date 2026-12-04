@@ -51,10 +51,13 @@ async def upload_resume(
     )
     try:
         from app.core.job_queue import job_queue
+        await db.commit()  # the ingestion job reads the row by id (LLD #34); it must be visible first
+        from app.core.job_queue import ingestion_payload
+        job = ingestion_payload(current_user.id, "resume", resume.id, payload.parsed_content)
         await job_queue.enqueue(
             "document_ingestion",
-            {"user_id": str(current_user.id), "source_type": "resume", "source_id": str(resume.id), "content": payload.parsed_content},
-            idempotency_key=f"ingest:resume:{resume.id}",
+            job,
+            idempotency_key=f"ingest:resume:{resume.id}:{job['checksum'][:16]}",
             tenant_id=str(current_user.id),
         )
     except Exception:
@@ -125,10 +128,13 @@ async def upload_resume_file(
         from app.core.job_queue import job_queue
         if resume and resume.id:
             await redis_cache.set_resume(str(resume.id), parsed_content)
+            await db.commit()  # the ingestion job reads the row by id (LLD #34); it must be visible first
+            from app.core.job_queue import ingestion_payload
+            job = ingestion_payload(current_user.id, "resume", resume.id, parsed_content)
             await job_queue.enqueue(
                 "document_ingestion",
-                {"user_id": str(current_user.id), "source_type": "resume", "source_id": str(resume.id), "content": parsed_content},
-                idempotency_key=f"ingest:resume:{resume.id}",
+                job,
+                idempotency_key=f"ingest:resume:{resume.id}:{job['checksum'][:16]}",
                 tenant_id=str(current_user.id),
             )
     except Exception as cache_err:
@@ -180,8 +186,8 @@ async def delete_resume(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
     if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
-    repo = ResumeRepository(db)
-    deleted = await repo.delete(resume_id)
+    from app.services.scoped_deletion import delete_resume_cascade
+    deleted = await delete_resume_cascade(db, resume_id)  # resume + its chunks/embeddings + cache (LLD #49)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

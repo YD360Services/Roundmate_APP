@@ -455,12 +455,21 @@ class ParallelRetrievalOrchestrator:
                 out = t.result()
                 results[name] = {"status": "ok", "data": out}
             except Exception as exc:
-                results[name] = {"status": "failed", "error": str(exc), "data": None}
+                results[name] = {"status": "failed", "error": type(exc).__name__, "data": None}
 
         for t in pending:
             name = task_to_name[t]
             t.cancel()
             results[name] = {"status": "timeout", "data": None}
+        if pending:
+            # LLD #37: let the cancellation reach the adapters (closing their HTTP/DB calls) instead of
+            # leaving them running in the background; bounded so the deadline is barely extended.
+            await asyncio.wait(pending, timeout=0.05)
+            for t in pending:
+                if t.done() and not t.cancelled():
+                    t.exception()  # retrieve, so a late failure isn't logged as "never retrieved"
+            from app.core.telemetry import metrics_registry
+            metrics_registry.incr("retrieval.deadline_cancelled", len(pending))
 
         return results
 

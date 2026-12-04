@@ -1,0 +1,12 @@
+{
+  "_comment": "Server->client WS contract (LLD #16/#62). Every frame carries `envelope`; each event adds its own keys. Clients: web reads `type`, desktop main.js reads `event` + payload.delta_text / payload.duration_ms. Change this file together with ../Sutra-AI-Frontend and main.js.",
+  "envelope": ["protocol_version", "type", "event", "event_id", "session_id", "sequence", "created_at", "trace_id"],
+  "forbidden_top_level": ["seq", "full_answer"],
+  "events": {
+    "answer.final.started": {"top": ["question_id", "generation_id", "generation_version"], "payload": ["model", "is_provisional", "source_type"]},
+    "answer.final.delta": {"top": ["question_id", "generation_id", "generation_version"], "payload": ["delta_index", "delta_text", "accumulated_length"]},
+    "answer.final.completed": {"top": ["question_id", "generation_id", "generation_version"], "payload": ["full_text", "tokens", "duration_ms", "model_resolved", "validation"]},
+    "error": {"top": ["code", "message", "retryable"], "payload": ["code", "message", "retryable"]},
+    "session.resumed": {"top": [], "payload": ["resumed", "last_sequence", "question_version", "generation_version"]}
+  }
+}

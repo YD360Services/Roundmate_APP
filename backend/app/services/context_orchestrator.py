@@ -475,18 +475,23 @@ class ContextOrchestrator:
         has_pronoun = any(p in padded for p in pronouns) or q_lower.endswith((" it?", " it", " that?", " that"))
 
         if not has_pronoun:
-            return {"resolved": False, "resolved_question": question, "bound_entity": None, "confidence": 1.0}
+            return {"resolved": False, "resolved_question": question, "bound_entity": None,
+                    "confidence": 1.0, "evidence": "no_pronoun"}
 
         if active_entities:
             primary_entity = active_entities[0]
+            # Lower confidence when several entities are active: the binding is a guess between them.
+            confidence = 0.85 if len(active_entities) == 1 else 0.6
             return {
                 "resolved": True,
                 "resolved_question": f"{question} [Context: referring to {primary_entity}]",
                 "bound_entity": primary_entity,
-                "confidence": 0.85
+                "confidence": confidence,
+                "evidence": f"most_recent_active_entity_of_{len(active_entities)}",
             }
 
-        return {"resolved": False, "resolved_question": question, "bound_entity": None, "confidence": 0.3}
+        return {"resolved": False, "resolved_question": question, "bound_entity": None,
+                "confidence": 0.3, "evidence": "no_active_entities_ambiguous"}
 
     async def update_conversation_state(
         self,

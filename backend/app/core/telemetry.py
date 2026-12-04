@@ -2,11 +2,12 @@
 LLD v1.3 Items 57 & 58: OpenTelemetry-Compatible Span Tracing & Operational Metrics.
 Propagates trace/correlation IDs across WS, ASR, RAG, LLM, DB, and Workers without attaching PII/audio.
 """
-import os
 import time
 import uuid
 from contextlib import contextmanager
 from typing import Dict, Any, List, Optional
+
+from app.core.config import settings
 
 
 class MetricsRegistry:
@@ -52,7 +53,7 @@ class MetricsRegistry:
 
 class SpanTracer:
     def __init__(self):
-        self.otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+        self.otlp_endpoint = settings.OTEL_EXPORTER_OTLP_ENDPOINT
         self.recent_spans: List[Dict[str, Any]] = []
 
     @contextmanager

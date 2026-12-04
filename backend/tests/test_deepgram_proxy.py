@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.api.websockets as ws_mod
-from app.services.deepgram_service import DeepgramService
+from app.services.deepgram_service import DeepgramService, parse_raw_audio_format
 
 
 def _params(url):
@@ -31,6 +31,26 @@ def test_proxy_url_languages():
     assert _params(DeepgramService.get_websocket_url("hi-IN"))["language"] == "hi"
     multi = _params(DeepgramService.get_websocket_url("multi"))
     assert multi["language"] == "multi" and "detect_language" not in multi
+
+
+def test_proxy_url_raw_pcm_for_desktop():
+    fmt = parse_raw_audio_format("linear16", "16000")
+    assert fmt == {"encoding": "linear16", "sample_rate": 16000}
+    p = _params(DeepgramService.get_websocket_url("en", audio_format=fmt))
+    assert p["encoding"] == "linear16" and p["sample_rate"] == "16000" and p["channels"] == "1"
+
+
+def test_raw_audio_format_allow_list():
+    # No encoding (the web app) means containerized audio.
+    assert parse_raw_audio_format(None, None) is None
+    assert parse_raw_audio_format("", "16000") is None
+    # Anything outside the allow-list can't reach the upstream URL.
+    assert parse_raw_audio_format("linear16&callback=x", "16000") is None
+    assert parse_raw_audio_format("opus", "48000") is None
+    assert parse_raw_audio_format("LINEAR16", "abc")["sample_rate"] == 16000
+    assert parse_raw_audio_format("linear16", "16000&x=1")["sample_rate"] == 16000
+    assert parse_raw_audio_format("linear16", "12345")["sample_rate"] == 16000
+    assert parse_raw_audio_format("linear16", "48000")["sample_rate"] == 48000
 
 
 class _FakeDeepgram:

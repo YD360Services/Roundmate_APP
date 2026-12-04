@@ -142,6 +142,10 @@ async def build_session_context(
     context["answerability"] = answerability
     context["question_classification"] = q_class
     context["resolved_question"] = pronoun_res["resolved_question"]
+    # LLD #29: keep the resolution's confidence and evidence so it is stored with the turn.
+    context["pronoun_resolution"] = {
+        k: pronoun_res.get(k) for k in ("resolved", "bound_entity", "confidence", "evidence")
+    }
     context["source_manifest"] = manifest
     context["context_fingerprint"] = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()
     return context

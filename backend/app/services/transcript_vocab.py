@@ -202,7 +202,8 @@ def correct_transcript_with_confidence(
     for pattern, replacement in _COMPILED:
         matches = pattern.findall(out)
         if matches:
-            applied.append({"replacement": replacement, "count": len(matches)})
+            heard = sorted({m if isinstance(m, str) else (m[0] if m else "") for m in matches} - {""})
+            applied.append({"replacement": replacement, "count": len(matches), "from": heard[:5]})
             out = pattern.sub(replacement, out)
 
     # Phonetic topic-term fallback for near-homophones when topic_terms are supplied
@@ -215,7 +216,7 @@ def correct_transcript_with_confidence(
             code = _soundex(bare)
             if len(bare) >= 4 and code in topic_codes and bare.lower() != topic_codes[code].lower():
                 target = topic_codes[code]
-                applied.append({"replacement": target, "count": 1, "phonetic": True})
+                applied.append({"replacement": target, "count": 1, "phonetic": True, "from": [bare]})
                 new_words.append(w.replace(bare, target, 1))
             else:
                 new_words.append(w)

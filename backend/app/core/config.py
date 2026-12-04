@@ -15,6 +15,22 @@ class Settings(BaseSettings):
     # Live-session quotas (LLD #60): concurrent sockets per user, hard cap on one socket's duration.
     WS_MAX_CONNECTIONS_PER_USER: int = 3
     WS_MAX_SESSION_SECONDS: int = 4 * 3600
+    WS_MAX_ANSWER_CHARS: int = 6000  # LLD #31: hard cap on one streamed answer (~1500 tokens)
+    # LLD #28: the cached whole-session transcript keeps only its most recent N characters (durable
+    # history is in transcript_segments; prompts never need the whole session).
+    TRANSCRIPT_CACHE_MAX_CHARS: int = 16000
+    # LLD #39: estimated-token budget for the assembled context (resume/JD/notes/history/transcript).
+    CONTEXT_TOKEN_BUDGET: int = 6000
+    # Entitlements (option A): server-side token balance + live-session metering.
+    # "off" | "shadow" (meter + log, never block) | "enforce" (refuse/close when out of tokens).
+    # Stay on "shadow" until existing users' balances are on the server and the apps read them.
+    ENTITLEMENT_MODE: str = "shadow"
+    LIVE_TOKEN_BLOCK_MINUTES: int = 30
+    LIVE_TOKEN_BLOCK_COST: float = 0.5
+    # A block after the first is charged only once the session runs this many seconds past the
+    # half-hour mark, so a 60:30 meeting is 1 token, not 1.5.
+    LIVE_TOKEN_GRACE_SECONDS: int = 60
+    PAYU_VERIFY_URL: str = "https://info.payu.in/merchant/postservice.php?form=2"
     
     # Security
     JWT_SECRET: str = ""
@@ -54,7 +70,7 @@ class Settings(BaseSettings):
     
     # Standard Production Real Model Identifiers
     GEMINI_MODEL: str = "gemini-3.8-flash-lite-tts"
-    DEEPGRAM_MODEL: str = "nova-2"
+    DEEPGRAM_MODEL: str = "nova-3"  # default streaming ASR model (LLD: Nova-3)
     OPENAI_MODEL: str = "gpt-5.6-luna"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     ANTHROPIC_MODEL: str = "claude-haiku-4-5-20251001"
@@ -62,7 +78,9 @@ class Settings(BaseSettings):
     XAI_MODEL: str = "grok-3"
     
     # Admin & Security
-    INITIAL_ADMIN_EMAILS: str = "kirankumar82054@gmail.com,omkarvenkat09@gmail.com,y.bhanuchandar360@gmail.com,omkarshendre999@gmail.com,admin@roundmate.ai"
+    # Comma-separated admin emails. Set on Render (no personal emails in source). The admin_emails
+    # table is the other source of admins.
+    INITIAL_ADMIN_EMAILS: str = ""
 
     # Shared secret for unattended platform-health writes (tools/stealth-verify). Empty = disabled.
     # Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
@@ -81,6 +99,27 @@ class Settings(BaseSettings):
 
     # "json" (structured, default in production/staging) or "text".
     LOG_FORMAT: str = ""
+
+    # Everything below used to be read with os.getenv() at import time in individual modules (LLD #4).
+    ENABLE_PROMPT_LOGGING: bool = False
+    REDIS_URL: str = ""
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+    S3_BUCKET: str = ""
+    S3_ENDPOINT_URL: str = ""
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_OAUTH_REDIRECT_URI: str = "http://localhost:8000/api/auth/google/callback"
+    FRONTEND_URL: str = "http://localhost:5173"
+    OAUTH_ALLOWED_ORIGINS: str = ""  # extra frontends allowed to receive the signed login token
+
+    # Provider SDK limits for every LLM call (LLD #41): read timeout per request and retry cap.
+    LLM_REQUEST_TIMEOUT_S: float = 30.0
+    LLM_MAX_RETRIES: int = 1
+
+    # Per-login session token lifetime (sliding; refreshed while the user is active). LLD #6.
+    SESSION_TOKEN_TTL_DAYS: int = 30
+    # Transcripts of ended sessions are deleted after this many days (0 = keep). LLD #21.
+    TRANSCRIPT_RETENTION_DAYS: int = 90
 
     class Config:
         env_file = ".env"
@@ -204,6 +243,9 @@ class Settings(BaseSettings):
                 errors.append("JWT_SECRET must be set to a strong non-default secret in production/staging.")
             if not self.DATABASE_URL:
                 errors.append("DATABASE_URL must be configured in production/staging.")
+            if not (self.INITIAL_ADMIN_EMAILS or "").strip():
+                # Not fatal: admins can also come from the admin_emails table.
+                errors.append("INITIAL_ADMIN_EMAILS is empty; only admin_emails table rows grant admin.")
         if fail_fast and errors:
             raise RuntimeError("Critical configuration validation failed: " + "; ".join(errors))
         return errors

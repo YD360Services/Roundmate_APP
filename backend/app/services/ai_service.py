@@ -9,7 +9,6 @@ except ImportError:
     anthropic_sdk = None  # type: ignore[assignment]
 import json
 from datetime import datetime
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -21,7 +20,7 @@ if PROJECT_ROOT == Path("/"):
     PROJECT_ROOT = Path("/app")
 PROMPT_LOG_DIR = PROJECT_ROOT / "logs" / "prompt_debug"
 PROMPT_LOG_DIR.mkdir(parents=True, exist_ok=True)
-ENABLE_PROMPT_LOGGING = os.getenv("ENABLE_PROMPT_LOGGING", "false").lower() in ("true", "1")
+ENABLE_PROMPT_LOGGING = bool(settings.ENABLE_PROMPT_LOGGING)
 
 def _async_write_log(filename: Path, payload: dict):
     try:
@@ -111,11 +110,20 @@ def get_gemini_client():
         return None
     if genai_client is None and settings.GEMINI_API_KEY:
         try:
-            genai_client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            genai_client = genai.Client(
+                api_key=settings.GEMINI_API_KEY,
+                http_options=types.HttpOptions(timeout=int(settings.LLM_REQUEST_TIMEOUT_S * 1000)),
+            )
             logger.info("Gemini API Client initialized successfully.")
         except Exception as e:
             logger.error(f"Error initializing Gemini client: {e}")
     return genai_client
+
+def _client_limits() -> dict:
+    """Explicit per-request timeout and retry cap for provider SDK clients (LLD #41). The SDK defaults
+    (about 10 minutes, 2 retries) would hold a live answer far past any failover deadline."""
+    return {"timeout": float(settings.LLM_REQUEST_TIMEOUT_S), "max_retries": int(settings.LLM_MAX_RETRIES)}
+
 
 def get_groq_client():
     global groq_client
@@ -123,7 +131,8 @@ def get_groq_client():
         try:
             groq_client = openai.AsyncOpenAI(
                 api_key=settings.GROQ_API_KEY,
-                base_url="https://api.groq.com/openai/v1"
+                base_url="https://api.groq.com/openai/v1",
+                **_client_limits(),
             )
             logger.info("Groq API Client initialized successfully.")
         except Exception as e:
@@ -134,7 +143,7 @@ def get_openai_client():
     global openai_client
     if openai_client is None and settings.OPENAI_API_KEY:
         try:
-            openai_client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            openai_client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY, **_client_limits())
             logger.info("OpenAI API Client initialized successfully.")
         except Exception as e:
             logger.error(f"Error initializing OpenAI client: {e}")
@@ -142,12 +151,13 @@ def get_openai_client():
 
 def get_xai_client():
     global xai_client
-    api_key = getattr(settings, "XAI_API_KEY", "") or os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY")
+    api_key = settings.XAI_API_KEY  # Settings also maps GROK_API_KEY
     if xai_client is None and api_key:
         try:
             xai_client = openai.AsyncOpenAI(
                 api_key=api_key,
-                base_url="https://api.x.ai/v1"
+                base_url="https://api.x.ai/v1",
+                **_client_limits(),
             )
             logger.info("xAI (Grok) API Client initialized successfully.")
         except Exception as e:
@@ -158,7 +168,7 @@ def get_anthropic_client():
     global anthropic_client
     if anthropic_client is None and settings.ANTHROPIC_API_KEY:
         try:
-            anthropic_client = anthropic_sdk.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+            anthropic_client = anthropic_sdk.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY, **_client_limits())
             logger.info("Anthropic (Claude) API Client initialized successfully.")
         except Exception as e:
             logger.error(f"Error initializing Anthropic client: {e}")

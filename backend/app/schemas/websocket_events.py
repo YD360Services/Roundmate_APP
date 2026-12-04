@@ -10,6 +10,9 @@ class WSStandardEnvelope(BaseModel):
     """
     protocol_version: int = Field(default=1, description="LLD v1.3 protocol specification version")
     event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    # `type` is the LLD name for the action identifier; `event` is kept as an alias because the
+    # desktop client (main.js) still switches on it. send_ws_event keeps the two equal.
+    type: Optional[str] = Field(default=None, description="LLD action identifier; same value as `event`")
     event: str = Field(..., description="Action identifier (e.g., 'answer.final.delta', 'session.start')")
     session_id: str
     question_id: Optional[str] = None
@@ -20,6 +23,7 @@ class WSStandardEnvelope(BaseModel):
     sequence: int = Field(default=0, description="Strictly increasing packet sequence per session")
     created_at: float = Field(default_factory=time.time)
     payload: Dict[str, Any] = Field(default_factory=dict)
+    trace_id: Optional[str] = None
 
 # Backward-compatibility base class (inherits properties from WSStandardEnvelope)
 class WSEventBase(WSStandardEnvelope):

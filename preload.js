@@ -45,7 +45,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // ── Offline mode (direct API calls — used when no backend URL set) ─
-  getDeepgramKey: () => ipcRenderer.invoke('get-deepgram-key'),
   queryGemini: (prompt, base64Image) => ipcRenderer.invoke('query-gemini', prompt, base64Image),
   takeScreenshot: () => ipcRenderer.invoke('take-screenshot'),
 

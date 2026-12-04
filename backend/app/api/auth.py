@@ -13,6 +13,9 @@ from app.db.database import get_db
 from app.db.repositories import UserRepository
 from app.cache.redis import redis_cache
 from app.core.config import settings
+from app.core.session_tokens import (
+    assign_session_token, hash_session_token, session_expired, stored_matches, touch_session, upgrade_legacy,
+)
 from app.core.deps import get_current_user, get_current_user_optional, _is_admin_email
 from app.core.security import decode_token_claims, revoke_token_jti
 
@@ -154,25 +157,24 @@ async def google_auth(
     if payload.login_token:
         # Explicit login: assign new token and overwrite active session
         login_token = payload.login_token
-        user.active_session_token = login_token
+        assign_session_token(user, login_token)
         user.active_device_type = payload.device_type or "Desktop / Laptop"
         user.last_active_at = datetime.utcnow()
         await db.commit()
-        await redis_cache.set_cached_item(user_key, login_token, expire_seconds=86400)
+        await redis_cache.set_cached_item(user_key, hash_session_token(login_token), expire_seconds=86400)
         if payload.device_type:
             await redis_cache.set_cached_item(device_key, payload.device_type, expire_seconds=86400)
         logger.info(f"[LOGIN] Active session claimed for user_id={user.id} device={user.active_device_type}")
     else:
-        # App reload / sync — return existing token WITHOUT overwriting
-        login_token = user.active_session_token or ""
-        if not login_token:
-            login_token = (await redis_cache.get_cached_item(user_key)) or ""
-        if not login_token:
+        # App reload / sync: the stored token is only a hash, so it cannot be returned. Keep the active
+        # session untouched; issue a new token only when the user has none (or it expired).
+        login_token = ""
+        if not user.active_session_token or session_expired(user):
             login_token = str(uuid.uuid4())
-            user.active_session_token = login_token
+            assign_session_token(user, login_token)
             user.last_active_at = datetime.utcnow()
             await db.commit()
-            await redis_cache.set_cached_item(user_key, login_token, expire_seconds=86400)
+            await redis_cache.set_cached_item(user_key, hash_session_token(login_token), expire_seconds=86400)
         logger.info(f"[SYNC] Returning existing session token for user_id={user.id}")
     
     return {
@@ -223,7 +225,7 @@ async def check_existing_session(
         }
     
     # If the request originates from the same device / current token, it's not a conflict
-    if payload.current_token and hmac.compare_digest(existing_token, payload.current_token):
+    if payload.current_token and stored_matches(existing_token, payload.current_token):
         return {
             "has_conflict": False,
             "user_id": str(user.id)
@@ -245,6 +247,7 @@ class LogoutRequest(BaseModel):
 
 async def _clear_active_session(user, db: AsyncSession) -> None:
     user.active_session_token = None
+    user.active_session_expires_at = None
     await db.commit()
     await redis_cache.delete_cached_item(f"active_login:{str(user.id)}")
     await redis_cache.delete_cached_item(f"active_login_device:{str(user.id)}")
@@ -292,8 +295,8 @@ async def logout(
         )
         if (
             candidate is not None
-            and candidate.active_session_token
-            and hmac.compare_digest(candidate.active_session_token, payload.login_token)
+            and stored_matches(candidate.active_session_token, payload.login_token)
+            and not session_expired(candidate)
         ):
             user = candidate
 
@@ -360,13 +363,16 @@ async def check_session(
     if _is_admin_email(user.email or "") and payload.login_token:
         return {"valid": True, "has_session": True}
 
-    if not user.active_session_token:
+    if not user.active_session_token or session_expired(user):
         # User has no active token (e.g. logged out from web), reject client session
         return {"valid": False, "has_session": False, "message": "Session has been logged out"}
 
-    is_valid = not payload.login_token or hmac.compare_digest(user.active_session_token, payload.login_token)
+    is_valid = not payload.login_token or stored_matches(user.active_session_token, payload.login_token)
     if is_valid:
         user.last_active_at = datetime.utcnow()
+        if payload.login_token:
+            upgrade_legacy(user, payload.login_token)
+            touch_session(user)
         await db.commit()
 
     return {
@@ -577,38 +583,23 @@ async def get_sync_session(code: Optional[str] = None):
 #       → Verify with Google API → redirect to frontend with user payload
 # ─────────────────────────────────────────────────────────────────────────────
 
-import os
 import hashlib
 import urllib.parse
 from fastapi.responses import RedirectResponse
 
-def _get_env(key: str, default: str = "") -> str:
-    """Read env var from environment or .env file (supports deferred loading)."""
-    val = os.environ.get(key, "")
-    if val:
-        return val
-    # Try reading directly from .env file as fallback
-    for path in [".env", "backend/.env", "../backend/.env"]:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        k, v = line.split("=", 1)
-                        if k.strip() == key:
-                            return v.strip().strip("'\"")
-        except Exception:
-            continue
-    return default
+# Typed config only (LLD #4): no ad-hoc .env scanning here.
+GOOGLE_CLIENT_ID     = settings.GOOGLE_CLIENT_ID
+GOOGLE_CLIENT_SECRET = settings.GOOGLE_CLIENT_SECRET
+BACKEND_OAUTH_CALLBACK = settings.GOOGLE_OAUTH_REDIRECT_URI
+FRONTEND_BASE = settings.FRONTEND_URL
 
-GOOGLE_CLIENT_ID     = _get_env("GOOGLE_CLIENT_ID")
-GOOGLE_CLIENT_SECRET = _get_env("GOOGLE_CLIENT_SECRET")
-BACKEND_OAUTH_CALLBACK = _get_env(
-    "GOOGLE_OAUTH_REDIRECT_URI",
-    "http://localhost:8000/api/auth/google/callback"
-)
-FRONTEND_BASE = _get_env("FRONTEND_URL", "http://localhost:5173")
-_SIGNING_KEY  = _get_env("JWT_SECRET", "roundmate-oauth-signing-secret")
+
+def _signing_key() -> bytes:
+    """Key for the short-lived signed login handoff. Never a hard-coded fallback (LLD #6):
+    local/test get a dev secret from Settings; production refuses to sign without JWT_SECRET."""
+    if not settings.JWT_SECRET:
+        raise HTTPException(status_code=503, detail="Sign-in is not configured on this server.")
+    return settings.JWT_SECRET.encode()
 
 # Frontends allowed to receive the signed login token. Exact origin match only;
 # add more (comma-separated) with the OAUTH_ALLOWED_ORIGINS env var.
@@ -621,7 +612,7 @@ _OAUTH_ALLOWED_ORIGINS = {
     "http://127.0.0.1:5173",
     "http://127.0.0.1:3000",
     FRONTEND_BASE.rstrip("/"),
-} | {o.strip().rstrip("/") for o in _get_env("OAUTH_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+} | {o.strip().rstrip("/") for o in settings.OAUTH_ALLOWED_ORIGINS.split(",") if o.strip()}
 
 
 def _safe_redirect_path(path) -> str:
@@ -638,7 +629,7 @@ def _sign_payload(payload: dict) -> str:
     import base64
     body = json.dumps(payload, separators=(",", ":"))
     body_b64 = base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
-    sig = hmac.new(_SIGNING_KEY.encode(), body_b64.encode(), hashlib.sha256).hexdigest()
+    sig = hmac.new(_signing_key(), body_b64.encode(), hashlib.sha256).hexdigest()
     return f"{body_b64}.{sig}"
 
 def _verify_token(token: str) -> dict | None:
@@ -646,7 +637,7 @@ def _verify_token(token: str) -> dict | None:
     import base64
     try:
         body_b64, sig = token.rsplit(".", 1)
-        expected = hmac.new(_SIGNING_KEY.encode(), body_b64.encode(), hashlib.sha256).hexdigest()
+        expected = hmac.new(_signing_key(), body_b64.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
         padding = 4 - len(body_b64) % 4
@@ -798,7 +789,7 @@ async def google_oauth_callback(
                 )
             elif name and not db_user.name:
                 db_user.name = name
-            db_user.active_session_token = session_id
+            assign_session_token(db_user, session_id)
             db_user.active_device_type = device_type
             db_user.last_active_at = datetime.utcnow()
             await db.commit()

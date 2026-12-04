@@ -304,8 +304,9 @@ async def delete_session(
     db: AsyncSession = Depends(get_db)
 ):
     await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
-    repo = SessionRepository(db)
-    deleted = await repo.delete(session_id)
+    from app.services.scoped_deletion import delete_session_cascade
+    # Session + transcripts, Q/A, live-path rows, embeddings and Valkey state (LLD #49). Account untouched.
+    deleted = await delete_session_cascade(db, session_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

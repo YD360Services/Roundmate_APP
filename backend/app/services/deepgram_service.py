@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 import random
@@ -9,6 +9,29 @@ from app.core.config import settings
 
 _LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 _MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,40}$")
+
+# Raw PCM the proxy accepts besides the browser's containerized webm/opus (which Deepgram sniffs).
+# The desktop app streams 16-bit little-endian mono PCM. Only these values reach the upstream URL.
+RAW_PCM_ENCODINGS = {"linear16"}
+RAW_PCM_SAMPLE_RATES = {8000, 16000, 24000, 44100, 48000}
+
+
+def parse_raw_audio_format(encoding: Optional[str], sample_rate: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Validate the client's ?encoding=&sample_rate= query values.
+
+    Returns {"encoding": "linear16", "sample_rate": 16000} for raw PCM, or None for
+    containerized audio (no encoding given, or a value outside the allow-list).
+    """
+    enc = (encoding or "").strip().lower()
+    if enc not in RAW_PCM_ENCODINGS:
+        return None
+    try:
+        rate = int(str(sample_rate or "16000").strip())
+    except (TypeError, ValueError):
+        rate = 16000
+    if rate not in RAW_PCM_SAMPLE_RATES:
+        rate = 16000
+    return {"encoding": enc, "sample_rate": rate}
 
 
 @dataclass
@@ -24,6 +47,8 @@ class NormalizedTranscriptEvent:
     duration_ms: Optional[float] = None
     is_gap: bool = False
     gap_reason: Optional[str] = None
+    # Lower-ranked ASR hypotheses, best first (LLD #22). Empty unless the provider sent them.
+    alternatives: List[str] = field(default_factory=list)
 
 
 class ASRReconnectManager:
@@ -71,9 +96,12 @@ class ASRReconnectManager:
 class DeepgramService:
     @staticmethod
     def get_websocket_url(language: str = "en", model: Optional[str] = None,
-                          keyterms: Optional[List[str]] = None) -> str:
+                          keyterms: Optional[List[str]] = None,
+                          audio_format: Optional[Dict[str, Any]] = None) -> str:
         """
-        Deepgram streaming URL for the backend proxy (/ws/audio/...), which the WEB app uses.
+        Deepgram streaming URL for the backend proxy (/ws/transcribe/...), used by the web app
+        (webm/opus, no encoding params) and the desktop app (raw linear16 PCM via audio_format,
+        a value from parse_raw_audio_format).
         """
         lang = (language or "en").strip().lower()
         if lang in ("multi", "auto"):
@@ -92,6 +120,14 @@ class DeepgramService:
         if keyterms and lang_param == "en" and model_param.startswith("nova-3"):
             keyterm_params = "".join(f"&keyterm={quote(t)}" for t in keyterms[:100])
 
+        raw_params = ""
+        if audio_format:
+            raw_params = (
+                f"&encoding={audio_format['encoding']}"
+                f"&sample_rate={int(audio_format['sample_rate'])}"
+                "&channels=1"
+            )
+
         return (
             "wss://api.deepgram.com/v1/listen"
             f"?model={model_param}"
@@ -103,6 +139,7 @@ class DeepgramService:
             "&utterance_end_ms=1500"
             "&vad_events=true"
             f"{keyterm_params}"
+            f"{raw_params}"
         )
 
     @staticmethod
@@ -137,6 +174,10 @@ class DeepgramService:
             return None
 
         confidence = float(alt.get("confidence", 1.0))
+        other_alts = [
+            str(a.get("transcript", "")).strip() for a in alternatives[1:]
+            if isinstance(a, dict) and str(a.get("transcript", "")).strip()
+        ]
         metadata = data.get("metadata") or {}
         request_id = metadata.get("request_id") if isinstance(metadata, dict) else None
         start_s = data.get("start")
@@ -151,4 +192,43 @@ class DeepgramService:
             request_id=request_id,
             start_ms=(float(start_s) * 1000.0) if start_s is not None else None,
             duration_ms=(float(dur_s) * 1000.0) if dur_s is not None else None,
+            alternatives=other_alts[:4],
         )
+
+
+def normalize_speechmatics_event(data: Dict[str, Any]) -> Optional[NormalizedTranscriptEvent]:
+    """Speechmatics AddTranscript / AddPartialTranscript -> the same provider-neutral event (LLD #19),
+    so the WS path never reads Speechmatics fields directly."""
+    if not isinstance(data, dict):
+        return None
+    msg_type = data.get("message")
+    if msg_type not in ("AddTranscript", "AddPartialTranscript"):
+        return None
+    raw_meta = data.get("metadata")
+    meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    text = str(meta.get("transcript", "") or "").strip()
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    confs: List[float] = []
+    if not text and results:
+        words = []
+        for item in results:
+            alts = item.get("alternatives") if isinstance(item, dict) else None
+            if isinstance(alts, list) and alts and isinstance(alts[0], dict) and alts[0].get("content"):
+                words.append(str(alts[0]["content"]))
+                if alts[0].get("confidence") is not None:
+                    confs.append(float(alts[0]["confidence"]))
+        text = " ".join(words).strip()
+    if not text:
+        return None
+    start_s = meta.get("start_time")
+    end_s = meta.get("end_time")
+    is_final = msg_type == "AddTranscript"
+    return NormalizedTranscriptEvent(
+        provider="speechmatics",
+        raw_text=text,
+        confidence=(sum(confs) / len(confs)) if confs else 1.0,
+        is_final=is_final,
+        speech_final=is_final,  # AddTranscript is a complete finalized segment
+        start_ms=(float(start_s) * 1000.0) if start_s is not None else None,
+        duration_ms=((float(end_s) - float(start_s)) * 1000.0) if start_s is not None and end_s is not None else None,
+    )

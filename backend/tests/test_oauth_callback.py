@@ -75,7 +75,9 @@ async def _run(monkeypatch, existing_user: bool):
 
     async with Session() as s:
         user = (await s.execute(select(User).where(User.email == EMAIL))).scalar_one()
-    assert user.active_session_token == payload["loginToken"]
+    from app.core.session_tokens import hash_session_token
+    assert user.active_session_token == hash_session_token(payload["loginToken"])  # stored hashed, never plaintext
+    assert user.active_session_expires_at is not None
     assert payload["id"] == str(user.id)
     if existing_user:
         assert user.id == existing_id

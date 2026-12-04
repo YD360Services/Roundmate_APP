@@ -32,12 +32,13 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      redis:
-        image: redis:7-alpine
+      # Same engine as Render Key Value; used by tests/test_valkey_integration.py (LLD #62).
+      valkey:
+        image: valkey/valkey:8-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "valkey-cli ping"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -73,6 +74,9 @@ jobs:
           DATABASE_URL: postgresql+asyncpg://roundmate:roundmate_ci@localhost:5432/roundmate_ci
         run: |
           alembic upgrade head
+          # Rollback path for the newest migration must work on real Postgres too.
+          alembic downgrade -1
+          alembic upgrade head
 
       - name: Dependency Security Scan (pip-audit)
         run: |
@@ -93,6 +97,8 @@ jobs:
         env:
           PYTHONPATH: backend
           DATABASE_URL: sqlite+aiosqlite:///./ci-test.db
+          # Disposable CI Valkey (flushed by the tests). Enables tests/test_valkey_integration.py.
+          VALKEY_TEST_URL: redis://localhost:6379/0
         run: |
           python -m pytest backend/tests -v
 

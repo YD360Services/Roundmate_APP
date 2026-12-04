@@ -204,15 +204,123 @@ async def update_user_plan(
             
         user.plan = payload.plan
         await db.commit()
+        # Entitlements (option A): the balance and expiry the admin sets are now stored on the
+        # server (they used to be echoed back and dropped). Each change is a ledger row.
+        from app.services import entitlements as ent
+        if payload.tokens_balance is not None:
+            delta = max(0.0, float(payload.tokens_balance)) - float(user.tokens_balance or 0)
+            if delta:
+                await ent.credit(db, user, kind="adjust", tokens=delta, reason=f"admin set balance ({payload.plan})"[:200],
+                                 created_by=str(admin.id))
+        if payload.expires_at:
+            try:
+                exp = datetime.fromisoformat(payload.expires_at.replace("Z", "+00:00")).replace(tzinfo=None)
+            except ValueError:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="expires_at must be ISO 8601")
+            low = (payload.plan or "").lower()
+            kind = "lifetime" if ("lifetime" in low or exp.year >= 2090) else (
+                "yearly" if "year" in low else "weekly" if "week" in low else "monthly")
+            user.subscription_plan = kind
+            user.subscription_expires_at = None if kind == "lifetime" else exp
+            await db.commit()
+        await db.refresh(user)
         return {
             "success": True,
             "user_id": str(user.id),
             "plan": payload.plan,
-            "tokens_balance": payload.tokens_balance,
-            "expires_at": payload.expires_at
+            "tokens_balance": float(user.tokens_balance or 0),
+            "expires_at": user.subscription_expires_at.isoformat() + "Z" if user.subscription_expires_at else payload.expires_at,
         }
     except HTTPException as e:
         raise e
     except Exception as e:
         logger.error(f"Error updating user plan: {str(e)}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+# ── Per-plan limits (LLD #60): data, not code. NULL = no plan-specific limit. ──────────────────
+class PlanLimitBody(BaseModel):
+    daily_audio_minutes: Optional[int] = None
+    daily_answers: Optional[int] = None
+    max_concurrent_sockets: Optional[int] = None
+    max_session_minutes: Optional[int] = None
+
+
+def _plan_limit_out(row) -> dict:
+    return {
+        "plan_name": row.plan_name,
+        "daily_audio_minutes": row.daily_audio_minutes,
+        "daily_answers": row.daily_answers,
+        "max_concurrent_sockets": row.max_concurrent_sockets,
+        "max_session_minutes": row.max_session_minutes,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/admins/plan-limits")
+async def list_plan_limits(admin: User = Depends(require_admin_user), db: AsyncSession = Depends(get_db)):
+    from app.db.models import PlanLimit
+    rows = (await db.execute(select(PlanLimit).order_by(PlanLimit.plan_name))).scalars().all()
+    return [_plan_limit_out(r) for r in rows]
+
+
+@router.put("/admins/plan-limits/{plan_name}")
+async def upsert_plan_limit(
+    plan_name: str,
+    body: PlanLimitBody,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create or replace the limits for one plan (name as stored on users.plan; "*" = default)."""
+    from app.db.models import PlanLimit
+    from app.services.plan_limits import clear_cache
+    name = plan_name.strip()
+    if not name or len(name) > 100:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid plan name")
+    values = body.model_dump()
+    for field_name, v in values.items():
+        if v is not None and v < 0:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{field_name} must be >= 0")
+    row = await db.get(PlanLimit, name)
+    if row is None:
+        row = PlanLimit(plan_name=name)
+        db.add(row)
+    for field_name, v in values.items():
+        setattr(row, field_name, v)
+    row.updated_by = str(admin.id)
+    row.updated_at = datetime.utcnow()
+    await db.flush()
+    clear_cache()
+    logger.info(f"[Admin] plan limits updated for plan_name={name!r}")
+    return _plan_limit_out(row)
+
+
+# ── Entitlements (option A): admin token grants / corrections, recorded in token_ledger ────────
+class TokenGrantBody(BaseModel):
+    tokens: float
+    reason: str = ""
+
+
+@router.post("/admins/users/{user_id}/tokens")
+async def grant_user_tokens(
+    user_id: str,
+    body: TokenGrantBody,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add (positive) or remove (negative) session tokens. The balance never goes below 0.
+    Used to move existing users' purchased balances onto the server before ENTITLEMENT_MODE=enforce."""
+    from app.services import entitlements as ent
+    try:
+        user = await db.get(User, uuid.UUID(user_id))
+    except ValueError:
+        user = (await db.execute(select(User).where(User.email.ilike(user_id)))).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if not body.tokens or abs(body.tokens) > 1000:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="tokens must be non-zero and at most 1000")
+    await ent.credit(db, user, kind="grant" if body.tokens > 0 else "adjust", tokens=float(body.tokens),
+                     reason=body.reason or "admin grant", created_by=str(admin.id))
+    await db.refresh(user)
+    logger.info(f"[Admin] token grant user_id={user.id} delta={body.tokens}")
+    return await ent.summary(db, user)

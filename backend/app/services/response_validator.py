@@ -59,6 +59,7 @@ class AnswerProvenanceService:
         context_fingerprint: Optional[str] = None,
         answer_text: Optional[str] = None,
         superseded_by_id: Optional[str] = None,
+        validation_status: Optional[str] = None,
     ) -> None:
         """Idempotent write to answer_generations table."""
         from sqlalchemy import select
@@ -72,6 +73,8 @@ class AnswerProvenanceService:
                 existing.answer_text = answer_text
             if superseded_by_id is not None:
                 existing.superseded_by_id = superseded_by_id
+            if validation_status is not None:
+                existing.validation_status = validation_status
             if status == "completed":
                 existing.completed_at = datetime.utcnow()
         else:
@@ -89,6 +92,7 @@ class AnswerProvenanceService:
                     context_fingerprint=context_fingerprint,
                     superseded_by_id=superseded_by_id,
                     answer_text=answer_text,
+                    validation_status=validation_status,
                     completed_at=datetime.utcnow() if status == "completed" else None,
                 )
             )

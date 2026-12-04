@@ -9,6 +9,7 @@ import logging
 from app.core.config import settings
 from app.core.security import decode_access_token, decode_token_claims, is_token_revoked
 from app.core.context import set_user_id, set_tenant_id
+from app.core.session_tokens import lookup_values, session_expired, upgrade_legacy
 from app.db.database import get_db
 from app.db.models import User, AdminEmail, Session as SessionModel
 
@@ -20,9 +21,17 @@ async def _user_from_session_token(token: str, db: AsyncSession) -> Optional[Use
     # Session tokens are UUIDs; reject trivially short values without touching the DB.
     if len(token) < 16:
         return None
-    result = await db.execute(select(User).where(User.active_session_token == token))
+    # Stored as a hash; rows from before hashing still hold the plaintext and are upgraded on first use.
+    result = await db.execute(select(User).where(User.active_session_token.in_(lookup_values(token))))
     user = result.scalars().first()
+    if user and session_expired(user):
+        return None
     if user:
+        if upgrade_legacy(user, token):
+            try:
+                await db.commit()
+            except Exception:
+                await db.rollback()
         set_user_id(user.id)
         set_tenant_id(str(user.id))
     return user

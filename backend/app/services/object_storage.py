@@ -4,14 +4,15 @@ Never relies on Render's ephemeral container disk for durable document persisten
 Includes an in-memory store fallback for local development and unit testing.
 """
 import hashlib
-import os
 from typing import Dict, Optional
+
+from app.core.config import settings
 
 
 class ObjectStorageClient:
     def __init__(self):
-        self.bucket = os.getenv("S3_BUCKET", "")
-        self.endpoint_url = os.getenv("S3_ENDPOINT_URL", "")
+        self.bucket = settings.S3_BUCKET
+        self.endpoint_url = settings.S3_ENDPOINT_URL
         self._memory_store: Dict[str, bytes] = {}
 
     @staticmethod

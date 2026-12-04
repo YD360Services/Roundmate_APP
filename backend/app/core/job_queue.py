@@ -18,6 +18,14 @@ FORBIDDEN_LIVE_JOB_TYPES = {"live_audio", "interim_transcript", "answer_delta", 
 
 
 DLQ_KEY = "rm:arq:dlq"
+JOBS_KEY = "rm:arq:jobs"
+PROCESSING_KEY = "rm:arq:processing"
+LEASE_KEY = "rm:arq:lease"            # hash job_id -> lease start (epoch s) for jobs in PROCESSING_KEY
+IDEMPOTENCY_PREFIX = "rm:arq:idem:"   # rm:arq:idem:{key} -> job_id, SET NX (LLD #48)
+IDEMPOTENCY_TTL_S = 7 * 24 * 3600
+LEASE_TIMEOUT_S = 15 * 60             # a job in processing longer than this is presumed orphaned (LLD #47)
+MAINTENANCE_INTERVAL_S = 5 * 60
+_LOCAL_IDEMPOTENCY_MAX = 10_000
 
 
 @dataclass
@@ -47,6 +55,8 @@ class JobQueueManager:
         self._is_running = False
         self._failed_jobs: Dict[str, Job] = {}
         self._seen_idempotency: Dict[str, str] = {}
+        self._maintenance_task: Optional[asyncio.Task] = None
+        self._last_retention_day: Optional[str] = None
 
     def register_handler(self, job_type: str, handler: Callable[[Dict[str, Any]], Awaitable[Any]]):
         self._handlers[job_type] = handler
@@ -64,12 +74,11 @@ class JobQueueManager:
         if job_type in FORBIDDEN_LIVE_JOB_TYPES:
             raise ValueError(f"Forbidden live-path job type '{job_type}' cannot be enqueued to background workers.")
 
-        if idempotency_key and idempotency_key in self._seen_idempotency:
-            return self._seen_idempotency[idempotency_key]
-
         job_id = str(uuid.uuid4())
         if idempotency_key:
-            self._seen_idempotency[idempotency_key] = job_id
+            existing = await self._claim_idempotency_key(idempotency_key, job_id)
+            if existing is not None:
+                return existing
 
         job = Job(
             id=job_id,
@@ -86,7 +95,7 @@ class JobQueueManager:
         pushed_to_redis = False
         if redis_cache._redis_available and redis_cache._client:
             try:
-                await redis_cache._client.rpush("rm:arq:jobs", json.dumps({
+                await redis_cache._client.rpush(JOBS_KEY, json.dumps({
                     "id": job.id,
                     "job_type": job.job_type,
                     "payload": job.payload,
@@ -102,6 +111,80 @@ class JobQueueManager:
         if not pushed_to_redis:
             await self._queue.put(job)
         return job_id
+
+    async def _claim_idempotency_key(self, key: str, job_id: str) -> Optional[str]:
+        """LLD #48: durable dedup. Valkey SET NX shares the key across workers and restarts; the
+        in-process map is only the fallback when Valkey is down. Returns the earlier job id, or None
+        if this call claimed the key."""
+        from app.cache.redis import redis_cache
+        if redis_cache._redis_available and redis_cache._client:
+            try:
+                rkey = IDEMPOTENCY_PREFIX + key
+                if await redis_cache._client.set(rkey, job_id, ex=IDEMPOTENCY_TTL_S, nx=True):
+                    return None
+                prior = await redis_cache._client.get(rkey)
+                return str(prior) if prior else job_id
+            except Exception as e:
+                logger.debug(f"[JobQueue] durable idempotency unavailable ({type(e).__name__}); using local map")
+        if key in self._seen_idempotency:
+            return self._seen_idempotency[key]
+        if len(self._seen_idempotency) >= _LOCAL_IDEMPOTENCY_MAX:
+            self._seen_idempotency.pop(next(iter(self._seen_idempotency)))
+        self._seen_idempotency[key] = job_id
+        return None
+
+    async def reap_stale_processing(self, now: Optional[float] = None) -> int:
+        """LLD #47: return jobs orphaned in rm:arq:processing (worker died mid-job) to the queue.
+        Handlers are idempotent, so running one twice is safe. Returns the number requeued."""
+        from app.cache.redis import redis_cache
+        client = redis_cache._client if redis_cache._redis_available else None
+        if client is None:
+            return 0
+        now = now if now is not None else time.time()
+        requeued = 0
+        try:
+            for raw in await client.lrange(PROCESSING_KEY, 0, -1):
+                try:
+                    job_id = json.loads(raw).get("id")
+                except Exception:
+                    job_id = None
+                if not job_id:
+                    await client.lrem(PROCESSING_KEY, 1, raw)
+                    continue
+                started = await client.hget(LEASE_KEY, job_id)
+                if started is None:
+                    await client.hset(LEASE_KEY, job_id, str(now))  # first sighting (pre-lease entry)
+                    continue
+                if now - float(started) < LEASE_TIMEOUT_S:
+                    continue
+                if await client.lrem(PROCESSING_KEY, 1, raw):
+                    await client.rpush(JOBS_KEY, raw)
+                    requeued += 1
+                await client.hdel(LEASE_KEY, job_id)
+        except Exception as e:
+            logger.warning(f"[JobQueue] reaper pass failed ({type(e).__name__})")
+        if requeued:
+            logger.warning(f"[JobQueue] reaper requeued {requeued} orphaned job(s)")
+        return requeued
+
+    async def run_maintenance_once(self, now: Optional[float] = None) -> None:
+        """Reap orphaned jobs, and enqueue the daily transcript retention purge (LLD #21) once per day."""
+        await self.reap_stale_processing(now)
+        day = time.strftime("%Y-%m-%d", time.gmtime(now if now is not None else time.time()))
+        if self._last_retention_day != day:
+            await self.enqueue("transcript_retention", {}, idempotency_key=f"retention:{day}")
+            self._last_retention_day = day
+
+    async def _maintenance_loop(self) -> None:
+        await asyncio.sleep(60)  # let startup finish first
+        while self._is_running:
+            try:
+                await self.run_maintenance_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"[JobQueue] maintenance failed ({type(e).__name__})")
+            await asyncio.sleep(MAINTENANCE_INTERVAL_S)
 
     async def process_single_job(self, job: Job) -> bool:
         handler = self._handlers.get(job.job_type)
@@ -169,12 +252,16 @@ class JobQueueManager:
         self._is_running = True
         for i in range(self._num_workers):
             self._workers.append(asyncio.create_task(self._worker_loop(f"worker-{i+1}")))
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
 
     async def stop_workers(self):
         self._is_running = False
         for task in self._workers:
             task.cancel()
         self._workers.clear()
+        if self._maintenance_task is not None:
+            self._maintenance_task.cancel()
+            self._maintenance_task = None
 
     async def _worker_loop(self, worker_name: str):
         from app.cache.redis import redis_cache
@@ -183,11 +270,15 @@ class JobQueueManager:
                 # 1. Drain Redis/Valkey list atomically via processing lease when connected
                 if redis_cache._redis_available and redis_cache._client:
                     try:
-                        raw = await redis_cache._client.lmove("rm:arq:jobs", "rm:arq:processing", "LEFT", "RIGHT")
+                        raw = await redis_cache._client.lmove(JOBS_KEY, PROCESSING_KEY, "LEFT", "RIGHT")
                     except Exception:
-                        raw = await redis_cache._client.lpop("rm:arq:jobs")
+                        raw = await redis_cache._client.lpop(JOBS_KEY)
                     if raw:
                         data = json.loads(raw)
+                        try:
+                            await redis_cache._client.hset(LEASE_KEY, data["id"], str(time.time()))
+                        except Exception:
+                            pass
                         job = Job(
                             id=data["id"],
                             job_type=data["job_type"],
@@ -201,7 +292,8 @@ class JobQueueManager:
                             await self.process_single_job(job)
                         finally:
                             try:
-                                await redis_cache._client.lrem("rm:arq:processing", 1, raw)
+                                await redis_cache._client.lrem(PROCESSING_KEY, 1, raw)
+                                await redis_cache._client.hdel(LEASE_KEY, data["id"])
                             except Exception:
                                 pass
                         continue
@@ -314,10 +406,9 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                     await db.commit()
                     deleted_stores.append("postgres_all_user_data")
             # Ephemeral state for every deleted session (cache loss must not leave personal data behind).
+            from app.services.scoped_deletion import session_cache_keys
             for sid in purge_session_ids:
-                for key in (f"session:{sid}", f"transcript:{sid}", f"rm:session:{sid}:conv_state",
-                            f"rm:session:{sid}:state", f"rm:session:{sid}:recent_turns", f"rm:session:{sid}:context_summary",
-                            f"rm:drain_checkpoint:{sid}"):
+                for key in session_cache_keys(sid):
                     await redis_cache.delete_cached_item(key)
             if purge_session_ids:
                 deleted_stores.append("valkey_user_sessions")
@@ -337,25 +428,73 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
 PUBLIC_SOURCE_TYPES = {"interview_bank"}
 
 
+def content_checksum(text: str) -> str:
+    import hashlib
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def ingestion_payload(user_id: Any, source_type: str, source_id: Any, content: str) -> Dict[str, Any]:
+    """LLD #34: the job carries ids and a checksum, never the document text. The worker reads the
+    current content from Postgres, so the queue holds no private content and a stale job cannot
+    index an old version."""
+    return {"user_id": str(user_id) if user_id else None, "source_type": source_type,
+            "source_id": str(source_id), "checksum": content_checksum(content)}
+
+
+async def _load_source_text(db, source_type: str, source_id: str, user_id: Optional[str]) -> Optional[str]:
+    """Current text of an owned resume/knowledge document, or None if it no longer exists."""
+    from app.db.models import KnowledgeDocument, Resume
+    model = {"resume": Resume, "knowledge": KnowledgeDocument}.get(source_type)
+    if model is None:
+        return None
+    try:
+        sid = uuid.UUID(str(source_id))
+    except (ValueError, TypeError):
+        return None
+    row = await db.get(model, sid)
+    if row is None or str(row.user_id) != str(user_id):
+        return None
+    return row.parsed_content if source_type == "resume" else row.content
+
+
 async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Indexes uploaded knowledge/resume documents into semantic RAG chunks."""
+    """Indexes uploaded knowledge/resume documents into semantic RAG chunks (idempotent by checksum)."""
+    from sqlalchemy import select
     from app.db import database
+    from app.db.models import SemanticEmbedding
     from app.services.rag_service import rag_service
     if database.SessionLocal is None:
         return {"status": "skipped", "reason": "no_db"}
-    if not payload.get("user_id") and payload.get("source_type") not in PUBLIC_SOURCE_TYPES:
+    source_type = payload.get("source_type", "knowledge")
+    if not payload.get("user_id") and source_type not in PUBLIC_SOURCE_TYPES:
         # A missing owner would create a NULL-owner (shared) chunk visible to every user (LLD #36).
         return {"status": "rejected", "reason": "owner_required"}
+    source_id = str(payload.get("source_id") or uuid.uuid4())
     async with database.SessionLocal() as db:
+        text = await _load_source_text(db, source_type, source_id, payload.get("user_id"))
+        if text is None:
+            if source_type in ("resume", "knowledge"):
+                # Deleted (or not owned) before the job ran: nothing to index. Not an error, so no retry.
+                return {"status": "skipped", "reason": "source_missing"}
+            text = payload.get("content", "")  # public seed sources (interview_bank) still pass text
+        checksum = content_checksum(text)
+        prior = (await db.execute(
+            select(SemanticEmbedding.metadata_json).where(
+                SemanticEmbedding.source_type == source_type, SemanticEmbedding.source_id == source_id,
+            ).limit(1)
+        )).scalar()
+        if prior and json.loads(prior or "{}").get("checksum") == checksum:
+            return {"status": "unchanged", "checksum": checksum}
         count = await rag_service.index_document(
             db=db,
             user_id=payload.get("user_id"),
-            source_type=payload.get("source_type", "knowledge"),
-            source_id=payload.get("source_id", str(uuid.uuid4())),
-            text=payload.get("content", ""),
+            source_type=source_type,
+            source_id=source_id,
+            text=text,
+            metadata={"checksum": checksum},
         )
         await db.commit()
-    return {"status": "indexed", "chunks": count}
+    return {"status": "indexed", "chunks": count, "checksum": checksum}
 
 
 async def execute_session_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -389,11 +528,10 @@ async def execute_candidate_profile_refresh(payload: Dict[str, Any]) -> Dict[str
 
 
 async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Computes aggregated token usage & enforces 90-day retention on ended sessions."""
+    """Computes aggregated token usage. (Session/transcript retention moved to transcript_retention.)"""
     from app.db import database
-    from app.db.models import AITokenUsage, Session as SessionModel
-    from sqlalchemy import delete, func, select
-    from datetime import datetime, timedelta
+    from app.db.models import AITokenUsage
+    from sqlalchemy import func, select
     if database.SessionLocal is None:
         return {"status": "skipped"}
     purged = 0
@@ -402,16 +540,44 @@ async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any
         if payload.get("user_id"):
             stmt = stmt.where(AITokenUsage.user_id == str(payload["user_id"]))
         row = (await db.execute(stmt)).first()
-        retention_days = int(payload.get("retention_days", 90))
-        if retention_days > 0:
-            cutoff = datetime.utcnow() - timedelta(days=retention_days)
-            del_res = await db.execute(
-                delete(SessionModel).where(SessionModel.ended_at.isnot(None), SessionModel.ended_at < cutoff)
-            )
-            purged = int(getattr(del_res, "rowcount", 0) or 0)
-            await db.commit()
     records, total_tokens = (int(row[0] or 0), int(row[1] or 0)) if row is not None else (0, 0)
     return {"status": "reconciled", "records": records, "total_tokens": total_tokens, "purged_sessions": purged}
+
+
+async def execute_transcript_retention(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """LLD #21 retention: delete transcript data older than TRANSCRIPT_RETENTION_DAYS (default 90).
+
+    Removes ended sessions (their transcript blocks and Q/A cascade) and the string-keyed live-path
+    rows (transcript segments, turns, question events/predictions, answer generations) by age.
+    Idempotent: re-running deletes nothing new. Account rows, resumes and knowledge are not touched.
+    """
+    from app.core.config import settings
+    from app.db import database
+    from app.db.models import (
+        AnswerGeneration, ConversationTurn, QuestionEvent, QuestionPrediction,
+        Session as SessionModel, TranscriptSegment,
+    )
+    from sqlalchemy import delete
+    from datetime import datetime, timedelta
+    days = int(payload.get("retention_days") or settings.TRANSCRIPT_RETENTION_DAYS or 0)
+    if database.SessionLocal is None or days <= 0:
+        return {"status": "skipped"}
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    counts: Dict[str, int] = {}
+    async with database.SessionLocal() as db:
+        for name, stmt in (
+            ("sessions", delete(SessionModel).where(SessionModel.ended_at.isnot(None), SessionModel.ended_at < cutoff)),
+            ("transcript_segments", delete(TranscriptSegment).where(TranscriptSegment.created_at < cutoff)),
+            ("conversation_turns", delete(ConversationTurn).where(ConversationTurn.created_at < cutoff)),
+            ("question_events", delete(QuestionEvent).where(QuestionEvent.created_at < cutoff)),
+            ("question_predictions", delete(QuestionPrediction).where(QuestionPrediction.created_at < cutoff)),
+            ("answer_generations", delete(AnswerGeneration).where(AnswerGeneration.created_at < cutoff)),
+        ):
+            res = await db.execute(stmt)
+            counts[name] = int(getattr(res, "rowcount", 0) or 0)
+        await db.commit()
+    logger.info(f"[Retention] purged rows older than {days}d: {counts}")
+    return {"status": "purged", "retention_days": days, "deleted": counts}
 
 
 job_queue = JobQueueManager()
@@ -420,3 +586,4 @@ job_queue.register_handler("document_ingestion", execute_document_ingestion)
 job_queue.register_handler("session_summary", execute_session_summary)
 job_queue.register_handler("candidate_profile_refresh", execute_candidate_profile_refresh)
 job_queue.register_handler("usage_reconciliation", execute_usage_reconciliation)
+job_queue.register_handler("transcript_retention", execute_transcript_retention)

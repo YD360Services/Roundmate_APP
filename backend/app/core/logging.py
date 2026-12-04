@@ -4,7 +4,6 @@ Never logs raw audio, full transcripts, prompts, API keys, or bearer tokens.
 """
 import json
 import logging
-import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -67,7 +66,7 @@ class RedactingTextFormatter(logging.Formatter):
 
 def _use_json() -> bool:
     from app.core.config import settings
-    fmt = (settings.LOG_FORMAT or os.environ.get("LOG_FORMAT", "")).lower()
+    fmt = (settings.LOG_FORMAT or "").lower()
     if fmt:
         return fmt == "json"
     return (settings.ENVIRONMENT or "local").lower() in ("production", "staging")

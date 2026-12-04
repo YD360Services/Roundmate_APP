@@ -13,12 +13,24 @@ import threading
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Set
 
+from app.core.config import settings
+
 logger = logging.getLogger("roundmate.cache")
 
 
 # ---------------------------------------------------------------------------
 # Bounded in-memory LRU store with per-entry TTL
 # ---------------------------------------------------------------------------
+
+def cap_transcript(text: str, max_chars: Optional[int] = None) -> str:
+    """Keep the most recent part of a cached transcript (LLD #28), cut at a word boundary."""
+    limit = int(max_chars or settings.TRANSCRIPT_CACHE_MAX_CHARS or 16000)
+    if not text or len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    cut = tail.find(" ")
+    return tail[cut + 1:] if 0 <= cut < 200 else tail
+
 class _TTLLRUCache:
     """
     Thread-safe LRU dictionary with per-entry TTL expiry.
@@ -76,7 +88,7 @@ class RedisCache:
     async def connect(self):
         """Connects to Render Key Value (Valkey) if REDIS_URL is set, else uses in-memory LRU."""
         import os
-        redis_url = os.getenv("REDIS_URL")
+        redis_url = settings.REDIS_URL
         if redis_url:
             try:
                 import redis.asyncio as aioredis
@@ -165,6 +177,31 @@ class RedisCache:
                 logger.debug(f"Valkey _set error ({key}): {e}")
         self._local_cache.set(key, value, ttl_seconds=ttl)
 
+    async def _set_nx(self, key: str, value: str, ttl: int = 86400) -> bool:
+        """Set only if absent. Returns True if this call set it."""
+        if self._redis_available and self._client:
+            try:
+                return bool(await self._client.set(key, value, ex=ttl, nx=True))
+            except Exception as e:
+                logger.debug(f"Valkey _set_nx error ({key}): {e}")
+        if self._local_cache.get(key) is not None:
+            return False
+        self._local_cache.set(key, value, ttl_seconds=ttl)
+        return True
+
+    async def _incr_by(self, key: str, amount: int, ttl: int = 86400) -> int:
+        if self._redis_available and self._client:
+            try:
+                val = await self._client.incrby(key, amount)
+                await self._client.expire(key, ttl)
+                return int(val)
+            except Exception as e:
+                logger.debug(f"Valkey _incr_by error ({key}): {e}")
+        current = self._local_cache.get(key)
+        new_val = (int(current) if current is not None else 0) + int(amount)
+        self._local_cache.set(key, str(new_val), ttl_seconds=ttl)
+        return new_val
+
     async def _incr(self, key: str, ttl: int = 86400) -> int:
         if self._redis_available and self._client:
             try:
@@ -224,7 +261,7 @@ class RedisCache:
     async def set_transcript(
         self, session_id: str, transcript: str, expire_seconds: int = 14400
     ):
-        await self._set(f"transcript:{session_id}", transcript, expire_seconds)
+        await self._set(f"transcript:{session_id}", cap_transcript(transcript), expire_seconds)
 
     # ------------------------------------------------------------------
     # Prepared prompt
@@ -453,9 +490,39 @@ class ValkeySessionCoordinator:
         return (int(q_v) if q_v is not None else 0, int(g_v) if g_v is not None else 0)
 
     @staticmethod
+    async def _seed_from_db(session_id: str, question_id: str, q_key: str, g_key: str) -> None:
+        """LLD #25: versions must never go backwards. If the counters are missing (Valkey restarted,
+        key expired, or this worker fell back to its in-process cache) start them from the highest
+        version already recorded in Postgres, so a fresh counter cannot re-issue an old version."""
+        if await redis_cache._get(q_key) is not None and await redis_cache._get(g_key) is not None:
+            return
+        q_floor = g_floor = 0
+        try:
+            from sqlalchemy import func, select
+            from app.db import database
+            from app.db.models import AnswerGeneration, QuestionEvent
+            if database.SessionLocal is not None:
+                async with database.SessionLocal() as db:
+                    q_floor = int((await db.execute(
+                        select(func.coalesce(func.max(QuestionEvent.question_version), 0)).where(
+                            QuestionEvent.session_id == session_id, QuestionEvent.question_id == question_id)
+                    )).scalar() or 0)
+                    g_floor = int((await db.execute(
+                        select(func.coalesce(func.max(AnswerGeneration.generation_version), 0)).where(
+                            AnswerGeneration.session_id == session_id, AnswerGeneration.question_id == question_id)
+                    )).scalar() or 0)
+        except Exception as e:
+            logger.debug(f"[Versions] DB floor lookup failed ({type(e).__name__}); starting from cache")
+        floor = max(q_floor, g_floor)
+        if floor:
+            await redis_cache._set_nx(q_key, str(floor), ttl=86400)
+            await redis_cache._set_nx(g_key, str(floor), ttl=86400)
+
+    @staticmethod
     async def bump_question_version(session_id: str, question_id: str = "default"):
         q_key = ValkeyKeyFactory.question_version(session_id, question_id)
         g_key = ValkeyKeyFactory.generation_version(session_id, question_id)
+        await ValkeySessionCoordinator._seed_from_db(session_id, question_id, q_key, g_key)
         q_v = await redis_cache._incr(q_key, ttl=86400)
         g_v = await redis_cache._incr(g_key, ttl=86400)
         return (q_v, g_v)

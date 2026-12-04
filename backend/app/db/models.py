@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float, LargeBinary
+from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float, LargeBinary
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
@@ -51,7 +51,13 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     plan: Mapped[str] = mapped_column(String(50), default="Free")
-    active_session_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    active_session_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # sha256 hash (app/core/session_tokens.py)
+    active_session_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Entitlements (option A): server-side source of truth; every change is in token_ledger.
+    tokens_balance: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
+    tokens_used: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
+    subscription_plan: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # weekly|monthly|yearly|lifetime
+    subscription_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     active_device_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     last_active_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -194,6 +200,44 @@ class AdminEmail(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class TokenLedger(Base):
+    """Append-only record of every token/subscription change (purchase, grant, adjust, charge).
+    Unique (session_id, block_index) => a live half hour is charged once; unique external_ref =>
+    a purchase is credited once."""
+    __tablename__ = "token_ledger"
+    __table_args__ = (
+        UniqueConstraint("session_id", "block_index", name="uq_token_ledger_session_block"),
+        UniqueConstraint("external_ref", name="uq_token_ledger_external_ref"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)  # purchase|grant|adjust|charge
+    amount: Mapped[float] = mapped_column(Float, default=0.0)      # tokens; negative for charges
+    balance_after: Mapped[float] = mapped_column(Float, default=0.0)
+    session_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    block_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    external_ref: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    plan_id: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    reason: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    created_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+class PlanLimit(Base):
+    """Per-plan usage limits (LLD #60). plan_name matches users.plan; "*" is the default row.
+    NULL = no plan-specific limit (global settings apply / daily counter unlimited)."""
+    __tablename__ = "plan_limits"
+
+    plan_name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    daily_audio_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    daily_answers: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    max_concurrent_sockets: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    max_session_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class Notification(Base):
@@ -356,6 +400,10 @@ class TranscriptSegment(Base):
     # ASR discontinuity record (LLD #20): no words are invented for the gap; raw_text stays "".
     is_gap: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default=sa_false())
     gap_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    # Correction provenance (LLD #22): why the corrected text differs (or why correction abstained),
+    # and JSON {"replacements": [...], "asr_alternatives": [...]}. raw_text is never modified.
+    correction_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    correction_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 
@@ -374,6 +422,8 @@ class ConversationTurn(Base):
     topic: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     intent: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # Follow-up/pronoun resolution (LLD #29): JSON {resolved, bound_entity, confidence, evidence}.
+    resolution_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 
@@ -423,6 +473,8 @@ class AnswerGeneration(Base):
     context_fingerprint: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     superseded_by_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     answer_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Deterministic post-generation checks (LLD #15): "passed" | "flagged" | NULL (not run).
+    validation_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
