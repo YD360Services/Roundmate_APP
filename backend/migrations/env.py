@@ -12,6 +12,15 @@ from app.db.models import User, Session, TranscriptBlock, QuestionAnswer, Resume
 
 config = context.config
 
+
+def include_object(obj, name, type_, reflected, compare_to):
+    # pgvector column/index managed by raw SQL in 0006 (no pgvector SQLAlchemy type in the ORM).
+    if type_ == "column" and name == "embedding_vec":
+        return False
+    if type_ == "index" and name == "ix_semantic_embeddings_embedding_vec_hnsw":
+        return False
+    return True
+
 # Setup logging
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -31,6 +40,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "pyformat"},
     )
@@ -41,7 +51,8 @@ def run_migrations_offline() -> None:
 def do_run_migrations(connection) -> None:
     context.configure(
         connection=connection,
-        target_metadata=target_metadata
+        target_metadata=target_metadata,
+        include_object=include_object,
     )
 
     with context.begin_transaction():

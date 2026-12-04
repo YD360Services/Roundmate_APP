@@ -112,11 +112,21 @@ async def verify_and_initialize_db():
                 pass
 
 
+    env_name = (settings.ENVIRONMENT or "local").lower()
+    if env_name in ("production", "staging"):
+        # Alembic owns the schema here (render.yaml preDeployCommand: alembic upgrade head).
+        # No create_all / ad-hoc ALTERs: they hid migration drift (audit §1). Just verify connectivity.
+        import sqlalchemy as sa
+        async with engine.connect() as conn:
+            await conn.execute(sa.text("SELECT 1"))
+        logger.info("Database reachable; schema managed by Alembic migrations.")
+        return
+
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             await run_schema_updates(conn)
-        logger.info(f"Database tables verified/created on connection: {engine.url}")
+        logger.info("Database tables verified/created (local/test mode).")
     except Exception as e:
         env = (settings.ENVIRONMENT or "local").lower()
         if not settings.DATABASE_URL.startswith("sqlite") and env not in ("production", "staging"):
