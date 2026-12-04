@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 import asyncio
 import json
 import websockets
@@ -547,7 +547,7 @@ async def _process_pipeline(session_id: str, transcript_text: str, client_ws: We
 async def _session_is_software(session_id: str) -> bool:
     """Role-aware vocabulary needs the session's role; the web app only sends the session id."""
     try:
-        sid = uuid.UUID(str(session_id))
+        sid = uuid.UUID(session_id)
     except (ValueError, TypeError):
         return False
     try:
@@ -585,7 +585,7 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
             return None
 
     try:
-        sid_uuid = uuid.UUID(str(session_id))
+        sid_uuid = uuid.UUID(session_id)
     except (ValueError, TypeError):
         logger.warning("[WS:Auth] Rejected handshake with non-UUID session id")
         return None
@@ -610,7 +610,7 @@ async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Option
         if sess.user_id is None:
             # Legacy ownerless session: only reachable in local dev, never by an authenticated stranger in prod
             return _anonymous_ws_allowed()
-        if str(sess.user_id) != str(uid):
+        if str(sess.user_id) != uid:
             logger.warning(f"[WS:Auth] Ownership mismatch for session {session_id}")
             return False
         return True
@@ -662,7 +662,7 @@ async def _record_question_event(session_id: str, question_id: str, question_ver
         if SessionLocal is None or not text:
             return
         async with SessionLocal() as db:
-            db.add(QuestionEvent(session_id=session_id, question_id=question_id, question_version=int(question_version or 0),
+            db.add(QuestionEvent(session_id=session_id, question_id=question_id, question_version=question_version or 0,
                                  status=status, question_text=text, confidence=confidence))
             await db.commit()
     except Exception as e:
@@ -922,7 +922,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Speechmatics failed, falling back to Deepgram"})
 
     reconnect_mgr = ASRReconnectManager(max_retries=3)
-    open_gap: Optional[tuple] = None  # (gap segment id, started_at) while ASR is disconnected
+    open_gap: Optional[Tuple[Any, float]] = None  # (gap segment id, started_at) while ASR is disconnected
     try:
         while True:
             try:
@@ -933,7 +933,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                 ) as dg_ws:
                     reconnect_mgr.reset()
                     if open_gap is not None:
-                        await _close_gap(*open_gap)
+                        gap_id, gap_started = open_gap
+                        await _close_gap(gap_id, gap_started)
                         open_gap = None
                     logger.info(f"Connected to Deepgram WebSocket for session {session_id} successfully.")
                     await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})

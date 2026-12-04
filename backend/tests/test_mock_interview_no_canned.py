@@ -1,5 +1,5 @@
 """
-Mock interview endpoints never fabricate content (docs/LLD_GAP_AUDIT_2026-12-04.md, Phase 0).
+Mock interview endpoints never fabricate content (LLD gap audit 2026-12-04, kept outside the repo in ../audits/, Phase 0).
 
 Before: an LLM outage returned a canned opening question, a word-count heuristic score and a template
 "suggested answer" that invented candidate experience ("increased throughput by 40%").

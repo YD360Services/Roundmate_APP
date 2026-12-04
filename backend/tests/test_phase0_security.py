@@ -1,5 +1,5 @@
 """
-Phase 0 security regressions (docs/LLD_GAP_AUDIT_2026-12-04.md §0, S1-S10).
+Phase 0 security regressions (LLD gap audit 2026-12-04, kept outside the repo in ../audits/ §0, S1-S10).
 
 Each test pins a hole that existed before: unauthenticated token relay by email, logout of any
 user by email, shared fixed WebSocket session ids, fail-open WS handshake, Deepgram URL parameter

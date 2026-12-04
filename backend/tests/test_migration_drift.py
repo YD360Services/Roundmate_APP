@@ -3,7 +3,7 @@ Migration ownership (LLD #2, #9): Alembic head must create every table and colum
 and 0005 must be safe to re-run over a DB that create_all already built (the prod situation).
 
 Column *types* are not compared: GUID/UUID vs VARCHAR(36) conversion is the separate,
-prod-snapshot-gated Phase 1 step (docs/LLD_GAP_AUDIT_2026-12-04.md §1).
+prod-snapshot-gated Phase 1 step (LLD gap audit 2026-12-04, kept outside the repo in ../audits/ §1).
 """
 import os
 

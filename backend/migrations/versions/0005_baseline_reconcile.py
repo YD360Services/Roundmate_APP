@@ -5,7 +5,7 @@ Revises: 0004
 Create Date: 2026-12-04
 
 Before this revision, 6 tables and 9 columns existed only because app startup ran
-``Base.metadata.create_all`` + ad-hoc ALTERs (docs/LLD_GAP_AUDIT_2026-12-04.md §1).
+``Base.metadata.create_all`` + ad-hoc ALTERs (LLD gap audit 2026-12-04, kept outside the repo in ../audits/ §1).
 Production databases created that way already have them, so every step is guarded:
 it is a no-op where the object exists and creates it where it doesn't (fresh DBs, CI).
 
