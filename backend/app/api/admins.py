@@ -90,9 +90,9 @@ async def remove_admin(
 ):
     target_email = email.lower().strip()
     result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(target_email)))
-    admin = result.scalar_one_or_none()
+    admin_row = result.scalar_one_or_none()
     
-    if not admin:
+    if not admin_row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Admin not found"
@@ -107,7 +107,7 @@ async def remove_admin(
             detail="Cannot remove the last admin"
         )
         
-    await db.delete(admin)
+    await db.delete(admin_row)
     await db.commit()
     
     logger.info(f"Removed admin: {target_email}")

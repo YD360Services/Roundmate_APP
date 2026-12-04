@@ -241,9 +241,11 @@ class TestAuditFixes(unittest.TestCase):
         )
         self.assertIn("Kubernetes", res["corrected_text"])
 
-        with patch.object(ai_service.settings, "ENVIRONMENT", "production"):
-            msg = ai_service.fallback_answer("Explain Redis")
-            self.assertIn("Service Degraded", msg)
+        # LLD #1: no canned/degraded text is ever returned as an answer, in any environment
+        for env in ("production", "local"):
+            with patch.object(ai_service.settings, "ENVIRONMENT", env):
+                with self.assertRaises(ai_service.LLMUnavailableError):
+                    ai_service.fallback_answer("Explain Redis")
 
     def test_readiness_endpoint(self):
         resp = self.client.get("/ready")

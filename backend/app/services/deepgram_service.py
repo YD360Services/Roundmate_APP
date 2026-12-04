@@ -3,7 +3,12 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 import random
 import time
+import re
+
 from app.core.config import settings
+
+_LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
+_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,40}$")
 
 
 @dataclass
@@ -76,9 +81,12 @@ class DeepgramService:
         elif lang in ("en", "en-us", "english"):
             lang_param = "en"
         else:
-            lang_param = lang.split("-")[0]
+            # The value comes from the client's query string: accept only a bare language code so it
+            # can't smuggle extra Deepgram parameters (e.g. "en&callback=...") into the upstream URL.
+            base = lang.split("-")[0]
+            lang_param = base if _LANG_CODE_RE.match(base) else "en"
 
-        model_param = model or "nova-3"
+        model_param = model if (model and _MODEL_RE.match(model)) else "nova-3"
 
         keyterm_params = ""
         if keyterms and lang_param == "en" and model_param.startswith("nova-3"):

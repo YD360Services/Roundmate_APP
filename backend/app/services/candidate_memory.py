@@ -71,7 +71,6 @@ class CandidateMemoryStore:
         if not answer:
             return star
 
-        lower = answer.lower()
         # Look for explicit STAR markers (handles newline and pipe delimiters)
         s_match = re.search(r'\b(?:situation|context|background):\s*([^|\n\r]+)', answer, re.IGNORECASE)
         t_match = re.search(r'\b(?:task|challenge|goal|problem):\s*([^|\n\r]+)', answer, re.IGNORECASE)

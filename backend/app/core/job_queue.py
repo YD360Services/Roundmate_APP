@@ -179,8 +179,8 @@ class JobQueueManager:
 
                 # 2. Drain in-memory queue (with short timeout so Redis is polled)
                 try:
-                    job: Job = await asyncio.wait_for(self._queue.get(), timeout=0.5)
-                    await self.process_single_job(job)
+                    local_job: Job = await asyncio.wait_for(self._queue.get(), timeout=0.5)
+                    await self.process_single_job(local_job)
                     self._queue.task_done()
                 except asyncio.TimeoutError:
                     continue
@@ -283,7 +283,7 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             user_id=payload.get("user_id"),
             source_type=payload.get("source_type", "knowledge"),
             source_id=payload.get("source_id", str(uuid.uuid4())),
-            content=payload.get("content", ""),
+            text=payload.get("content", ""),
         )
         await db.commit()
     return {"status": "indexed", "chunks": count}
@@ -348,9 +348,10 @@ async def execute_usage_reconciliation(payload: Dict[str, Any]) -> Dict[str, Any
             del_res = await db.execute(
                 delete(SessionModel).where(SessionModel.ended_at.isnot(None), SessionModel.ended_at < cutoff)
             )
-            purged = int(del_res.rowcount or 0)
+            purged = int(getattr(del_res, "rowcount", 0) or 0)
             await db.commit()
-    return {"status": "reconciled", "records": int(row[0] or 0), "total_tokens": int(row[1] or 0), "purged_sessions": purged}
+    records, total_tokens = (int(row[0] or 0), int(row[1] or 0)) if row is not None else (0, 0)
+    return {"status": "reconciled", "records": records, "total_tokens": total_tokens, "purged_sessions": purged}
 
 
 job_queue = JobQueueManager()

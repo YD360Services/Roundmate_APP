@@ -1,3 +1,4 @@
+from typing import Optional
 from google import genai
 from google.genai import types
 from app.core.config import settings
@@ -12,7 +13,7 @@ import base64
 
 logger = logging.getLogger("roundmate.screenshot_service")
 
-def _pick_vision_model(preferred_model: str = None):
+def _pick_vision_model(preferred_model: Optional[str] = None):
     """
     Pick the best vision-capable model for screenshots.
     Priority:
@@ -65,7 +66,7 @@ def _pick_vision_model(preferred_model: str = None):
         "No vision-capable API key configured. "
         "Add GEMINI_API_KEY or OPENAI_API_KEY to your environment variables."
     )
-async def analyze_screenshot(image_bytes: bytes, system_prompt: str, model: str = None) -> str:
+async def analyze_screenshot(image_bytes: bytes, system_prompt: str, model: Optional[str] = None) -> str:
     """Analyze a screenshot image and return a JSON string with 'question' and 'answer' keys."""
 
     try:

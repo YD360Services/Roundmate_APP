@@ -1,7 +1,7 @@
 # RoundMate AI — Production Runbooks & Staged Render Cutover (LLD v1.3 Items 67 & 68)
 
 ## 1. Deployment & Rollback Runbook
-- **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web), `roundmate-worker` (Worker), `roundmate-kv` (Key Value), and `roundmate-db` (PostgreSQL 16).
+- **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web, also runs background jobs in-process; no separate worker service, for cost), `roundmate-kv` (Key Value), and `roundmate-db` (PostgreSQL 16).
 - **Pre-Deploy Check:** Run `alembic upgrade head` against staging snapshot before promoting to production.
 - **Rollback Procedure:**
   1. Trigger Render Dashboard rollback to previous known-good commit SHA.

@@ -6,7 +6,7 @@ Protects AI endpoints and authentication routes against denial-of-wallet and bru
 import time
 import threading
 from typing import Dict, List, Tuple, Optional
-from fastapi import Request, Response
+from fastapi import Depends, Request, Response
 import logging
 
 from app.core.errors import RateLimitExceededException
@@ -67,25 +67,38 @@ class SlidingWindowRateLimiter:
 rate_limiter = SlidingWindowRateLimiter()
 
 
+def client_ip_for_limits(request: Request) -> str:
+    """
+    Client IP for rate limiting. Behind a proxy, X-Forwarded-For's left-most entries are whatever the
+    client sent, so they can't be trusted. Each trusted proxy appends one entry; with
+    TRUSTED_PROXY_HOPS=N the real client is the N-th entry from the right.
+    """
+    from app.core.config import settings
+    client_host = request.client.host if request.client else "unknown"
+    if (settings.ENVIRONMENT or "local").lower() not in ("production", "staging"):
+        return client_host
+    parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    hops = max(1, int(getattr(settings, "TRUSTED_PROXY_HOPS", 1) or 1))
+    if len(parts) >= hops:
+        return parts[-hops]
+    return client_host
+
+
 def rate_limit(max_requests: int = 60, window_seconds: int = 60, key_prefix: str = "global"):
     """
     FastAPI dependency for rate limiting endpoints.
     Usage:
         @router.post("/stream", dependencies=[Depends(rate_limit(max_requests=20, window_seconds=60))])
+    Keys on the authenticated user when there is one (resolved here, so it works even though route-level
+    dependencies run before the endpoint's own auth dependency; FastAPI caches it for the endpoint),
+    otherwise on the trusted client IP.
     """
-    async def dependency(request: Request, response: Response):
-        # Use verified user_id from ContextVar when available, else client IP (never raw Authorization header!)
-        from app.core.context import get_user_id
+    from app.core.deps import get_current_user_optional
+
+    async def dependency(request: Request, response: Response, current_user=Depends(get_current_user_optional)):
         from app.cache.redis import redis_cache
 
-        from app.core.config import settings
-        client_host = request.client.host if request.client else "unknown"
-        if (settings.ENVIRONMENT or "local").lower() in ("production", "staging"):
-            client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or client_host
-        else:
-            client_ip = client_host
-        verified_uid = get_user_id()
-        identifier = str(verified_uid) if verified_uid else client_ip
+        identifier = f"user:{current_user.id}" if current_user is not None else f"ip:{client_ip_for_limits(request)}"
         limit_key = f"{key_prefix}:{identifier}"
 
         allowed = True

@@ -24,6 +24,7 @@ async def _user_from_session_token(token: str, db: AsyncSession) -> Optional[Use
     user = result.scalars().first()
     if user:
         set_user_id(user.id)
+        set_tenant_id(str(user.id))
     return user
 
 async def get_current_user_optional(

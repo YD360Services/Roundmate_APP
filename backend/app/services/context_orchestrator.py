@@ -165,11 +165,11 @@ class ContextOrchestrator:
                 )
                 res = await knowledge_repo.db.execute(stmt)
                 db_docs = res.scalars().all()
-                for doc in db_docs:
+                for kdoc in db_docs:
                     docs.append({
-                        "name": doc.document_name,
-                        "type": doc.document_type,
-                        "content": doc.content
+                        "name": kdoc.document_name,
+                        "type": kdoc.document_type,
+                        "content": kdoc.content
                     })
             except Exception as e:
                 logger.error(f"Failed to load DB docs in orchestrator: {e}")
@@ -502,7 +502,7 @@ class ContextOrchestrator:
         """
         key = f"rm:session:{session_id}:conv_state"
         raw = await redis_cache.get_cached_item(key)
-        prev = json.loads(raw) if raw else {"summary_version": 0, "entities": []}
+        prev: Dict[str, Any] = json.loads(raw) if raw else {"summary_version": 0, "entities": []}
         merged_entities = list(dict.fromkeys(entities + prev.get("entities", [])))[:15]
         state = {
             "active_topic": active_topic,

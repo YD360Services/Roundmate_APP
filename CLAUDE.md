@@ -26,7 +26,7 @@ conversation, retrieves context and streams a natural, spoken-style answer to th
 | `backend/app/core/` | `config.py` (settings + manual `.env` scan), `security.py` (JWT), `deps.py` (`get_current_user[_optional]`, `require_admin_user`), `rate_limiter.py`, `middleware.py` (trace ID, tenant context), `errors.py` |
 | `backend/app/db/` | SQLAlchemy 2.0 async engine (`database.py`), ORM `models.py`, `repositories.py` |
 | `backend/app/cache/redis.py` | Named "redis" but actually an **in-process TTL LRU cache** (no Redis server) |
-| `backend/migrations/` | Alembic (one revision: `0001_initial_schema`) |
+| `backend/migrations/` | Alembic (`0001`–`0004`; head lags the ORM, see `docs/LLD_GAP_AUDIT_2026-12-04.md` §1) |
 | `backend/tests/` | pytest suites |
 | `main.js`, `preload.js`, `frontend/` | Electron desktop client: main process, `contextBridge` API (`window.electronAPI`), renderer (`frontend/renderer.js` ~7k lines) |
 | `stealth_keyhook.cs/.exe`, `updater.js`, `installer.nsh` | Windows key hook, auto-update, installer |
@@ -54,19 +54,24 @@ alembic revision -m "..." ;  alembic upgrade head
 
 Delete the `ci-test.db` the test command leaves behind. Desktop: `npm start` (Electron), `npm run dist:win` (installer).
 
-- CI (`.github/workflows/backend-ci.yml`) runs compileall, `import app.main` and pytest on Python 3.14, installing
-  **only** `requirements.txt` + pytest. Every runtime import must be in `backend/requirements.txt` (a missing `httpx`
-  once broke the Render deploy).
-- Python versions disagree: CI uses 3.14 ("match Render"), `Dockerfile` uses 3.11, the local venv is 3.13, and the LLD says 3.12.
-  Keep code compatible with 3.11+ and don't "fix" one of them without being asked.
+- CI (`.github/workflows/backend-ci.yml`), on Python 3.12, gates on all of these:
+  - ruff (syntax/F841 rules)
+  - mypy (`cd backend; mypy app`, configured by `backend/mypy.ini`)
+  - `alembic upgrade head` on pgvector Postgres
+  - `pip-audit -r backend/requirements.txt`
+  - compileall, `import app.main`, pytest
+  
+  Its `deploy` job is the only deploy path: `render.yaml` has `autoDeploy: false`, and the job calls the web service's Render deploy hook only after `test` passes. Keep any new deploy path behind CI.
+- `backend/requirements.txt` is **fully pinned** (direct and transitive). To add or bump a dependency: install into a clean 3.12 venv, refresh the pins from `pip freeze`, then run `pip-audit`. Every runtime import must be listed (a missing `httpx` once broke the Render deploy). JWTs use **PyJWT**: python-jose was removed for an unfixed CVE.
+- Python versions: CI and Render use 3.12, `Dockerfile` uses 3.11, the local venv is 3.13. Keep code compatible with 3.11+.
 - The host shell is Windows PowerShell 5.1: no `&&`/`||`. Commit format is `type(scope): description`, one task per commit.
 
 ## 4. LLD non-negotiables
 
 1. **Every candidate-facing answer is LLM-generated.** Cache, retrieval, templates and stored answers are context only.
-   Don't add any path that returns a stored or canned answer as the answer. *(Existing violation: `fallback_answer()`
-   in `ai_service.py` returns hard-coded text when providers are missing or fail. Don't extend it. Replacing it with
-   an explicit error/degraded event is the LLD-aligned direction.)*
+   Don't add any path that returns a stored or canned answer as the answer. `fallback_answer()` in `ai_service.py`
+   now always raises `LLMUnavailableError` (REST → 503 problem response, WS → structured `error` event), and
+   `stream_llm` raises `LLMStreamInterruptedError` instead of failing over after a token was sent. Keep it that way.
 2. **Never fabricate candidate experience.** First-person experience only from verified evidence (profile, imported
    resume, confirmed project, verified session statement), with provenance. A job title is not evidence.
 3. **Knowledge ≠ experience.** Lack of practical experience must not suppress a sound technical/hypothetical answer.
@@ -138,10 +143,10 @@ Delete the `ci-test.db` the test command leaves behind. Desktop: `npm start` (El
 | Answers | `/api/answer` & `/api/answer/stream` enforce Bearer auth, session/resume ownership, rate limits, `ResponseValidator`, `AnswerProvenanceService`, and `AITokenUsage` with `generation_id` idempotency | Provisional-to-final promotion policy on live stream |
 | ASR | Deepgram Nova-3 with `ASRReconnectManager` backoff + `gap_reason` markers; Speechmatics fallback; `TranscriptSegment` stores `request_id`, `start_seconds`, `duration_seconds` | — |
 | Desktop ASR | Hard-coded Deepgram keys removed from `main.js`; `openUnifiedSessionWS` exchanges Bearer token for `/api/v1/ws/ticket` | Complete migration of direct STT to backend gateway |
-| LLM routing | Fixed `"Opus 5.5"` -> `claude-opus-5-5`; `fallback_answer()` returns explicit degraded notice in `production`/`staging` | Wire `llm_adapter.py` + `ModelRegistry` circuit breakers directly into `ai_service.py` |
+| LLM routing | Fixed `"Opus 5.5"` -> `claude-opus-5-5`; `fallback_answer()` raises `LLMUnavailableError` (503 / WS `error`), no mid-stream provider splice; mock-interview endpoints fail over across providers (`failover_model_chain`, non-streaming only), then return 503/502, never canned content | Wire `llm_adapter.py` + `ModelRegistry` circuit breakers directly into `ai_service.py` |
 | Cache / rate limit | Redis-backed `ValkeySessionCoordinator` (`0 -> 1` version alignment), Redis rate limiter (`X-Forwarded-For` trusted only in prod/staging), `rm:drain_checkpoint:{sid}` | Live Valkey integration verification on Render |
 | DB | Alembic `0001`–`0004` (`pgvector` + `transcript_segments` metadata); SQLite fallback disabled in `production`/`staging` | Live Render Postgres migration verification |
-| Workers / Drain | Standalone `backend/worker.py` + `roundmate-worker` & `roundmate-kv` in `render.yaml`; `LMOVE` processing lease + 5 job handlers (`privacy_deletion`, `document_ingestion`, `session_summary`, `candidate_profile_refresh`, `usage_reconciliation`) | OTLP exporter (`telemetry.py` is in-memory) |
+| Workers / Drain | Jobs run in-process in the web service (no Render worker service, for cost; `backend/worker.py` exists but is not deployed); `roundmate-kv` in `render.yaml`; `LMOVE` processing lease + 5 job handlers (`privacy_deletion`, `document_ingestion`, `session_summary`, `candidate_profile_refresh`, `usage_reconciliation`) | OTLP exporter (`telemetry.py` is in-memory) |
 
 Delivery order per LLD §25: (1) Render foundation → (2) live transport → (3) transcript + conversation intelligence →
 (4) predictive generation → (5) retrieval + candidate intelligence → (6) routing + observability → (7) hardening.

@@ -6,18 +6,15 @@ import openai
 try:
     import anthropic as anthropic_sdk
 except ImportError:
-    anthropic_sdk = None
+    anthropic_sdk = None  # type: ignore[assignment]
 import json
 from datetime import datetime
 import os
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("roundmate.ai_service")
 
-print("=" * 90)
-print("LOADED UPDATED ai_service.py")
-print("FILE:", Path(__file__).resolve())
-print("=" * 90)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if PROJECT_ROOT == Path("/"):
@@ -39,7 +36,7 @@ def log_prompt(provider: str,
                user_prompt: str,
                response_json: bool = False,
                temperature: float = 0.3,
-               stream: bool = False) -> Path:
+               stream: bool = False) -> Optional[Path]:
     if not ENABLE_PROMPT_LOGGING:
         return None
 
@@ -71,7 +68,7 @@ def log_prompt(provider: str,
     threading.Thread(target=_async_write_log, args=(filename, payload), daemon=True).start()
     return filename
 
-def _async_write_response(filename: Path, response_text: str = None, error: str = None):
+def _async_write_response(filename: Path, response_text: Optional[str] = None, error: Optional[str] = None):
     try:
         if not filename.exists():
             return
@@ -86,7 +83,7 @@ def _async_write_response(filename: Path, response_text: str = None, error: str 
     except Exception as e:
         logger.debug(f"Failed to log response to {filename}: {e}")
 
-def log_response(filename: Path, response_text: str = None, error: str = None):
+def log_response(filename: Path, response_text: Optional[str] = None, error: Optional[str] = None):
     if not ENABLE_PROMPT_LOGGING or not filename:
         return
     import threading
@@ -167,28 +164,36 @@ def get_anthropic_client():
             logger.error(f"Error initializing Anthropic client: {e}")
     return anthropic_client
 
-def fallback_answer(question: str) -> str:
-    env = (getattr(settings, "ENVIRONMENT", "local") or "local").lower()
-    if env in ("production", "staging"):
-        return "[Service Degraded] All configured LLM providers are currently unavailable. Please retry shortly."
-    q = question.lower()
-    if "redis" in q:
-        return "Redis is an in-memory data store commonly used for caching, rate limiting, queues, and session storage. In a scalable system, I would use it with a cache-aside pattern: read from Redis first, fallback to the database on cache miss, then populate Redis with TTL. This reduces database load and improves latency, while TTL and invalidation policies control freshness."
-    if "sql" in q:
-        return "I would start by checking the execution plan, then optimize the query by filtering early, selecting only required columns, adding the right indexes, avoiding unnecessary joins, and validating statistics. I would measure before and after using latency, scanned rows, CPU, and IO rather than blindly adding indexes."
-    if "design" in q or "system" in q:
-        return "I would first clarify scale, availability, latency, and consistency requirements. Then I would design stateless API services behind a load balancer, use PostgreSQL for durable metadata, Redis for hot cache, and Kafka or RabbitMQ for async processing. For scaling, I would add horizontal service scaling, database partitioning or read replicas, cache TTLs, retries, dead-letter queues, and monitoring."
-    return "I would answer this by first clarifying the requirement, then explaining the approach, tradeoffs, and production considerations. I would keep the solution simple initially, optimize the bottleneck based on metrics, and design for reliability, scalability, and maintainability."
+class LLMUnavailableError(RuntimeError):
+    """No configured provider could produce an answer. Retryable; never replaced by canned text."""
+    code = "LLM_UNAVAILABLE"
+    retryable = True
 
-def resolve_model_by_task(model: str = None, system_prompt: str = "") -> str:
+
+class LLMStreamInterruptedError(RuntimeError):
+    """A provider failed after tokens were already streamed. Failing over now would splice two
+    generations into one answer, so the caller must start a new generation_version instead."""
+    code = "LLM_STREAM_INTERRUPTED"
+    retryable = True
+
+
+def _raise_if_emitted(emitted: list, exc: BaseException) -> None:
+    if emitted and emitted[0]:
+        raise LLMStreamInterruptedError("LLM stream failed after visible output") from exc
+
+
+def fallback_answer(question: str) -> str:
+    """Kept for call-site compatibility. LLD non-negotiable #1: every candidate-facing answer is
+    LLM-generated, so this never returns canned or "degraded" text. It always raises."""
+    raise LLMUnavailableError("All configured LLM providers are unavailable")
+
+def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") -> str:
     sys_lower = system_prompt.lower() if system_prompt else ""
     model_lower = model.lower() if model else ""
 
     # Task detection logic
     is_live_answer = "candidate" in sys_lower or "interview" in sys_lower or "grammar" in sys_lower
     is_screenshot = "screenshot" in model_lower or "screenshot" in sys_lower
-    is_resume_parse = "resume" in sys_lower and "summar" in sys_lower
-    is_mock = "mock" in model_lower or "mock" in sys_lower or "feedback" in sys_lower
 
     # Helper mapping for clean real API model strings
     def map_to_real_api_model(m: str) -> str:
@@ -284,7 +289,33 @@ def resolve_model_by_task(model: str = None, system_prompt: str = "") -> str:
             return "gpt-4o-mini"
         return ""
 
-async def call_llm(prompt: str, system_prompt: str, model: str = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:
+def failover_model_chain(requested: Optional[str], system_prompt: str = "") -> List[str]:
+    """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
+    default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
+    output has reached the user yet, so switching models never splices two models into one answer."""
+    candidates: List[str] = []
+    if requested:
+        candidates.append(requested)
+    candidates.append("")  # task default from resolve_model_by_task
+    if settings.GEMINI_API_KEY and not is_gemini_disabled():
+        candidates.append("gemini")
+    if settings.GROQ_API_KEY:
+        candidates.append(settings.GROQ_MODEL or "openai/gpt-oss-120b")
+    if settings.OPENAI_API_KEY:
+        candidates.append("gpt-4o-mini")
+    if settings.ANTHROPIC_API_KEY:
+        candidates.append("claude-haiku-5-5")
+    if getattr(settings, "XAI_API_KEY", ""):
+        candidates.append("grok-3")
+    chain: List[str] = []
+    for cand in candidates:
+        resolved = resolve_model_by_task(cand, system_prompt)
+        if resolved and resolved not in chain:
+            chain.append(resolved)
+    return chain
+
+
+async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:
     # Resolve the model based on task type and parameters
     model = resolve_model_by_task(model, system_prompt)
     if not model:
@@ -455,7 +486,7 @@ async def call_llm(prompt: str, system_prompt: str, model: str = None, response_
             response_format = {"type": "json_object"} if response_json else None
             log_file = log_prompt(provider="openai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
             
-            kwargs = {
+            kwargs: Dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -479,7 +510,7 @@ async def call_llm(prompt: str, system_prompt: str, model: str = None, response_
             if model != fallback_m:
                 try:
                     logger.info(f"Failing over to standard {fallback_m}...")
-                    fb_kwargs = {
+                    fb_kwargs: Dict[str, Any] = {
                         "model": fallback_m,
                         "messages": [
                             {"role": "system", "content": system_prompt},
@@ -583,10 +614,13 @@ async def call_llm(prompt: str, system_prompt: str, model: str = None, response_
                 raise e
             return fallback_answer(prompt)
 
-async def call_gemini(prompt: str, system_prompt: str, response_json: bool = False, model: str = None) -> str:
+async def call_gemini(prompt: str, system_prompt: str, response_json: bool = False, model: Optional[str] = None) -> str:
     return await call_llm(prompt=prompt, system_prompt=system_prompt, model=model, response_json=response_json)
 
-async def stream_llm(prompt: str, system_prompt: str, model: str = None, response_json: bool = False):
+async def stream_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False):
+    # Once any token reached the caller, never splice another provider/model into the same stream
+    # (LLD: a provider switch after visible output must be a new generation_version).
+    _emitted = [False]
     # Resolve the model based on task type and parameters
     model = resolve_model_by_task(model, system_prompt)
     if not model:
@@ -622,9 +656,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                 )
                 async for chunk in response:
                     if chunk.choices and chunk.choices[0].delta.content:
+                        _emitted[0] = True
                         yield chunk.choices[0].delta.content
                 return
             except Exception as e:
+                _raise_if_emitted(_emitted, e)
                 logger.error(f"Groq streaming error: {e}. Failing over to OpenAI...")
 
         # Failover to OpenAI for streaming if Groq is unconfigured or failed
@@ -643,9 +679,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                 )
                 async for chunk in response:
                     if chunk.choices and chunk.choices[0].delta.content:
+                        _emitted[0] = True
                         yield chunk.choices[0].delta.content
                 return
             except Exception as oe:
+                _raise_if_emitted(_emitted, oe)
                 logger.error(f"Groq streaming failover error: {oe}")
 
         yield fallback_answer(prompt)
@@ -664,9 +702,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     messages=[{"role": "user", "content": prompt}],
                 ) as stream:
                     async for text in stream.text_stream:
+                        _emitted[0] = True
                         yield text
                 return
             except Exception as e:
+                _raise_if_emitted(_emitted, e)
                 logger.error(f"Anthropic (Claude) streaming error: {e}. Failing over...")
 
         # Failover to OpenAI for streaming if Anthropic is unconfigured or failed
@@ -685,9 +725,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                 )
                 async for chunk in response:
                     if chunk.choices and chunk.choices[0].delta.content:
+                        _emitted[0] = True
                         yield chunk.choices[0].delta.content
                 return
             except Exception as oe:
+                _raise_if_emitted(_emitted, oe)
                 logger.error(f"Claude streaming failover error: {oe}")
 
         yield fallback_answer(prompt)
@@ -711,9 +753,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                 content = resp.choices[0].message.content or ""
                 if log_file:
                     log_response(log_file, response_text=content)
+                _emitted[0] = True
                 yield content
                 return
             except Exception as ge:
+                _raise_if_emitted(_emitted, ge)
                 logger.error(f"xAI (Grok) API generation error: {ge}. Failing over...")
 
         # Failover to OpenAI if xAI unconfigured or failed
@@ -731,9 +775,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     temperature=0.3,
                     response_format=response_format
                 )
+                _emitted[0] = True
                 yield openai_resp.choices[0].message.content or ""
                 return
             except Exception as oe:
+                _raise_if_emitted(_emitted, oe)
                 logger.error(f"Grok failover error: {oe}")
 
         yield fallback_answer(prompt)
@@ -748,7 +794,7 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
             response_format = {"type": "json_object"} if response_json else None
             log_prompt(provider="openai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=True)
             
-            kwargs = {
+            kwargs: Dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -764,8 +810,10 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
             response = await client.chat.completions.create(**kwargs)
             async for chunk in response:
                 if chunk.choices and chunk.choices[0].delta.content:
+                    _emitted[0] = True
                     yield chunk.choices[0].delta.content
         except Exception as e:
+            _raise_if_emitted(_emitted, e)
             logger.error(f"OpenAI streaming error for model {model}: {e}")
             if model != "gpt-4o-mini":
                 try:
@@ -781,9 +829,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     )
                     async for chunk in response:
                         if chunk.choices and chunk.choices[0].delta.content:
+                            _emitted[0] = True
                             yield chunk.choices[0].delta.content
                     return
                 except Exception as fallback_e:
+                    _raise_if_emitted(_emitted, fallback_e)
                     logger.error(f"OpenAI fallback error: {fallback_e}")
             yield fallback_answer(prompt)
     else:
@@ -807,9 +857,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     )
                     async for chunk in response:
                         if chunk.choices and chunk.choices[0].delta.content:
+                            _emitted[0] = True
                             yield chunk.choices[0].delta.content
                     return
                 except Exception as ge:
+                    _raise_if_emitted(_emitted, ge)
                     logger.error(f"Groq direct streaming failover error: {ge}")
 
             openai_fallback = get_openai_client()
@@ -827,9 +879,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     )
                     async for chunk in response:
                         if chunk.choices and chunk.choices[0].delta.content:
+                            _emitted[0] = True
                             yield chunk.choices[0].delta.content
                     return
                 except Exception as oe:
+                    _raise_if_emitted(_emitted, oe)
                     logger.error(f"OpenAI direct streaming failover error: {oe}")
 
             yield fallback_answer(prompt)
@@ -852,8 +906,10 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
             )
             async for chunk in response_stream:
                 if chunk.text:
+                    _emitted[0] = True
                     yield chunk.text
         except Exception as e:
+            _raise_if_emitted(_emitted, e)
             err_msg = str(e)
             if any(k in err_msg for k in ["403", "PERMISSION_DENIED", "leaked", "API_KEY_INVALID"]):
                 disable_gemini()
@@ -875,9 +931,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     )
                     async for chunk in response:
                         if chunk.choices and chunk.choices[0].delta.content:
+                            _emitted[0] = True
                             yield chunk.choices[0].delta.content
                     return
                 except Exception as ge:
+                    _raise_if_emitted(_emitted, ge)
                     logger.error(f"Groq streaming failover error: {ge}")
 
             # 2. OpenAI streaming failover
@@ -896,9 +954,11 @@ async def stream_llm(prompt: str, system_prompt: str, model: str = None, respons
                     )
                     async for chunk in response:
                         if chunk.choices and chunk.choices[0].delta.content:
+                            _emitted[0] = True
                             yield chunk.choices[0].delta.content
                     return
                 except Exception as oe:
+                    _raise_if_emitted(_emitted, oe)
                     logger.error(f"OpenAI streaming failover error: {oe}")
 
             yield fallback_answer(prompt)
@@ -971,7 +1031,7 @@ Resume Content:
             "project_summary": ""
         }
 
-async def extract_latest_question(text: str, model: str = None) -> str:
+async def extract_latest_question(text: str, model: Optional[str] = None) -> str:
     import re
     text_clean = text.strip()
     if not text_clean:

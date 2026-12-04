@@ -1,7 +1,7 @@
 import re
 import json
 import logging
-from typing import List, Set, Dict, Any, Tuple
+from typing import List, Set, Dict, Any, Tuple, Union
 from enum import Enum
 
 logger = logging.getLogger("roundmate.transcript_intelligence")
@@ -13,7 +13,7 @@ class SessionState(str, Enum):
     QUESTION_COMPLETED = "QUESTION_COMPLETED"
 
 # Configurable Pattern Registry for categories and technologies
-PATTERN_REGISTRY = {
+PATTERN_REGISTRY: Dict[str, Any] = {
     "categories": {
         "Coding": ["array", "string", "leetcode", "algorithm", "tree", "graph", "dfs", "bfs", "binary search", "recursion", "complexity"],
         "SQL": ["join", "group by", "rank", "dense_rank", "cte", "window", "merge", "row_number", "partition by", "indexes", "primary key"],
@@ -261,13 +261,13 @@ class TranscriptIntelligenceEngine:
             
         return min(1.0, max(0.0, round(score, 2)))
 
-    def analyze(self, raw_transcript: str, previous_state: SessionState = SessionState.WAITING, pause_duration: float = 0.0) -> Dict[str, Any]:
+    def analyze(self, raw_transcript: str, previous_state: Union[SessionState, str] = SessionState.WAITING, pause_duration: float = 0.0) -> Dict[str, Any]:
         norm = self.normalize(raw_transcript)
         
         started = self.detect_question_started(norm)
         completed, ready = self.check_completion(raw_transcript, pause_duration)
         
-        state = self.determine_state(previous_state, raw_transcript, started, completed)
+        state = self.determine_state(previous_state, raw_transcript, started, completed)  # type: ignore[arg-type]
         
         intent = self.detect_intent(norm)
         category = self.detect_category(norm)

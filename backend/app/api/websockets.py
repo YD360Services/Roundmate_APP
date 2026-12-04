@@ -322,13 +322,30 @@ async def stream_answer_over_websocket(
     except asyncio.CancelledError:
         logger.info(f"[WS] Generation task {prediction_id} v{version} cancelled successfully.")
     except Exception as e:
-        logger.error(f"[WS] Error in stream_answer_over_websocket: {e}", exc_info=True)
+        # Nothing is persisted on failure (persistence only runs after a completed final stream).
+        # The client gets a structured, content-free error; internal exception text stays in server logs.
+        from app.services.ai_service import LLMUnavailableError, LLMStreamInterruptedError
+        from app.core.context import get_trace_id
+        if isinstance(e, (LLMUnavailableError, LLMStreamInterruptedError)):
+            code, message = e.code, "No AI model is available to finish this answer. Please retry."
+            logger.warning(f"[WS] Generation {answer_id} v{version} failed: {code}")
+        else:
+            code, message = "GENERATION_FAILED", "Answer generation failed. Please retry."
+            logger.error(f"[WS] Error in stream_answer_over_websocket: {e}", exc_info=True)
         try:
             await send_ws_event(session_id, {
+                "protocol_version": 1,
                 "event": "error",
-                "code": "GENERATION_FAILED",
-                "message": str(e),
-                "session_id": session_id
+                "type": "error",
+                "session_id": session_id,
+                "question_id": question_id,
+                "generation_id": answer_id,
+                "generation_version": version,
+                "code": code,
+                "message": message,
+                "retryable": True,
+                "trace_id": get_trace_id() or None,
+                "payload": {"code": code, "message": message, "retryable": True},
             }, client_ws=client_ws)
         except Exception:
             pass
@@ -425,8 +442,8 @@ async def _process_pipeline(session_id: str, transcript_text: str, client_ws: We
                         if db_session:
                             user_id = db_session.user_id
                             session_jd_id = db_session.job_description_id
-                            resume_content = db_session.resume_content
-                            knowledge_content = db_session.knowledge_content
+                            resume_content = None  # Session has no resume/knowledge columns; the orchestrator loads them by user_id
+                            knowledge_content = None
                 except Exception as db_err:
                     logger.warning(f"Database error reading session in pipeline: {db_err}")
                     
@@ -460,7 +477,7 @@ async def _process_pipeline(session_id: str, transcript_text: str, client_ws: We
         
         # 3. As Assembled Prompt and Cache Update
         p_start = time.time()
-        await prompt_builder.update_session_prompt(session_id, analysis, context, transcript_text)
+        await prompt_builder.update_session_prompt(session_id, analysis, context or {}, transcript_text)
         p_duration = time.time() - p_start
         
         # Send live state updates back to browser socket client
@@ -501,83 +518,101 @@ async def _session_is_software(session_id: str) -> bool:
             return False
         async with database.SessionLocal() as db:
             s = await db.get(SessionModel, sid)
-            return bool(s) and is_software_role(s.role_name, s.session_name)
+            return s is not None and is_software_role(s.role_name, s.session_name)
     except Exception as e:
         logger.debug(f"Role lookup failed for session {session_id}: {e}")
         return False
 
 
+def _anonymous_ws_allowed() -> bool:
+    """Credential-less sockets only in local/test dev with WS_REQUIRE_AUTH off. Never in staging/prod."""
+    env = (getattr(settings, "ENVIRONMENT", "local") or "local").lower()
+    return env in ("local", "test") and not getattr(settings, "WS_REQUIRE_AUTH", False)
+
+
 async def validate_ws_handshake(client_ws: WebSocket, session_id: str) -> Optional[dict]:
     """
-    Validates WebSocket upgrade handshake:
-    - Origin header validation against allowed CORS/WS origins (when present)
-    - One-time Valkey ticket verification (?ticket=...)
-    Returns principal context dict on success, or None if rejected.
+    Validates the WebSocket upgrade before any audio is accepted. Fails closed:
+    - Origin must be allowed (production/staging, when an Origin header is present)
+    - session_id must be a UUID of an existing, non-ended session
+    - the caller must authenticate (one-time ticket or JWT) and own the session
+    Returns the principal dict on success, or None if rejected.
     """
-    # Origin check in production/staging when Origin header is present (applies to tickets & JWTs)
     origin = client_ws.headers.get("origin")
     if origin and getattr(settings, "ENVIRONMENT", "local") in ("production", "staging"):
         allowed_origins = settings.get_cors_origins()
         if "*" not in allowed_origins and origin not in allowed_origins:
-            logger.warning(f"[WS:Auth] Rejected disallowed Origin '{origin}' for session {session_id}")
+            logger.warning(f"[WS:Auth] Rejected disallowed Origin for session {session_id}")
             return None
 
+    try:
+        sid_uuid = uuid.UUID(str(session_id))
+    except (ValueError, TypeError):
+        logger.warning("[WS:Auth] Rejected handshake with non-UUID session id")
+        return None
+
     async def _check_session_active(uid: Optional[str]) -> bool:
+        """The session must exist, not be ended, and belong to uid. Any lookup error rejects."""
         try:
-            sid_uuid = uuid.UUID(session_id)
             async with db_module.SessionLocal() as db:
                 from app.db.models import Session as SessionModel
                 sess = await db.get(SessionModel, sid_uuid)
-                if sess:
-                    if (sess.status or "").lower() in ("ended", "completed"):
-                        logger.warning(f"[WS:Auth] Rejected handshake for ended session {session_id}")
-                        return False
-                    if uid and sess.user_id and str(sess.user_id) != str(uid):
-                        logger.warning(f"[WS:Auth] Ownership mismatch for session {session_id} and user {uid}")
-                        return False
-        except ValueError:
-            pass
         except Exception as db_err:
-            logger.debug(f"[WS:Auth] Session check skipped: {db_err}")
+            logger.warning(f"[WS:Auth] Session lookup failed for {session_id}; rejecting: {type(db_err).__name__}")
+            return False
+        if sess is None:
+            logger.warning(f"[WS:Auth] Rejected handshake for unknown session {session_id}")
+            return False
+        if (sess.status or "").lower() in ("ended", "completed"):
+            logger.warning(f"[WS:Auth] Rejected handshake for ended session {session_id}")
+            return False
+        if uid is None:
+            return _anonymous_ws_allowed()
+        if sess.user_id is None:
+            # Legacy ownerless session: only reachable in local dev, never by an authenticated stranger in prod
+            return _anonymous_ws_allowed()
+        if str(sess.user_id) != str(uid):
+            logger.warning(f"[WS:Auth] Ownership mismatch for session {session_id}")
+            return False
         return True
 
     ticket = client_ws.query_params.get("ticket")
     if ticket:
-        ticket_data = await ValkeySessionCoordinator.consume_ws_ticket(ticket, expected_session_id=session_id)
-        if not ticket_data:
+        ticket_data = await ValkeySessionCoordinator.consume_ws_ticket(ticket, expected_session_id=str(sid_uuid))
+        if not ticket_data or not ticket_data.get("user_id"):
             logger.warning(f"[WS:Auth] Invalid or expired ticket for session {session_id}")
             return None
         if not await _check_session_active(ticket_data.get("user_id")):
             return None
         return ticket_data
 
-    # Fallback: allow authenticated bearer token or local dev compatibility
     auth_header = client_ws.headers.get("authorization")
     token_param = client_ws.query_params.get("token")
     if auth_header or token_param:
-        raw_token = (auth_header.replace("Bearer ", "") if auth_header else token_param).strip()
+        raw_token = (auth_header.replace("Bearer ", "") if auth_header else (token_param or "")).strip()
         try:
             from app.core.security import decode_token_claims, is_token_revoked
             claims = decode_token_claims(raw_token)
-            if claims:
-                if await is_token_revoked(claims.get("jti")):
-                    logger.warning(f"[WS:Auth] Rejected revoked JWT for session {session_id}")
-                    return None
-                user_id = claims.get("sub")
-                if not await _check_session_active(user_id):
-                    return None
-                return {"user_id": user_id, "session_id": session_id}
         except Exception as e:
-            logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}: {e}")
+            logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}: {type(e).__name__}")
             return None
+        if not claims or not claims.get("sub"):
+            logger.warning(f"[WS:Auth] Invalid JWT on handshake for session {session_id}")
+            return None
+        if await is_token_revoked(claims.get("jti")):
+            logger.warning(f"[WS:Auth] Rejected revoked JWT for session {session_id}")
+            return None
+        user_id = claims.get("sub")
+        if not await _check_session_active(user_id):
+            return None
+        return {"user_id": user_id, "session_id": str(sid_uuid)}
 
-    # Require credentials when WS_REQUIRE_AUTH is True or in production/staging
-    if getattr(settings, "WS_REQUIRE_AUTH", False) or getattr(settings, "ENVIRONMENT", "local").lower() in ("production", "staging"):
+    if not _anonymous_ws_allowed():
         logger.warning(f"[WS:Auth] Missing credentials for session {session_id}")
         return None
     if not await _check_session_active(None):
         return None
-    return {"user_id": None, "session_id": session_id}
+    return {"user_id": None, "session_id": str(sid_uuid)}
 
 
 async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
@@ -1107,7 +1142,11 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
                     continue
                 logger.error(f"Deepgram proxy failed after retries: {exc}")
                 try:
-                    await _send_ws_event(client_ws, session_id, {"type": "status", "message": f"Deepgram error: {str(exc)}"})
+                    await _send_ws_event(client_ws, session_id, {
+                        "protocol_version": 1, "event": "error", "type": "status", "session_id": session_id,
+                        "code": "ASR_UNAVAILABLE", "retryable": True,
+                        "message": "Transcription service unavailable. Please reconnect.",
+                    })
                     await client_ws.close()
                 except Exception:
                     pass
@@ -1121,16 +1160,16 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
 async def transcribe_session_ws(client_ws: WebSocket, session_id: str):
     await run_websocket_proxy(client_ws, session_id)
 
+# Legacy routes without a session id used one fixed id ("default_session" / "legacy-session-id") for
+# every caller, so different users shared one outbound queue, transcript and version keys. They now
+# refuse the connection; clients must use /ws/audio/{session_id} or /ws/transcribe/{session_id}.
 @router.websocket("/ws/transcribe")
 async def transcribe_default_ws(client_ws: WebSocket):
-    session_id = "default_session"
-    await run_websocket_proxy(client_ws, session_id)
+    await client_ws.close(code=4404, reason="Session id required: use /ws/audio/{session_id}")
 
-# Backward-compatible endpoint (current UI)
 @router.websocket("/ws/deepgram")
 async def legacy_deepgram_ws(client_ws: WebSocket):
-    session_id = "legacy-session-id"
-    await run_websocket_proxy(client_ws, session_id)
+    await client_ws.close(code=4404, reason="Session id required: use /ws/audio/{session_id}")
 
 # Scalable path endpoint (future integrations)
 @router.websocket("/ws/audio/{session_id}")
@@ -1145,16 +1184,19 @@ async def issue_websocket_ticket(
     db=Depends(db_module.get_db),
 ):
     """Issues a short-lived, single-use WebSocket handshake ticket (Item 15)."""
+    from fastapi import HTTPException, status as http_status
+    from app.core.deps import verify_session_ownership
     try:
         sid_uuid = uuid.UUID(session_id)
-        from app.core.deps import verify_session_ownership
-        sess = await verify_session_ownership(sid_uuid, current_user, db, allow_anonymous_legacy=False)
-        if (sess.status or "").lower() in ("ended", "completed"):
-            from fastapi import HTTPException, status as http_status
-            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Cannot issue ticket for an ended session.")
-    except ValueError:
-        pass
-    ticket = await ValkeySessionCoordinator.issue_ws_ticket(session_id=session_id, user_id=str(current_user.id), ttl_seconds=60)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session_id must be a valid session UUID.")
+    # 404 if the session doesn't exist, 403 if it belongs to someone else
+    sess = await verify_session_ownership(sid_uuid, current_user, db, allow_anonymous_legacy=False)
+    if sess.user_id is None:
+        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Session has no owner; create a new session.")
+    if (sess.status or "").lower() in ("ended", "completed"):
+        raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Cannot issue ticket for an ended session.")
+    ticket = await ValkeySessionCoordinator.issue_ws_ticket(session_id=str(sid_uuid), user_id=str(current_user.id), ttl_seconds=60)
     return {"ticket": ticket, "expires_in": 60}
 
 

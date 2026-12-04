@@ -66,6 +66,10 @@ def test_proxy_forwards_audio_and_closes_deepgram_when_browser_leaves(monkeypatc
             return False
 
     monkeypatch.setattr(ws_mod.websockets, "connect", _Connect)
+    # Transport test: handshake auth is covered in test_phase0_security.py
+    async def _allow(_ws, sid):
+        return {"user_id": "u-test", "session_id": sid}
+    monkeypatch.setattr(ws_mod, "validate_ws_handshake", _allow)
     app = FastAPI()
     app.include_router(ws_mod.router)
 

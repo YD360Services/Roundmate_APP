@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from typing import Optional
+import hmac
+import json
 import uuid
 import logging
 import time
@@ -10,10 +12,24 @@ import time
 from app.db.database import get_db
 from app.db.repositories import UserRepository
 from app.cache.redis import redis_cache
+from app.core.config import settings
+from app.core.deps import get_current_user, get_current_user_optional, _is_admin_email
 from app.core.security import decode_token_claims, revoke_token_jti
 
 router = APIRouter()
 logger = logging.getLogger("roundmate.auth")
+
+
+def _bearer_token(authorization: Optional[str]) -> Optional[str]:
+    """Raw credential from an Authorization header ("Bearer x" or bare "x"), else None."""
+    if not authorization:
+        return None
+    parts = authorization.strip().split()
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1]
+    if len(parts) == 1:
+        return parts[0]
+    return None
 
 class GoogleAuthRequest(BaseModel):
     firebase_uid: str
@@ -64,13 +80,36 @@ async def google_auth(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Google token did not contain valid identity info."
                     )
+                if str(info.get("email_verified", "")).lower() not in ("true", "1"):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Google account email is not verified."
+                    )
+                # Audience check: the access token must have been issued to one of OUR OAuth clients,
+                # otherwise a token minted for any other Google app could sign in here.
+                allowed_client_ids = settings.google_allowed_client_ids()
+                if allowed_client_ids:
+                    ti = await client.get(
+                        "https://oauth2.googleapis.com/tokeninfo",
+                        params={"access_token": payload.access_token},
+                    )
+                    ti_data = ti.json() if ti.status_code == 200 else {}
+                    token_aud = {ti_data.get("aud"), ti_data.get("azp")} - {None, ""}
+                    if ti.status_code != 200 or ti_data.get("sub") != verified_sub or not (token_aud & allowed_client_ids):
+                        logger.warning("Google token rejected: audience not in GOOGLE_ALLOWED_CLIENT_IDS")
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Google token was not issued for this application."
+                        )
+                elif (settings.ENVIRONMENT or "local").lower() in ("production", "staging"):
+                    logger.warning("GOOGLE_ALLOWED_CLIENT_IDS is unset: Google token audience is NOT being verified.")
                 # Securely enforce values directly from Google's verified response
                 payload.firebase_uid = verified_sub
                 payload.email = verified_email
                 if info.get("name"):
                     payload.name = info.get("name")
             else:
-                logger.error(f"Google Token Verification failed: {res.status_code} - {res.text}")
+                logger.error(f"Google token verification failed: status={res.status_code}")
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid or expired Google Access Token"
@@ -81,7 +120,7 @@ async def google_auth(
         logger.error(f"Error validating Google token: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Google Authentication verification failed: {str(e)}"
+            detail="Google authentication verification failed."
         )
             
     # Generate a deterministic UUID from the Firebase UID
@@ -122,19 +161,19 @@ async def google_auth(
         await redis_cache.set_cached_item(user_key, login_token, expire_seconds=86400)
         if payload.device_type:
             await redis_cache.set_cached_item(device_key, payload.device_type, expire_seconds=86400)
-        logger.info(f"[LOGIN] Active session claimed for {user.email}: token={login_token[:8]}... device={user.active_device_type}")
+        logger.info(f"[LOGIN] Active session claimed for user_id={user.id} device={user.active_device_type}")
     else:
         # App reload / sync — return existing token WITHOUT overwriting
-        login_token = user.active_session_token
+        login_token = user.active_session_token or ""
         if not login_token:
-            login_token = await redis_cache.get_cached_item(user_key)
+            login_token = (await redis_cache.get_cached_item(user_key)) or ""
         if not login_token:
             login_token = str(uuid.uuid4())
             user.active_session_token = login_token
             user.last_active_at = datetime.utcnow()
             await db.commit()
             await redis_cache.set_cached_item(user_key, login_token, expire_seconds=86400)
-        logger.info(f"[SYNC] Returning existing session token for {user.email}: token={login_token[:8] if login_token else 'none'}...")
+        logger.info(f"[SYNC] Returning existing session token for user_id={user.id}")
     
     return {
         "id": user.id,
@@ -162,10 +201,10 @@ async def check_existing_session(
     """
     user_repo = UserRepository(db)
     user_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"firebase:{payload.firebase_uid}")
+    # Look up by the Google subject only. No email fallback, so the endpoint can't be used to probe
+    # arbitrary email addresses.
     user = await user_repo.get_by_id(user_id)
-    if not user and payload.email:
-        user = await user_repo.get_by_email(payload.email)
-    
+
     if not user:
         return {
             "has_conflict": False,
@@ -184,19 +223,16 @@ async def check_existing_session(
         }
     
     # If the request originates from the same device / current token, it's not a conflict
-    if payload.current_token and existing_token == payload.current_token:
+    if payload.current_token and hmac.compare_digest(existing_token, payload.current_token):
         return {
             "has_conflict": False,
             "user_id": str(user.id)
         }
         
-    existing_device = user.active_device_type or "Another Device"
-    
     return {
         "has_conflict": True,
         "user_id": str(user.id),
-        "existing_device": existing_device,
-        "email": user.email
+        "existing_device": user.active_device_type or "Another Device",
     }
 
 
@@ -204,50 +240,69 @@ class LogoutRequest(BaseModel):
     user_id: Optional[str] = None
     firebase_uid: Optional[str] = None
     email: Optional[str] = None
+    login_token: Optional[str] = None
+
+
+async def _clear_active_session(user, db: AsyncSession) -> None:
+    user.active_session_token = None
+    await db.commit()
+    await redis_cache.delete_cached_item(f"active_login:{str(user.id)}")
+    await redis_cache.delete_cached_item(f"active_login_device:{str(user.id)}")
+
+
+async def _find_user_by_identifiers(user_repo: UserRepository, user_id=None, firebase_uid=None, email=None):
+    user = None
+    if user_id:
+        try:
+            user = await user_repo.get_by_id(uuid.UUID(user_id))
+        except Exception:
+            pass
+    if not user and firebase_uid:
+        try:
+            user = await user_repo.get_by_id(uuid.uuid5(uuid.NAMESPACE_DNS, f"firebase:{firebase_uid}"))
+        except Exception:
+            pass
+    if not user and email:
+        user = await user_repo.get_by_email(email)
+    return user
+
 
 @router.post("/auth/logout")
 async def logout(
     payload: LogoutRequest,
     authorization: Optional[str] = Header(None),
+    current_user=Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Explicitly logs out the user across all devices by clearing active session tokens
-    and revoking the caller's JWT jti if a Bearer token was provided.
+    Logs the caller out. The caller must prove the session: either a valid Authorization credential,
+    or the user's current login_token in the body (web app logout). Identifiers alone (email, uid)
+    are never enough, so nobody can log out another user.
     """
-    if authorization:
-        parts = authorization.strip().split()
-        raw_token = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else parts[0]
+    raw_token = _bearer_token(authorization)
+    if raw_token:
         claims = decode_token_claims(raw_token)
         if claims and claims.get("jti"):
             await revoke_token_jti(claims["jti"])
-    user_repo = UserRepository(db)
-    user = None
-    if payload.user_id:
-        try:
-            user = await user_repo.get_by_id(uuid.UUID(payload.user_id))
-        except Exception:
-            pass
-    if not user and payload.firebase_uid:
-        try:
-            user_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"firebase:{payload.firebase_uid}")
-            user = await user_repo.get_by_id(user_id)
-        except Exception:
-            pass
-    if not user and payload.email:
-        user = await user_repo.get_by_email(payload.email)
 
-    if user:
-        user.active_session_token = None
-        await db.commit()
-        user_key = f"active_login:{str(user.id)}"
-        device_key = f"active_login_device:{str(user.id)}"
-        await redis_cache.delete_cached_item(user_key)
-        await redis_cache.delete_cached_item(device_key)
-        logger.info(f"User {user.email} logged out successfully. Active session revoked.")
-        return {"success": True, "message": "Logged out successfully"}
-        
-    return {"success": False, "message": "User identifier required"}
+    user = current_user
+    if user is None and payload.login_token:
+        candidate = await _find_user_by_identifiers(
+            UserRepository(db), payload.user_id, payload.firebase_uid, payload.email
+        )
+        if (
+            candidate is not None
+            and candidate.active_session_token
+            and hmac.compare_digest(candidate.active_session_token, payload.login_token)
+        ):
+            user = candidate
+
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required to log out.")
+
+    await _clear_active_session(user, db)
+    logger.info(f"User {user.id} logged out; active session revoked.")
+    return {"success": True, "message": "Logged out successfully"}
 
 
 class ForceLogoutRequest(BaseModel):
@@ -258,36 +313,16 @@ class ForceLogoutRequest(BaseModel):
 @router.post("/auth/force-logout")
 async def force_logout(
     payload: ForceLogoutRequest,
+    current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Invalidates any existing active session tokens for the given user,
-    allowing the new device to sign in cleanly.
+    Invalidates the authenticated caller's own active session token. Body identifiers are ignored
+    (kept only so existing clients don't get a validation error).
     """
-    user_repo = UserRepository(db)
-    user = None
-    if payload.user_id:
-        try:
-            user = await user_repo.get_by_id(uuid.UUID(payload.user_id))
-        except Exception:
-            pass
-    if not user and payload.firebase_uid:
-        user_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"firebase:{payload.firebase_uid}")
-        user = await user_repo.get_by_id(user_id)
-    if not user and payload.email:
-        user = await user_repo.get_by_email(payload.email)
-
-    if user:
-        user.active_session_token = None
-        await db.commit()
-        user_key = f"active_login:{str(user.id)}"
-        device_key = f"active_login_device:{str(user.id)}"
-        await redis_cache.delete_cached_item(user_key)
-        await redis_cache.delete_cached_item(device_key)
-        logger.info(f"Force-logout executed for user {user.email} - active session revoked.")
-        return {"success": True, "message": "Previous session invalidated"}
-        
-    return {"success": False, "message": "User identifier required"}
+    await _clear_active_session(current_user, db)
+    logger.info(f"Force-logout executed for user {current_user.id}; active session revoked.")
+    return {"success": True, "message": "Previous session invalidated"}
 
 
 class CheckSessionRequest(BaseModel):
@@ -301,11 +336,6 @@ async def check_session(
     payload: CheckSessionRequest,
     db: AsyncSession = Depends(get_db)
 ):
-    admin_whitelist = ["omkarshendre999@gmail.com", "admin@roundmate.ai", "kirankumar82054@gmail.com", "omkarvenkat09@gmail.com", "y.bhanuchandar360@gmail.com", "grimmof01@gmail.com"]
-    target_email = (payload.email or "").lower().strip()
-    if target_email in admin_whitelist:
-        return {"valid": True, "has_session": True}
-
     user_repo = UserRepository(db)
     user = None
     if payload.user_id:
@@ -325,14 +355,16 @@ async def check_session(
     if not user:
         return {"valid": True, "has_session": False}
 
-    if user.email and user.email.lower().strip() in admin_whitelist:
+    # Admins (settings.INITIAL_ADMIN_EMAILS) may stay signed in on several devices, but only after
+    # the user record is resolved. A bare email in the request body no longer short-circuits to valid.
+    if _is_admin_email(user.email or "") and payload.login_token:
         return {"valid": True, "has_session": True}
 
     if not user.active_session_token:
         # User has no active token (e.g. logged out from web), reject client session
         return {"valid": False, "has_session": False, "message": "Session has been logged out"}
 
-    is_valid = not payload.login_token or user.active_session_token == payload.login_token
+    is_valid = not payload.login_token or hmac.compare_digest(user.active_session_token, payload.login_token)
     if is_valid:
         user.last_active_at = datetime.utcnow()
         await db.commit()
@@ -461,11 +493,31 @@ async def sync_page(port: int = 48999):
 
 
 # ── Desktop Cloud Sync Relay Endpoints ─────────────────────────────────────────
-pending_sync_sessions = {}
+# The web Sync page (signed in) hands its session to the desktop app, which polls with a one-time
+# code it generated. Security rules:
+#   * POST requires the caller to be authenticated, and the relayed token must be the caller's own
+#     credential. Identity fields are taken from the verified user, never from the body.
+#   * GET is by code only (never by email) and is single-use: the record is deleted atomically on read.
+#   * Records live in the shared cache (Valkey) with a 10-minute TTL, so every worker sees them.
+import hashlib as _hashlib
+import re as _re
+
+_SYNC_CODE_RE = _re.compile(r"^[a-z0-9_-]{16,128}$")
+_SYNC_TTL_SECONDS = 600
+
+
+def _sync_key(code: str) -> str:
+    return "rm:auth_sync:" + _hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _normalize_sync_code(code: Optional[str]) -> Optional[str]:
+    c = (code or "").strip().lower()
+    return c if _SYNC_CODE_RE.match(c) else None
+
 
 class SyncSessionPayload(BaseModel):
     code: Optional[str] = None
-    email: str
+    email: Optional[str] = None
     token: str
     user_id: Optional[str] = None
     is_pro: Optional[bool] = False
@@ -475,29 +527,45 @@ class SyncSessionPayload(BaseModel):
     plan_title: Optional[str] = None
     expires_at: Optional[str] = None
 
+
 @router.post("/auth/sync-session")
-async def post_sync_session(payload: SyncSessionPayload):
-    code = (payload.code or payload.email or "default").lower().strip()
-    data = payload.dict()
-    data["timestamp"] = time.time()
-    pending_sync_sessions[code] = data
-    if payload.email:
-        pending_sync_sessions[payload.email.lower().strip()] = data
-    logger.info(f"Desktop sync session stored for code={code}, email={payload.email}")
+async def post_sync_session(
+    payload: SyncSessionPayload,
+    authorization: Optional[str] = Header(None),
+    current_user=Depends(get_current_user),
+):
+    code = _normalize_sync_code(payload.code)
+    if not code:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A valid one-time sync code is required.")
+    presented = _bearer_token(authorization)
+    if not presented or not hmac.compare_digest(presented, payload.token):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Sync token must be your own current credential.")
+    data = payload.model_dump()
+    data.update({
+        "code": code,
+        "email": current_user.email,
+        "user_id": str(current_user.id),
+        "timestamp": time.time(),
+    })
+    await redis_cache.set_cached_item(_sync_key(code), json.dumps(data), expire_seconds=_SYNC_TTL_SECONDS)
+    logger.info(f"Desktop sync session stored for user_id={current_user.id}")
     return {"success": True, "code": code}
 
+
 @router.get("/auth/sync-session")
-async def get_sync_session(code: Optional[str] = None, email: Optional[str] = None):
-    lookup_key = (code or email or "").lower().strip()
-    if not lookup_key or lookup_key not in pending_sync_sessions:
+async def get_sync_session(code: Optional[str] = None):
+    norm = _normalize_sync_code(code)
+    if not norm:
         return {"success": False, "waiting": True}
-    
-    session_data = pending_sync_sessions[lookup_key]
-    # Expire after 10 minutes
-    if time.time() - session_data.get("timestamp", 0) > 600:
-        pending_sync_sessions.pop(lookup_key, None)
+    raw = await redis_cache.getdel(_sync_key(norm))
+    if not raw:
+        return {"success": False, "waiting": True}
+    try:
+        session_data = json.loads(raw)
+    except Exception:
+        return {"success": False, "waiting": True}
+    if time.time() - float(session_data.get("timestamp", 0)) > _SYNC_TTL_SECONDS:
         return {"success": False, "expired": True}
-        
     return {"success": True, **session_data}
 
 
@@ -510,8 +578,6 @@ async def get_sync_session(code: Optional[str] = None, email: Optional[str] = No
 # ─────────────────────────────────────────────────────────────────────────────
 
 import os
-import json
-import hmac
 import hashlib
 import urllib.parse
 from fastapi.responses import RedirectResponse

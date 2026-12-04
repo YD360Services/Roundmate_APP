@@ -6,11 +6,18 @@ import json
 import re
 import logging
 import httpx
-from app.services.ai_service import call_llm
+import asyncio
+from typing import Callable
+
+from app.services.ai_service import call_llm, failover_model_chain, LLMUnavailableError
+from app.core.errors import APIException
 from app.core.config import settings
 
 router = APIRouter()
 logger = logging.getLogger("roundmate.mock_interviews")
+
+_TTS_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
+
 
 class TTSRequest(BaseModel):
     text: str
@@ -21,22 +28,24 @@ async def tts_speak(req: TTSRequest):
     """Converts interview question text to human-like speech audio using Deepgram Aura TTS."""
     if not settings.DEEPGRAM_API_KEY:
         return Response(content=b"", status_code=400)
-    
-    url = f"https://api.deepgram.com/v1/speak?model={req.model}"
+    if not _TTS_MODEL_RE.match(req.model or ""):
+        return Response(content=b"", status_code=422)
+
+    url = "https://api.deepgram.com/v1/speak"
     headers = {
         "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
         "Content-Type": "application/json"
     }
     try:
         async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(url, json={"text": req.text}, headers=headers)
+            resp = await client.post(url, params={"model": req.model}, json={"text": req.text}, headers=headers)
             if resp.status_code == 200:
                 return Response(content=resp.content, media_type="audio/mp3")
             else:
-                logger.error(f"Deepgram TTS API error: {resp.status_code} {resp.text}")
+                logger.error(f"Deepgram TTS API error: status={resp.status_code}")
                 return Response(content=b"", status_code=resp.status_code)
     except Exception as e:
-        logger.error(f"Deepgram TTS request failed: {e}")
+        logger.error(f"Deepgram TTS request failed: {type(e).__name__}")
         return Response(content=b"", status_code=500)
 
 class MockFeedbackRequest(BaseModel):
@@ -91,6 +100,82 @@ def extract_json(text: str) -> Optional[dict]:
         pass
     return None
 
+
+def _bad_llm_output(what: str) -> APIException:
+    """The model answered but not in the required shape: explicit retryable error, never invented content."""
+    return APIException(
+        status_code=502,
+        title="Invalid AI Response",
+        detail=f"The AI model returned an unusable {what}. Please retry.",
+        error_code="LLM_BAD_OUTPUT",
+        headers={"Retry-After": "2"},
+    )
+
+
+def _coerce_score(value: Any) -> Optional[int]:
+    try:
+        score = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return score if 0 <= score <= 100 else None
+
+
+_ATTEMPT_TIMEOUT_S = 25.0
+
+
+async def _generate_with_failover(
+    prompt: str,
+    system_prompt: str,
+    requested_model: str,
+    parse: Callable[[Optional[dict]], Optional[Dict[str, Any]]],
+    what: str,
+) -> Dict[str, Any]:
+    """Try the requested model, then the other configured providers, until one returns usable JSON.
+    Every result is model-generated; nothing canned. All providers down -> 503 (LLMUnavailableError);
+    providers answered but never in the required shape -> 502 LLM_BAD_OUTPUT."""
+    got_response = False
+    for model in failover_model_chain(requested_model, system_prompt):
+        try:
+            raw = await asyncio.wait_for(
+                call_llm(prompt, system_prompt, model=model, response_json=True),
+                timeout=_ATTEMPT_TIMEOUT_S,
+            )
+        except Exception as exc:  # provider down/timeout: try the next one
+            logger.warning(f"[mock] {what}: model={model} failed ({type(exc).__name__}); trying next provider")
+            continue
+        got_response = True
+        parsed = parse(extract_json(raw))
+        if parsed is not None:
+            return parsed
+        logger.warning(f"[mock] {what}: model={model} returned unusable output; trying next provider")
+    if got_response:
+        raise _bad_llm_output(what)
+    raise LLMUnavailableError("All configured LLM providers are unavailable")
+
+
+def _parse_question(data: Optional[dict]) -> Optional[Dict[str, Any]]:
+    q = (data or {}).get("question")
+    return {"question": q.strip()} if isinstance(q, str) and q.strip() else None
+
+
+def _parse_feedback(data: Optional[dict]) -> Optional[Dict[str, Any]]:
+    d = data or {}
+    score = _coerce_score(d.get("score"))
+    fields = (d.get("feedback"), d.get("suggested_answer"), d.get("next_question"))
+    if score is None or not all(isinstance(v, str) and v.strip() for v in fields):
+        return None
+    return {"score": score, "feedback": fields[0], "suggested_answer": fields[1], "next_question": fields[2]}
+
+
+def _parse_evaluation(data: Optional[dict]) -> Optional[Dict[str, Any]]:
+    d = data or {}
+    score = _coerce_score(d.get("score"))
+    summary = d.get("summary")
+    if score is None or not isinstance(summary, str) or not summary.strip():
+        return None
+    return {"score": score, "summary": summary.strip()}
+
+
 @router.post("/mock-interview/first-question")
 async def mock_interview_first_question(req: MockFirstQuestionRequest):
     """Generates a dynamic, company and role-specific opening interview question using AI."""
@@ -107,18 +192,8 @@ async def mock_interview_first_question(req: MockFirstQuestionRequest):
         f"Job Description: {req.jd}\n\n"
         "Please generate a compelling opening question tailored for this specific role."
     )
-    try:
-        ai_resp = await call_llm(prompt, system_prompt, model=req.model, response_json=True)
-        data = extract_json(ai_resp)
-        if data and data.get("question"):
-            return {"question": data["question"]}
-    except Exception as e:
-        logger.error(f"Error generating first mock interview question: {e}")
-
-    # Fallback opening question
-    return {
-        "question": f"Hello! Welcome to your mock interview at {req.company} for the {req.role} role. To get started, please introduce yourself and walk me through your background and recent project experience."
-    }
+    # No canned opening question: fail over across providers, then 503/502.
+    return await _generate_with_failover(prompt, system_prompt, req.model, _parse_question, "opening question")
 
 @router.post("/mock-interview/feedback")
 async def mock_interview_feedback(req: MockFeedbackRequest):
@@ -147,57 +222,20 @@ async def mock_interview_feedback(req: MockFeedbackRequest):
         f"Please evaluate the candidate's answer and generate score, feedback, suggested_answer, and next_question in JSON format."
     )
 
-    try:
-        ai_resp = await call_llm(prompt, system_prompt, model=req.model, response_json=True)
-        data = extract_json(ai_resp)
-        if data:
-            score = data.get("score")
-            feedback = data.get("feedback")
-            suggested = data.get("suggested_answer")
-            next_q = data.get("next_question")
-            if feedback and suggested and next_q:
-                return {
-                    "score": int(score) if score is not None else 80,
-                    "feedback": feedback,
-                    "suggested_answer": suggested,
-                    "next_question": next_q
-                }
-    except Exception as e:
-        logger.error(f"Error calling AI in mock interview feedback endpoint: {e}")
-
-    # Fallback heuristic feedback & score computation
-    answer_words = len(req.user_answer.split())
-    base_score = 60
-    if answer_words >= 20: base_score += 10
-    if answer_words >= 45: base_score += 15
-    if any(k in req.user_answer.lower() for k in ['result', 'impact', 'built', 'designed', 'improved', 'metric']):
-        base_score += 10
-    calc_score = min(98, max(45, base_score))
-
-    if answer_words < 35:
-        length_note = "Your answer is short. Add more detail, structure, and measurable impact."
-    else:
-        length_note = "Your answer has good detail. Improve the structure and make the ending stronger."
-
-    feedback = (
-        f"{length_note}\n\n"
-        f"Connect your answer directly to {req.company} {req.role} expectations, use STAR format (Situation, Task, Action, Result), and highlight measurable impact."
-    )
-    suggested = (
-        f"**Situation & Role:** At my previous company, I led the core feature development for {req.role}.\n\n"
-        "**Action & Technical Execution:** I designed the system architecture, optimized queries, and implemented caching to reduce latency.\n\n"
-        "**Result & Impact:** Successfully increased system throughput by 40% and improved customer satisfaction metrics."
-    )
-    next_q = f"Could you elaborate on how you handled scalability and edge cases in that project?"
-
-    return {"score": calc_score, "feedback": feedback, "suggested_answer": suggested, "next_question": next_q}
+    # No heuristic score or template suggested answer (it invented candidate experience and metrics).
+    return await _generate_with_failover(prompt, system_prompt, req.model, _parse_feedback, "feedback")
 
 
 @router.post("/mock-interview/evaluate")
 async def mock_interview_evaluate(req: MockEvaluateRequest):
     """Calculates dynamic overall AI score and evaluation for a completed mock interview session."""
     if not req.history:
-        return {"score": 75, "summary": "No questions recorded for evaluation."}
+        raise APIException(
+            status_code=422,
+            title="Nothing To Evaluate",
+            detail="No answered questions were recorded for this mock interview.",
+            error_code="MOCK_EMPTY_HISTORY",
+        )
 
     system_prompt = (
         "You are an executive technical interviewer evaluating a full mock interview session.\n"
@@ -218,31 +256,7 @@ async def mock_interview_evaluate(req: MockEvaluateRequest):
         f"Evaluate the session and return the score (0-100) and summary in JSON format."
     )
 
-    try:
-        ai_resp = await call_llm(prompt, system_prompt, model=req.model, response_json=True)
-        data = extract_json(ai_resp)
-        if data:
-            score = data.get("score")
-            summary = data.get("summary")
-            if score is not None:
-                return {"score": int(score), "summary": summary or "Good candidate performance."}
-    except Exception as e:
-        logger.error(f"Error evaluating mock interview via AI: {e}")
-
-    # Fallback heuristic calculation
-    total_score = 0
-    for item in req.history:
-        ans = item.get("answer", "").strip()
-        words = len(ans.split())
-        q_score = 60
-        if words >= 20: q_score += 15
-        if words >= 45: q_score += 15
-        if any(w in ans.lower() for w in ['result', 'impact', 'built', 'designed', 'improved', 'scale', 'latency']):
-            q_score += 10
-        total_score += min(98, q_score)
-
-    avg_score = round(total_score / len(req.history)) if req.history else 75
-    return {"score": avg_score, "summary": "Calculated score based on response depth and interview structure."}
+    return await _generate_with_failover(prompt, system_prompt, req.model, _parse_evaluation, "evaluation")
 
 
 class NormalizeMemoriesRequest(BaseModel):

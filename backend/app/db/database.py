@@ -1,5 +1,6 @@
 import logging
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from typing import Any, Dict
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 from app.core.config import settings
 
@@ -8,8 +9,9 @@ logger = logging.getLogger("roundmate.database")
 class Base(DeclarativeBase):
     pass
 
-engine = None
-SessionLocal = None
+# Both are set by setup_database_session() at import time (below), before anything uses them.
+engine: AsyncEngine = None  # type: ignore[assignment]
+SessionLocal: async_sessionmaker[AsyncSession] = None  # type: ignore[assignment]
 
 def setup_database_session(database_url: str):
     global engine, SessionLocal
@@ -23,8 +25,8 @@ def setup_database_session(database_url: str):
     is_sqlite = database_url.startswith("sqlite")
     
     # SQLite doesn't support pool_pre_ping or pool size settings in the same way
-    connect_args = {}
-    engine_kwargs = {
+    connect_args: Dict[str, Any] = {}
+    engine_kwargs: Dict[str, Any] = {
         "pool_pre_ping": not is_sqlite,
         "future": True,
     }

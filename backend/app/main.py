@@ -81,10 +81,30 @@ from app.core.errors import (
 )
 from app.core.middleware import EnterpriseGatewayMiddleware
 
-app.add_exception_handler(APIException, api_exception_handler)
-app.add_exception_handler(StarletteHTTPException, http_exception_handler)
-app.add_exception_handler(RequestValidationError, validation_exception_handler)
+app.add_exception_handler(APIException, api_exception_handler)  # type: ignore[arg-type]
+app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
+app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
 app.add_exception_handler(Exception, unhandled_exception_handler)
+
+from app.services.ai_service import LLMUnavailableError, LLMStreamInterruptedError
+
+
+async def _llm_unavailable_handler(request: Request, exc: Exception):
+    """No provider produced an answer: explicit retryable 503, never canned answer text."""
+    return await api_exception_handler(
+        request,
+        APIException(
+            status_code=503,
+            title="LLM Unavailable",
+            detail="No AI model is available to answer right now. Please retry shortly.",
+            error_code=getattr(exc, "code", "LLM_UNAVAILABLE"),
+            headers={"Retry-After": "5"},
+        ),
+    )
+
+
+app.add_exception_handler(LLMUnavailableError, _llm_unavailable_handler)
+app.add_exception_handler(LLMStreamInterruptedError, _llm_unavailable_handler)
 
 # Enterprise Observability & Gateway Middleware (Trace ID Correlation, Latency Tracking, Tenant Context)
 app.add_middleware(EnterpriseGatewayMiddleware)

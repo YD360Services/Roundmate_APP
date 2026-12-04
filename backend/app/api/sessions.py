@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import List, Optional, Dict, Set
+from typing import Any, List, Optional, Dict, Set
 from datetime import datetime
 import uuid
 
@@ -57,8 +57,8 @@ async def start_session(
         session_name=session_name,
         company_name=payload.company_name,
         role_name=payload.role_name,
-        language=payload.language,
-        audio_source=payload.audio_source,
+        language=payload.language or "English",
+        audio_source=payload.audio_source or "browser_tab_audio",
         user_id=current_user.id,
         job_description_id=payload.job_description_id
     )
@@ -157,7 +157,7 @@ Please format the summary with the following clear markdown structure:
             temperature=0.3
         )
         if summary_text and summary_text.strip():
-            updated = await repo.update(session_id, summary=summary_text.strip())
+            await repo.update(session_id, summary=summary_text.strip())
             await db.commit()
             return summary_text.strip()
     except Exception as err:
@@ -245,7 +245,7 @@ async def _transition_session_lifecycle(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot transition session from '{existing.status}' to '{target_status}'."
         )
-    kwargs = {"status": target_status}
+    kwargs: Dict[str, Any] = {"status": target_status}
     if target_status in ("completed", "ended") and not existing.ended_at:
         kwargs["ended_at"] = datetime.utcnow()
     updated = await repo.update(session_id, **kwargs)

@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     # Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
     PLATFORM_HEALTH_AUTOMATION_KEY: str = ""
 
+    # Google sign-in: OAuth client IDs whose access tokens may sign in (comma-separated). Include the
+    # Firebase web client ID and GOOGLE_CLIENT_ID. Empty = audience not verified (warned in prod/staging).
+    GOOGLE_ALLOWED_CLIENT_IDS: str = ""
+
+    # Number of trusted reverse proxies in front of the app that append to X-Forwarded-For.
+    # Render's edge adds one hop, so the client IP is the entry that hop appended (counted from the right).
+    TRUSTED_PROXY_HOPS: int = 1
+
     # Database
     DATABASE_URL: str = ""
 
@@ -163,6 +171,10 @@ class Settings(BaseSettings):
             return json.loads(self.CORS_ORIGINS)
         except Exception:
             return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    def google_allowed_client_ids(self) -> set:
+        ids = {c.strip() for c in (self.GOOGLE_ALLOWED_CLIENT_IDS or "").split(",") if c.strip()}
+        return ids
 
     @staticmethod
     def _redact(value: str) -> str:

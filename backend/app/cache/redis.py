@@ -177,6 +177,20 @@ class RedisCache:
         self._local_cache.set(key, str(new_val), ttl_seconds=ttl)
         return new_val
 
+    async def getdel(self, key: str) -> Optional[str]:
+        """Atomic read-and-delete (single use). Uses GETDEL on Valkey/Redis >= 6.2."""
+        if self._redis_available and self._client:
+            try:
+                return await self._client.getdel(key)
+            except Exception as e:
+                logger.debug(f"Valkey getdel error ({key}): {e}")
+        with self._local_cache._lock:
+            entry = self._local_cache._store.pop(key, None)
+        if entry is None:
+            return None
+        value, expires_at = entry
+        return None if time.monotonic() > expires_at else value
+
     async def _del(self, key: str):
         if self._redis_available and self._client:
             try:
@@ -449,11 +463,10 @@ class ValkeySessionCoordinator:
     @staticmethod
     async def consume_ws_ticket(ticket: str, expected_session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         key = ValkeyKeyFactory.ws_ticket(ticket)
-        raw = await redis_cache._get(key)
+        # One-time use: atomic read-and-delete so two concurrent handshakes cannot both consume it
+        raw = await redis_cache.getdel(key)
         if not raw:
             return None
-        # One-time use: delete immediately on read
-        await redis_cache._del(key)
         try:
             data = json.loads(raw)
             if expected_session_id and data.get("session_id") != expected_session_id:

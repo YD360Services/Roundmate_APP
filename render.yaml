@@ -3,6 +3,8 @@ services:
   # Dynamically runs 2 workers when REDIS_URL is configured; safely falls back to 1 worker in-memory if Redis is not found.
   - type: web
     name: roundmate-backend
+    # Deploys only via the deploy hook called by CI (.github/workflows/backend-ci.yml) after tests pass.
+    autoDeploy: false
     env: python
     region: oregon
     plan: standard
@@ -36,33 +38,18 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
-
-  # 2. RoundMate Background Worker (Privacy deletion, RAG ingestion, summary & usage jobs)
-  - type: worker
-    name: roundmate-worker
-    env: python
-    region: oregon
-    plan: starter
-    buildCommand: "pip install -r backend/requirements.txt"
-    startCommand: "cd backend && python worker.py"
-    envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.0
-      - key: ENVIRONMENT
-        value: production
-      - key: JWT_SECRET
+      # Comma-separated Google OAuth client IDs allowed to sign in (Firebase web client ID + GOOGLE_CLIENT_ID).
+      # Unset = Google token audience is not verified (logged as a warning).
+      - key: GOOGLE_ALLOWED_CLIENT_IDS
         sync: false
-      - key: DATABASE_URL
-        fromDatabase:
-          name: roundmate-db
-          property: connectionString
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: roundmate-kv
-          property: connectionString
+      # Proxies that append to X-Forwarded-For in front of the app (Render edge = 1).
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
 
-  # 3. Render Managed Key Value (Valkey/Redis for WS coordination, tickets, rate limits, jobs)
+  # No separate Background Worker service (cost). Jobs run in-process in the web service
+  # (app/main.py lifespan -> job_queue.start_workers()). backend/worker.py stays runnable if one is added later.
+
+  # 2. Render Managed Key Value (Valkey/Redis for WS coordination, tickets, rate limits, jobs)
   - type: keyvalue
     name: roundmate-kv
     region: oregon

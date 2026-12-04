@@ -72,7 +72,8 @@ class BaseLLMAdapter(ABC):
         ...
 
     @abstractmethod
-    async def stream(self, req: LLMRequest) -> AsyncGenerator[str, None]:
+    def stream(self, req: LLMRequest) -> AsyncGenerator[str, None]:
+        """Async generator of text chunks (implementations are `async def ... yield`)."""
         ...
 
 
@@ -130,7 +131,6 @@ class _AIServiceBackedAdapter(BaseLLMAdapter):
                 prompt=req.prompt,
                 system_prompt=req.system_prompt,
                 model=req.model_id,
-                temperature=req.temperature,
             ):
                 if req.cancel_event and req.cancel_event.is_set():
                     return

@@ -56,15 +56,16 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt "pytest>=8,<10" ruff mypy pip-audit
+          pip install -r backend/requirements.txt "pytest>=8,<10" "ruff>=0.6" "mypy>=1.11" "pip-audit>=2.7"
 
       - name: Lint Check (ruff)
         run: |
           ruff check backend/app --select E9,F63,F7,F82,F841
 
       - name: Type Check (mypy)
+        working-directory: backend
         run: |
-          mypy backend/app --ignore-missing-imports --no-error-summary || true
+          mypy app
 
       - name: Migration Baseline Check (Postgres + pgvector)
         working-directory: backend
@@ -75,7 +76,7 @@ jobs:
 
       - name: Dependency Security Scan (pip-audit)
         run: |
-          pip-audit -r backend/requirements.txt || true
+          pip-audit -r backend/requirements.txt
 
       - name: Byte-compile Check (Syntax Validation)
         run: |
@@ -102,12 +103,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # Only gated deploy path: runs after lint, mypy, migrations, pip-audit and tests pass.
+      # render.yaml sets autoDeploy: false, so this hook is the only way the web service deploys.
       - name: Trigger Render Deploy Hook
         env:
-          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL || secrets.RENDER_BACKEND_DEPLOY_HOOK_URL }}
         run: |
           if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
-            echo "RENDER_DEPLOY_HOOK_URL not configured in GitHub Secrets; skipping live deploy trigger."
-            exit 0
+            echo "::error::No RENDER_DEPLOY_HOOK_URL / RENDER_BACKEND_DEPLOY_HOOK_URL secret; web service was NOT deployed."
+            exit 1
           fi
-          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL" > /dev/null
+          echo "Web service deploy triggered."

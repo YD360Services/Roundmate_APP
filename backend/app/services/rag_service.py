@@ -168,7 +168,7 @@ class RAGService:
                 logger.debug(f"[RAGService] Error parsing embedding for record {r.id}: {e}")
 
         # 4. Sort descending by similarity score
-        scored_candidates.sort(key=lambda x: x["score"], reverse=True)
+        scored_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)  # type: ignore[arg-type]
         top_results = scored_candidates[:top_k]
 
         # 5. Independent PostgreSQL Full-Text Search (FTS) Fallback:
@@ -225,7 +225,7 @@ class RAGService:
                     "metadata": meta
                 })
 
-        scored_records.sort(key=lambda x: x["score"], reverse=True)
+        scored_records.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)  # type: ignore[arg-type]
         return scored_records[:top_k]
 
     def format_rag_context(self, chunks: List[Dict[str, Any]]) -> str:
@@ -337,7 +337,7 @@ class RAGService:
                         "score": round(score, 4),
                         "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
                     })
-            vec_candidates.sort(key=lambda x: x["score"], reverse=True)
+            vec_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)
         except Exception as e:
             logger.debug(f"[RAGService] Vector path degraded cleanly to FTS-only: {e}")
 
@@ -358,7 +358,7 @@ class RAGService:
                         "score": round(min(0.95, 0.40 + matches * 0.15), 4),
                         "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
                     })
-            fts_candidates.sort(key=lambda x: x["score"], reverse=True)
+            fts_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)
 
         fused = self.reciprocal_rank_fusion(vec_candidates[: top_k * 2], fts_candidates[: top_k * 2])
         return fused[:top_k]

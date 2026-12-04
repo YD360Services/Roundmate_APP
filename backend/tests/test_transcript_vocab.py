@@ -90,6 +90,10 @@ def _first_transcript(monkeypatch, software: bool) -> str:
         return software
 
     monkeypatch.setattr(ws_mod.websockets, "connect", _Connect)
+    # Transport test: handshake auth is covered in test_phase0_security.py
+    async def _allow(_ws, sid):
+        return {"user_id": "u-test", "session_id": sid}
+    monkeypatch.setattr(ws_mod, "validate_ws_handshake", _allow)
     monkeypatch.setattr(ws_mod, "_session_is_software", _is_software)
     app = FastAPI()
     app.include_router(ws_mod.router)

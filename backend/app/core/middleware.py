@@ -30,11 +30,12 @@ class EnterpriseGatewayMiddleware(BaseHTTPMiddleware):
         )
         trace_id = incoming_trace or f"rm-{uuid.uuid4().hex[:16]}"
         request.state.trace_id = trace_id
-        t_token = set_trace_id(trace_id)
+        set_trace_id(trace_id)
 
-        # 2. Multi-tenant Scope Extraction
-        tenant_id = request.headers.get("x-tenant-id", "default")
-        tenant_token = set_tenant_id(tenant_id)
+        # 2. Tenant scope is NEVER taken from client headers (LLD: identity comes from the authenticated
+        # principal). Start unscoped; app.core.deps sets the tenant after verifying the credential.
+        tenant_id = "unauthenticated"
+        set_tenant_id(tenant_id)
 
         # 3. High-resolution Request Latency Profiling
         start_time = time.perf_counter()
@@ -59,7 +60,7 @@ class EnterpriseGatewayMiddleware(BaseHTTPMiddleware):
         if status_code >= 400:
             logger.warning(
                 f"[Audit Error] {method} {path} status={status_code} "
-                f"latency={latency_ms:.2f}ms trace_id={trace_id} tenant={tenant_id}"
+                f"latency={latency_ms:.2f}ms trace_id={trace_id}"
             )
         else:
             logger.info(

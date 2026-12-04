@@ -16,7 +16,14 @@ from app.core.deps import get_current_user, verify_session_ownership, _is_admin_
 from app.schemas.answer import AnswerRequest, AnswerResponse
 from app.services.context_service import build_session_context, role_info_for
 from app.services.context_orchestrator import context_orchestrator
-from app.services.ai_service import call_gemini, call_llm, stream_llm, resolve_model_by_task
+from app.services.ai_service import (
+    call_gemini,
+    call_llm,
+    stream_llm,
+    resolve_model_by_task,
+    LLMUnavailableError,
+    LLMStreamInterruptedError,
+)
 from app.services.prompt_builder import (
     build_system_prompt,
     split_headline,
@@ -96,7 +103,7 @@ def extract_question_from_transcript(transcript: str) -> str:
     ]
 
     # Collect question sentences working backwards from the end
-    question_sentences = []
+    question_sentences: List[str] = []
     for s in reversed(sentences[-5:]):
         s_lower = s.lower()
         is_q = s.endswith('?') or any(qw in s_lower for qw in question_words)
@@ -503,19 +510,36 @@ async def generate_answer_stream(
         source_type=_source_stream,
     )
 
+    import time as _time
+    stream_t0 = _time.perf_counter()
+    llm_stream = stream_llm(
+        prompt=ctx.context_message,
+        system_prompt=sys_prompt,
+        model=payload.model,
+        response_json=False,  # plain-text stream (sub-1s TTFT)
+    )
+    # Pull the first chunk before the response starts so "no provider available" becomes a
+    # 503 problem response (handled in main.py) instead of a half-open stream. Never canned text.
+    try:
+        first_chunk = await llm_stream.__anext__()
+    except StopAsyncIteration:
+        first_chunk = None
+
     async def stream_generator():
-        import time as _time
-        stream_t0 = _time.perf_counter()
         gen_id = getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}"
         accumulated_chunks = []
-        async for chunk in stream_llm(
-            prompt=ctx.context_message,
-            system_prompt=sys_prompt,
-            model=payload.model,
-            response_json=False,  # plain-text stream (sub-1s TTFT)
-        ):
-            accumulated_chunks.append(chunk)
-            yield chunk
+        if first_chunk:
+            accumulated_chunks.append(first_chunk)
+            yield first_chunk
+        try:
+            async for chunk in llm_stream:
+                accumulated_chunks.append(chunk)
+                yield chunk
+        except (LLMUnavailableError, LLMStreamInterruptedError) as stream_err:
+            # Provider failed after visible output: end the stream and persist nothing, so a
+            # partial/spliced answer is never stored as complete. The client retries as a new generation.
+            logger.warning(f"[AnswerStream] Stream interrupted ({type(stream_err).__name__}); answer not persisted.")
+            return
 
         # Once stream finishes, parse and save to DB
         full_response = "".join(accumulated_chunks)

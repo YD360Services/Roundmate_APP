@@ -7,9 +7,9 @@ import json
 import uuid
 
 try:
-    from jose import jwt as jose_jwt
-except ImportError:
-    jose_jwt = None
+    import jwt as pyjwt  # PyJWT (replaces python-jose: CVE-2026-85394, unfixed)
+except ImportError:  # pragma: no cover
+    pyjwt = None  # type: ignore[assignment]
 
 try:
     from passlib.context import CryptContext
@@ -61,8 +61,8 @@ def create_access_token(
     if tenant_id:
         to_encode["tid"] = str(tenant_id)
 
-    if jose_jwt is not None:
-        return jose_jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.ALGORITHM)
+    if pyjwt is not None:
+        return pyjwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.ALGORITHM)
 
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
     payload = _b64url_encode(json.dumps(to_encode, separators=(",", ":")).encode("utf-8"))
@@ -79,8 +79,8 @@ def decode_token_claims(token: str) -> Optional[Dict[str, Any]]:
     if not token or token.count(".") != 2 or not settings.JWT_SECRET:
         return None
     try:
-        if jose_jwt is not None:
-            claims = jose_jwt.decode(
+        if pyjwt is not None:
+            claims = pyjwt.decode(
                 token,
                 settings.JWT_SECRET,
                 algorithms=[settings.ALGORITHM],

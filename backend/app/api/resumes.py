@@ -10,12 +10,12 @@ logger = logging.getLogger("roundmate.resumes")
 try:
     import pypdf
 except ImportError:
-    pypdf = None
+    pypdf = None  # type: ignore[assignment]
 
 try:
     import docx
 except ImportError:
-    docx = None
+    docx = None  # type: ignore[assignment]
 
 from app.db.database import get_db
 from app.db.models import Resume, User

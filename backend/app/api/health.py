@@ -3,7 +3,7 @@ System Health, Readiness & Diagnostics Endpoint for RoundMate AI.
 Complies with modern API health standards (IETF Health Check Response Format).
 """
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
 import time
 import os
@@ -12,6 +12,7 @@ from typing import Dict, Any
 from app.core.config import settings
 from app.cache.redis import redis_cache
 from app.db import database as db_module
+from app.core.deps import get_current_user_optional
 
 router = APIRouter()
 START_TIME = time.time()
@@ -117,11 +118,16 @@ async def readiness_check():
 
 
 @router.get("/health/redis-e2e", tags=["Health"])
-async def redis_e2e_check():
+async def redis_e2e_check(current_user=Depends(get_current_user_optional)):
     """
     Ad-Hoc End-to-End Redis/Valkey Verification Endpoint (no Render Shell required).
     Tests miss, write, hit, delete, version bumps, one-time WS tickets, and fencing.
+    It writes keys, so in staging/production only an admin may run it.
     """
+    from app.core.deps import _is_admin_email
+    if (settings.ENVIRONMENT or "local").lower() in ("production", "staging"):
+        if current_user is None or not _is_admin_email(current_user.email or ""):
+            return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"status": "forbidden"})
     import uuid
     from app.cache.redis import ValkeySessionCoordinator, SessionFenceManager
 
