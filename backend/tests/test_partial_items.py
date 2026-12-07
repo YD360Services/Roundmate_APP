@@ -134,8 +134,12 @@ def test_refused_websocket_is_accepted_then_closed_with_code():
     app.include_router(ws_mod.router)
     with TestClient(app) as client:
         with client.websocket_connect("/ws/deepgram") as ws:
+            # The refusal is announced as an event first (its close frame can be lost behind a proxy).
+            notice = ws.receive_json()
             with pytest.raises(WebSocketDisconnect) as exc:
                 ws.receive_json()
+    assert notice["event"] == "error" and notice["code"] == "WS_REJECTED"
+    assert notice["close_code"] == 4404 and notice["retryable"] is False
     assert exc.value.code == 4404
 
 

@@ -226,6 +226,7 @@ def test_legacy_fixed_id_ws_routes_refuse_connections():
         for path in ("/ws/deepgram", "/ws/transcribe"):
             with pytest.raises(Exception):
                 with client.websocket_connect(path) as ws:
+                    assert ws.receive_json()["close_code"] == 4404  # refusal notice, then the close
                     ws.receive_json()
 
 

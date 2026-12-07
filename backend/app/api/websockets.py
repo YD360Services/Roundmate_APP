@@ -40,6 +40,8 @@ _pending_supersede: Dict[str, Tuple[str, str]] = {}
 # that row exists and match nothing. The outcome is kept here and applied again after the stream's write.
 _generation_outcomes: Dict[str, Tuple[str, Optional[str], Optional[int]]] = {}
 _GENERATION_OUTCOMES_MAX = 2000
+# Pause between a refusal's `error` event and its close frame (see reject_ws).
+REJECT_CLOSE_DELAY_S = 0.25
 # Per-session last transcript timestamp for pause duration detection
 _last_transcript_time: dict = {}
 
@@ -1470,11 +1472,26 @@ async def reject_ws(client_ws: WebSocket, code: int, reason: str) -> None:
     Closing before accept() makes Starlette answer the HTTP upgrade with 403, and browsers then
     report close code 1006 with no reason, so the client cannot tell "log in again" (4401) from
     "too many sockets" (4429) or "restarting" (1012). Accept first, then close with the code.
+
+    Behind Render's proxy the close frame of a socket refused right after the handshake does not reach
+    the client (it sees 1006 about 20 s later; locally the code arrives at once). So the refusal is also
+    sent as an `error` event carrying `close_code`, which clients treat like the close code, and the
+    close follows a short pause.
     """
     from starlette.websockets import WebSocketState
     try:
         if getattr(client_ws, "client_state", None) == WebSocketState.CONNECTING:
             await client_ws.accept()
+        retryable = code in (1012, 4429)
+        try:
+            await client_ws.send_text(json.dumps({
+                "protocol_version": 1, "event": "error", "type": "error",
+                "code": "WS_REJECTED", "close_code": code, "retryable": retryable, "message": reason,
+                "payload": {"code": "WS_REJECTED", "close_code": code, "retryable": retryable},
+            }))
+            await asyncio.sleep(REJECT_CLOSE_DELAY_S)
+        except Exception as e:
+            logger.debug(f"[WS] reject notice not sent: {type(e).__name__}")  # still close below
         await client_ws.close(code=code, reason=reason)
     except Exception as e:
         logger.debug(f"[WS] reject close failed: {type(e).__name__}")
