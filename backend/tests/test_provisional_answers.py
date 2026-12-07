@@ -373,3 +373,27 @@ def test_promote_only_with_no_provisional_acks_not_promoted(env, quota):
     asyncio.run(ws._promote_only(FakeWS(), sid, {"user_id": "u1"}, _promote_only_req("Anything?")))
     assert llm_calls == [] and quota == []
     assert [e.get("status") for e in events if e.get("event") == "ack"] == ["not_promoted"]
+
+
+def test_outcome_decided_before_the_stream_row_exists_is_kept(gen_db):
+    """The outcome UPDATE can run before the stream's fire-and-forget insert (CI run #33): it must still land."""
+    from app.services.response_validator import AnswerProvenanceService
+    common = dict(session_id="00000000-0000-4000-8000-000000000052", question_id="q", question_version=1,
+                  generation_version=1, is_provisional=True)
+
+    async def run():
+        await ws._mark_generation_disposition("g-early", "discarded")  # no row yet: the UPDATE matches nothing
+        await ws._mark_generation_promoted("g-early-p", 2)
+        async with gen_db() as s:
+            await AnswerProvenanceService.persist_generation(s, generation_id="g-early", status="completed", **common)
+            await AnswerProvenanceService.persist_generation(s, generation_id="g-early-p", status="completed", **common)
+        await ws._apply_generation_outcome("g-early")  # what the stream's own write does next
+        await ws._apply_generation_outcome("g-early-p")
+    try:
+        asyncio.run(run())
+        rows = _rows(gen_db)
+        assert rows["g-early"].status == "discarded"
+        assert rows["g-early-p"].status == "promoted" and rows["g-early-p"].question_version == 2
+    finally:
+        ws._generation_outcomes.pop("g-early", None)
+        ws._generation_outcomes.pop("g-early-p", None)

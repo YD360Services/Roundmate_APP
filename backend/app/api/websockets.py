@@ -35,6 +35,11 @@ _provisional: Dict[str, Dict[str, Any]] = {}
 # Keyed by that final answer id -> (provisional generation id, session id); applied by the final's
 # own "started" write, so the row it points at already exists (superseded_by_id is a foreign key).
 _pending_supersede: Dict[str, Tuple[str, str]] = {}
+# LLD #45: outcome of a provisional answer (status, superseded_by, question_version), by generation id.
+# The stream's own answer_generations row is written fire-and-forget, so the outcome UPDATE can run before
+# that row exists and match nothing. The outcome is kept here and applied again after the stream's write.
+_generation_outcomes: Dict[str, Tuple[str, Optional[str], Optional[int]]] = {}
+_GENERATION_OUTCOMES_MAX = 2000
 # Per-session last transcript timestamp for pause duration detection
 _last_transcript_time: dict = {}
 
@@ -299,6 +304,9 @@ async def stream_answer_over_websocket(
                             context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
                             validation_status=validation_status,
                         )
+                    if is_provisional:
+                        # The outcome may have been decided before this row existed (LLD #45).
+                        await _apply_generation_outcome(answer_id)
                     replaced = _pending_supersede.pop(answer_id, None) if not is_provisional else None
                     if replaced:
                         await _mark_generation_disposition(replaced[0], "superseded", superseded_by=answer_id)
@@ -1140,8 +1148,23 @@ async def _promote_only(client_ws: WebSocket, session_id: str, principal: Dict[s
     })
 
 
-async def _mark_generation_disposition(generation_id: str, status: str, superseded_by: Optional[str] = None) -> None:
-    """Final outcome of a provisional answer (LLD #45): "discarded", or "superseded" by a final answer."""
+def _remember_generation_outcome(generation_id: str, status: str, superseded_by: Optional[str] = None,
+                                 question_version: Optional[int] = None) -> None:
+    current = _generation_outcomes.get(generation_id)
+    if current and current[0] == "promoted" and status != "promoted":
+        return  # a promoted answer stays promoted
+    _generation_outcomes.pop(generation_id, None)
+    _generation_outcomes[generation_id] = (status, superseded_by, question_version)
+    while len(_generation_outcomes) > _GENERATION_OUTCOMES_MAX:
+        _generation_outcomes.pop(next(iter(_generation_outcomes)))
+
+
+async def _apply_generation_outcome(generation_id: str) -> None:
+    """Write the remembered outcome to the answer_generations row (a no-op while the row does not exist yet)."""
+    outcome = _generation_outcomes.get(generation_id)
+    if outcome is None:
+        return
+    status, superseded_by, question_version = outcome
     try:
         from sqlalchemy import update
         from app.db.database import SessionLocal
@@ -1151,27 +1174,27 @@ async def _mark_generation_disposition(generation_id: str, status: str, supersed
         values: Dict[str, Any] = {"status": status}
         if superseded_by:
             values["superseded_by_id"] = superseded_by
+        if question_version is not None:
+            values["question_version"] = question_version
+        stmt = update(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id)
+        if status != "promoted":
+            stmt = stmt.where(AnswerGeneration.status != "promoted")
         async with SessionLocal() as db:
-            await db.execute(update(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id)
-                             .where(AnswerGeneration.status != "promoted").values(**values))
+            await db.execute(stmt.values(**values))
             await db.commit()
     except Exception as e:
-        logger.debug(f"[WS] provisional disposition write skipped ({type(e).__name__})")
+        logger.debug(f"[WS] provisional outcome write skipped ({type(e).__name__})")
+
+
+async def _mark_generation_disposition(generation_id: str, status: str, superseded_by: Optional[str] = None) -> None:
+    """Final outcome of a provisional answer (LLD #45): "discarded", or "superseded" by a final answer."""
+    _remember_generation_outcome(generation_id, status, superseded_by=superseded_by)
+    await _apply_generation_outcome(generation_id)
 
 
 async def _mark_generation_promoted(generation_id: str, question_version: int) -> None:
-    try:
-        from sqlalchemy import update
-        from app.db.database import SessionLocal
-        from app.db.models import AnswerGeneration
-        if SessionLocal is None:
-            return
-        async with SessionLocal() as db:
-            await db.execute(update(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id)
-                             .values(status="promoted", question_version=question_version))
-            await db.commit()
-    except Exception as e:
-        logger.debug(f"[WS] promotion status write skipped ({type(e).__name__})")
+    _remember_generation_outcome(generation_id, "promoted", question_version=question_version)
+    await _apply_generation_outcome(generation_id)
 
 
 
