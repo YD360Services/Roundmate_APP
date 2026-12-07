@@ -45,6 +45,17 @@ services:
       # Proxies that append to X-Forwarded-For in front of the app (Render edge = 1).
       - key: TRUSTED_PROXY_HOPS
         value: "1"
+      # Optional S3-compatible storage for uploaded originals (LLD #52). Unset = only extracted text is kept.
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
 
   # No separate Background Worker service (cost). Jobs run in-process in the web service
   # (app/main.py lifespan -> job_queue.start_workers()). backend/worker.py stays runnable if one is added later.

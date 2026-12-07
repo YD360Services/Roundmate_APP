@@ -8,17 +8,23 @@ import re
 from datetime import datetime
 
 from app.db.database import get_db
-from app.db.repositories import QARepository, SessionRepository
+from app.db.repositories import QARepository
 from app.schemas.answer import AnswerResponse
 from app.services.screenshot_service import analyze_screenshot
 from app.cache.redis import redis_cache
+from app.core.config import settings
+from app.core.deps import get_current_user, verify_session_ownership
+from app.core.rate_limiter import rate_limit
+from app.db.models import User
 
 
 router = APIRouter()
 logger = logging.getLogger("roundmate.screenshots")
 
 def _log_prompt_to_file(question: str, system_prompt: str, user_prompt: str, prompt_type: str, source_type: str):
-    """Write the exact system + user prompt sent to the LLM into logs/prompt_debug/."""
+    """Write the exact system + user prompt sent to the LLM into logs/prompt_debug/ (only with ENABLE_PROMPT_LOGGING)."""
+    if not settings.ENABLE_PROMPT_LOGGING:
+        return
     try:
         # Save logs absolutely under the root logs/prompt_debug directory
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -95,34 +101,43 @@ Your ENTIRE response MUST be valid JSON with exactly two keys: "question" and "a
 
 from typing import Optional
 
-@router.post("/screenshot", response_model=AnswerResponse)
+MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
+
+
+@router.post("/screenshot", response_model=AnswerResponse,
+             dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60, key_prefix="screenshot"))])
 async def upload_screenshot(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    # Login required; a session id must belong to the caller (404 unknown, 403 someone else's).
     session = None
     session_uuid = None
     if session_id:
         try:
-            session_uuid = uuid.UUID(session_id) if isinstance(session_id, str) and len(session_id) == 36 else (session_id if isinstance(session_id, uuid.UUID) else None)
-            if session_uuid:
-                session_repo = SessionRepository(db)
-                session = await session_repo.get_by_id(session_uuid)
-        except Exception:
-            pass
+            session_uuid = uuid.UUID(str(session_id))
+        except ValueError:
+            session_uuid = None  # not a session id: answer without saving, as before
+        if session_uuid:
+            session = await verify_session_ownership(session_uuid, current_user, db)
 
-    # 1. Read file into memory bytes
+    # 1. Read file into memory bytes (bounded)
     try:
-        image_bytes = await file.read()
+        image_bytes = await file.read(MAX_SCREENSHOT_BYTES + 1)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to read file: {e}"
+            detail=f"Failed to read file ({type(e).__name__})"
         )
     finally:
         await file.close()
+    if len(image_bytes) > MAX_SCREENSHOT_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Screenshot is larger than 20 MB")
+    if not image_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty screenshot")
 
     # 2. Call Vision service — always code-only prompt
     logger.info("=== SCREENSHOT: using CODE-ONLY prompt ===")
@@ -185,7 +200,7 @@ async def upload_screenshot(
                 else:
                     question = "Question from Screenshot"
     except Exception as e:
-        logger.warning(f"Failed to parse vision response as JSON: {e}. Raw response: {raw_response}")
+        logger.warning(f"Vision response was not JSON ({type(e).__name__}, {len(raw_response or '')} chars)")
 
     # 4. Save to Database (only if session exists)
     if session and session_uuid:
@@ -209,7 +224,7 @@ async def upload_screenshot(
                     cached_session["previous_context"] = new_entry
                 await redis_cache.set_session_state(str(session_id), cached_session)
         except Exception as e:
-            logger.warning(f"Failed to update previous_context in Redis cache: {e}")
+            logger.warning(f"Failed to update previous_context in cache ({type(e).__name__})")
         return qa
     else:
         import datetime

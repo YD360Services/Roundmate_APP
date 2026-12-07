@@ -2,12 +2,14 @@ from google import genai
 from google.genai import types
 from app.core.config import settings
 import logging
+import time
 import openai
 try:
     import anthropic as anthropic_sdk
 except ImportError:
     anthropic_sdk = None  # type: ignore[assignment]
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -187,11 +189,6 @@ class LLMStreamInterruptedError(RuntimeError):
     retryable = True
 
 
-def _raise_if_emitted(emitted: list, exc: BaseException) -> None:
-    if emitted and emitted[0]:
-        raise LLMStreamInterruptedError("LLM stream failed after visible output") from exc
-
-
 def fallback_answer(question: str) -> str:
     """Kept for call-site compatibility. LLD non-negotiable #1: every candidate-facing answer is
     LLM-generated, so this never returns canned or "degraded" text. It always raises."""
@@ -361,7 +358,9 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
     """Like stream_llm, but if a model fails BEFORE its first token, the next healthy provider's model
     starts the answer instead. Once a token has been yielded the model is fixed for this generation;
     a later failure raises LLMStreamInterruptedError (never splices a second model into one answer)."""
+    from app.core.telemetry import metrics_registry
     last_exc: Optional[BaseException] = None
+    t0 = time.perf_counter()
     for candidate in failover_model_chain(model, system_prompt) or [model or ""]:
         stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
         try:
@@ -373,662 +372,193 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
             last_exc = exc
             record_model_outcome(candidate, ok=False, exc=exc)
             logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
+            metrics_registry.incr("llm.failover_before_first_token")
             continue
         record_model_outcome(candidate, ok=True)
+        metrics_registry.observe("llm.first_token_ms", (time.perf_counter() - t0) * 1000.0)
         yield first
         async for chunk in stream:
             yield chunk
         return
+    metrics_registry.incr("llm.unavailable")
     raise LLMUnavailableError("All configured LLM providers are unavailable") from last_exc
 
 
+@dataclass
+class _Attempt:
+    """One (provider, model) try on the answer path (LLD #41). Plans are built by _attempt_plan."""
+    provider: str                      # adapter name: google | openai | anthropic | groq | xai
+    model: str
+    temperature: Optional[float]       # None = not sent
+    response_json: bool = False
+    stream: bool = True                # streaming path: False = one complete response, yielded once (xAI)
+    primary: bool = False
+    after_primary_error: bool = False  # only tried if the primary attempt was made and raised
+
+
+@dataclass
+class _AttemptPlan:
+    attempts: List[_Attempt]
+    exhausted_message: str             # ValueError text for throw_on_error when nothing answered
+    reraise_primary: bool = False      # throw_on_error re-raises the primary's own error instead
+
+
+def _openai_fallback_for(model_lower: str, provider: str) -> str:
+    if provider == "anthropic":
+        return "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else "gpt-4o-mini"
+    if provider == "xai":
+        return "gpt-4o" if "mini" not in model_lower else "gpt-4o-mini"
+    return "gpt-4o-mini"
+
+
+def _attempt_plan(model: str, response_json: bool, temperature: float, streaming: bool) -> _AttemptPlan:
+    """Ordered provider attempts for one resolved model. Rules only (no LLM picks the LLM). This keeps
+    the per-provider fallbacks the answer path has always used; changing which models are tried is
+    LLD #42 (on hold). Streaming always uses temperature 0.3, as before."""
+    ml = model.lower()
+    provider = provider_of(model)
+    t = 0.3 if streaming else temperature
+    groq_default = settings.GROQ_MODEL or "openai/gpt-oss-120b"
+
+    if provider == "groq":
+        return _AttemptPlan([
+            _Attempt("groq", model, t, response_json, primary=True),
+            _Attempt("openai", "gpt-4o-mini", t, response_json and not streaming),
+        ], "Groq API not available and failover exhausted.")
+
+    if provider == "anthropic":
+        return _AttemptPlan([
+            _Attempt("anthropic", model, None, False, primary=True),
+            _Attempt("openai", _openai_fallback_for(ml, "anthropic"), t, response_json and not streaming),
+        ], "Anthropic API not available and failover exhausted.")
+
+    if provider == "xai":
+        # xAI is called without streaming on both paths; its result is yielded as one chunk.
+        return _AttemptPlan([
+            _Attempt("xai", model, 0.3, response_json, stream=False, primary=True),
+            _Attempt("openai", _openai_fallback_for(ml, "xai"), t, response_json, stream=False),
+        ], "xAI (Grok) API not available and failover exhausted.")
+
+    if provider == "openai":
+        primary_t = None if ml.startswith("o") else t
+        attempts = [_Attempt("openai", model, primary_t, response_json, primary=True)]
+        fallback_m = "gpt-4o-mini" if (streaming or "luna" in ml or "mini" in ml) else "gpt-4o"
+        if model != fallback_m:
+            attempts.append(_Attempt("openai", fallback_m, t, response_json and not streaming))
+        return _AttemptPlan(attempts, "OpenAI API Key or Client not configured.", reraise_primary=True)
+
+    # Google Gemini, with Groq then OpenAI behind it.
+    gemini_model = model if model else settings.GEMINI_MODEL
+    rj_fb = response_json and not streaming
+    if streaming and is_gemini_disabled():
+        return _AttemptPlan([
+            _Attempt("groq", groq_default, t, False),
+            _Attempt("openai", "gpt-4o-mini", t, False),
+        ], "Gemini Client not configured (no key).")
+    after = not streaming or get_gemini_client() is not None
+    return _AttemptPlan([
+        _Attempt("google", gemini_model, t, response_json, primary=True),
+        _Attempt("groq", groq_default, t, rj_fb, after_primary_error=after),
+        _Attempt("openai", "gpt-4o-mini", t, rj_fb, after_primary_error=after),
+    ], "Gemini Client not configured (no key).", reraise_primary=True)
+
+
+def _request(prompt: str, system_prompt: str, att: _Attempt):
+    from app.services.llm_adapter import LLMRequest
+    return LLMRequest(
+        prompt=prompt, system_prompt=system_prompt, model_id=att.model,
+        temperature=att.temperature, response_json=att.response_json, timeout_s=None,
+    )
+
+
+def _runnable(att: _Attempt, primary_error: Optional[BaseException]):
+    """The attempt's adapter, or None if this attempt is skipped (not configured / gated on an error)."""
+    from app.services.llm_adapter import get_llm_adapter
+    if att.after_primary_error and primary_error is None:
+        return None
+    adapter = get_llm_adapter(att.provider)
+    return adapter if adapter.is_configured() else None
+
+
 async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:
-    # Resolve the model based on task type and parameters
+    """One complete answer through the provider adapters (LLD #41), trying the plan's attempts in order."""
     model = resolve_model_by_task(model, system_prompt)
     if not model:
         if throw_on_error:
             raise ValueError("No LLM API keys configured.")
-        logger.warning("No LLM keys configured. Using local fallback answers.")
+        logger.warning("No LLM keys configured.")
         return fallback_answer(prompt)
 
-    model_lower = model.lower()
-    is_groq = (
-        "llama" in model_lower or "mixtral" in model_lower
-        or "gemma2" in model_lower or "groq" in model_lower
-        or "qwen" in model_lower or "gpt-oss" in model_lower
-        or "oss" in model_lower
-        or "/" in model_lower
-    )
-    is_claude = "claude" in model_lower or "fable" in model_lower or "opus" in model_lower
-    is_grok = "grok" in model_lower
-
+    plan = _attempt_plan(model, response_json, temperature, streaming=False)
+    primary_error: Optional[BaseException] = None
     log_file = None
-
-    if is_groq:
-        client = get_groq_client()
-        if client:
-            try:
-                response_format = {"type": "json_object"} if response_json else None
-                log_file = log_prompt(provider="groq", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=temperature,
-                    response_format=response_format
-                )
-                content = response.choices[0].message.content or ""
-                if log_file:
-                    log_response(log_file, response_text=content)
-                return content
-            except Exception as e:
-                logger.error(f"Groq API generation error: {e}. Attempting failover...")
-                if log_file:
-                    log_response(log_file, error=str(e))
-
-        # Failover to OpenAI if Groq is unconfigured or failed
-        openai_fallback = get_openai_client()
-        if openai_fallback:
-            try:
-                fallback_m = "gpt-4o-mini"
-                response_format = {"type": "json_object"} if response_json else None
-                openai_resp = await openai_fallback.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=temperature,
-                    response_format=response_format
-                )
-                return openai_resp.choices[0].message.content or ""
-            except Exception as oe:
-                logger.error(f"Groq failover error: {oe}")
-
-        if throw_on_error:
-            raise ValueError("Groq API not available and failover exhausted.")
-        return fallback_answer(prompt)
-
-    elif is_claude:
-        # Anthropic (Claude) Flow — system prompt is a top-level param, NOT inside messages[]
-        client = get_anthropic_client()
-        if client:
-            try:
-                log_file = log_prompt(provider="anthropic", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
-                response = await client.messages.create(
-                    model=model,
-                    max_tokens=4096,
-                    system=system_prompt,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                content = response.content[0].text or ""
-                if log_file:
-                    log_response(log_file, response_text=content)
-                return content
-            except Exception as e:
-                logger.error(f"Anthropic (Claude) API generation error: {e}. Failing over...")
-                if log_file:
-                    log_response(log_file, error=str(e))
-
-        # Failover to OpenAI if Anthropic is unconfigured or failed
-        openai_fallback_client = get_openai_client()
-        if openai_fallback_client:
-            try:
-                fallback_m = "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else "gpt-4o-mini"
-                response_format = {"type": "json_object"} if response_json else None
-                openai_resp = await openai_fallback_client.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=temperature,
-                    response_format=response_format
-                )
-                return openai_resp.choices[0].message.content or ""
-            except Exception as oe:
-                logger.error(f"Claude failover error: {oe}")
-
-        if throw_on_error:
-            raise ValueError("Anthropic API not available and failover exhausted.")
-        return fallback_answer(prompt)
-
-    elif is_grok:
-        # xAI (Grok) Flow
-        client = get_xai_client()
-        if client:
-            try:
-                response_format = {"type": "json_object"} if response_json else None
-                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=False)
-                resp = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    response_format=response_format
-                )
-                content = resp.choices[0].message.content or ""
-                if log_file:
-                    log_response(log_file, response_text=content)
-                return content
-            except Exception as ge:
-                logger.error(f"xAI (Grok) API generation error: {ge}. Failing over...")
-
-        # Failover to OpenAI if xAI unconfigured or failed
-        openai_fallback = get_openai_client()
-        if openai_fallback:
-            try:
-                fallback_m = "gpt-4o" if "mini" not in model_lower else "gpt-4o-mini"
-                response_format = {"type": "json_object"} if response_json else None
-                openai_resp = await openai_fallback.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=temperature,
-                    response_format=response_format
-                )
-                return openai_resp.choices[0].message.content or ""
-            except Exception as oe:
-                logger.error(f"Grok failover error: {oe}")
-
-        if throw_on_error:
-            raise ValueError("xAI (Grok) API not available and failover exhausted.")
-        return fallback_answer(prompt)
-
-    elif "gpt" in model_lower or "o3" in model_lower or "terra" in model_lower or "sol" in model_lower or "luna" in model_lower:
-        # OpenAI Flow — Target model: gpt-6.1-terra / gpt-6.1-sol / gpt-6-luna
-        client = get_openai_client()
-        if not client:
-            if throw_on_error:
-                raise ValueError("OpenAI API Key or Client not configured.")
-            logger.warning("OpenAI API Client not configured. Using local fallback.")
-            return fallback_answer(prompt)
+    for att in plan.attempts:
+        adapter = _runnable(att, primary_error)
+        if adapter is None:
+            continue
+        if att.primary:
+            log_file = log_prompt(provider=att.provider, model=att.model, system_prompt=system_prompt, user_prompt=prompt,
+                                  response_json=response_json, temperature=att.temperature or 0.0, stream=False)
         try:
-            response_format = {"type": "json_object"} if response_json else None
-            log_file = log_prompt(provider="openai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
-            
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt}
-                ]
-            }
-            if response_format:
-                kwargs["response_format"] = response_format
-            if not model.lower().startswith("o"):
-                kwargs["temperature"] = temperature
-                
-            response = await client.chat.completions.create(**kwargs)
-            content = response.choices[0].message.content or ""
+            resp = await adapter.generate(_request(prompt, system_prompt, att))
+        except Exception as exc:
+            if att.primary:
+                primary_error = exc
+            logger.error(f"[LLM] {att.provider} {att.model} failed ({type(exc).__name__}); trying next attempt")
             if log_file:
-                log_response(log_file, response_text=content)
-            return content
-        except Exception as e:
-            logger.error(f"OpenAI API generation error for {model}: {e}. Trying fallback...")
-            # If backend model fails on standard public endpoint, fallback to gpt-4o / gpt-4o-mini
-            fallback_m = "gpt-4o-mini" if ("luna" in model_lower or "mini" in model_lower) else "gpt-4o"
-            if model != fallback_m:
-                try:
-                    logger.info(f"Failing over to standard {fallback_m}...")
-                    fb_kwargs: Dict[str, Any] = {
-                        "model": fallback_m,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        "temperature": temperature
-                    }
-                    if response_format:
-                        fb_kwargs["response_format"] = response_format
-                    fb_resp = await client.chat.completions.create(**fb_kwargs)
-                    fb_content = fb_resp.choices[0].message.content or ""
-                    if log_file:
-                        log_response(log_file, response_text=fb_content)
-                    return fb_content
-                except Exception as fb_err:
-                    logger.error(f"OpenAI fallback error: {fb_err}")
-            if log_file:
-                log_response(log_file, error=str(e))
-            if throw_on_error:
-                raise e
-            return fallback_answer(prompt)
-    else:
-        # Gemini Flow
-        gemini_model = model if model else settings.GEMINI_MODEL
-        client = get_gemini_client()
-        if not client:
-            if throw_on_error:
-                raise ValueError("Gemini Client not configured (no key).")
-            logger.warning("Gemini Client not configured. Using local fallback.")
-            return fallback_answer(prompt)
-        try:
-            config = types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=temperature,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),  # Disables 5-7s thinking delay
-            )
-            if response_json:
-                config.response_mime_type = "application/json"
+                log_response(log_file, error=str(exc))
+            continue
+        if log_file:
+            log_response(log_file, response_text=resp.text)
+        return resp.text
 
-            log_file = log_prompt(provider="gemini", model=gemini_model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=temperature, stream=False)
-
-            response = await client.aio.models.generate_content(
-                model=gemini_model,
-                contents=prompt,
-                config=config
-            )
-            content = response.text or ""
-            if log_file:
-                log_response(log_file, response_text=content)
-            return content
-        except Exception as e:
-            err_msg = str(e)
-            if any(k in err_msg for k in ["403", "PERMISSION_DENIED", "leaked", "API_KEY_INVALID"]):
-                disable_gemini()
-            logger.error(f"Gemini API generation error: {e}. Attempting failover...")
-            
-            # 1. Fast Groq failover
-            groq_fallback_client = get_groq_client()
-            if groq_fallback_client:
-                try:
-                    response_format = {"type": "json_object"} if response_json else None
-                    groq_resp = await groq_fallback_client.chat.completions.create(
-                        model=settings.GROQ_MODEL or "openai/gpt-oss-120b",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=temperature,
-                        response_format=response_format
-                    )
-                    content = groq_resp.choices[0].message.content or ""
-                    if log_file:
-                        log_response(log_file, response_text=content)
-                    return content
-                except Exception as ge:
-                    logger.error(f"Groq failover error: {ge}")
-
-            # 2. OpenAI failover
-            openai_fallback_client = get_openai_client()
-            if openai_fallback_client:
-                try:
-                    response_format = {"type": "json_object"} if response_json else None
-                    openai_resp = await openai_fallback_client.chat.completions.create(
-                        model="gpt-4o-mini",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=temperature,
-                        response_format=response_format
-                    )
-                    content = openai_resp.choices[0].message.content or ""
-                    if log_file:
-                        log_response(log_file, response_text=content)
-                    return content
-                except Exception as oe:
-                    logger.error(f"OpenAI failover error: {oe}")
-            if log_file:
-                log_response(log_file, error=str(e))
-            if throw_on_error:
-                raise e
-            return fallback_answer(prompt)
+    if throw_on_error:
+        if plan.reraise_primary and primary_error is not None:
+            raise primary_error
+        raise ValueError(plan.exhausted_message)
+    return fallback_answer(prompt)
 
 async def call_gemini(prompt: str, system_prompt: str, response_json: bool = False, model: Optional[str] = None) -> str:
     return await call_llm(prompt=prompt, system_prompt=system_prompt, model=model, response_json=response_json)
 
 async def stream_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False):
-    # Once any token reached the caller, never splice another provider/model into the same stream
-    # (LLD: a provider switch after visible output must be a new generation_version).
-    _emitted = [False]
-    # Resolve the model based on task type and parameters
+    """Streamed answer through the provider adapters (LLD #41). Once any token reached the caller, a
+    failure raises LLMStreamInterruptedError: another provider/model is never spliced into the same stream
+    (a provider switch after visible output must be a new generation_version)."""
     model = resolve_model_by_task(model, system_prompt)
     if not model:
         yield fallback_answer(prompt)
         return
 
-    model_lower = model.lower()
-    is_groq = (
-        "llama" in model_lower or "mixtral" in model_lower
-        or "gemma2" in model_lower or "groq" in model_lower
-        or "qwen" in model_lower or "gpt-oss" in model_lower
-        or "oss" in model_lower
-        or "/" in model_lower
-    )
-    is_claude = "claude" in model_lower or "fable" in model_lower or "opus" in model_lower
-    is_grok = "grok" in model_lower
-
-    if is_groq:
-        client = get_groq_client()
-        if client:
-            try:
-                response_format = {"type": "json_object"} if response_json else None
-                log_prompt(provider="groq", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=True)
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    response_format=response_format,
-                    stream=True
-                )
-                async for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        _emitted[0] = True
-                        yield chunk.choices[0].delta.content
-                return
-            except Exception as e:
-                _raise_if_emitted(_emitted, e)
-                logger.error(f"Groq streaming error: {e}. Failing over to OpenAI...")
-
-        # Failover to OpenAI for streaming if Groq is unconfigured or failed
-        openai_fallback = get_openai_client()
-        if openai_fallback:
-            try:
-                fallback_m = "gpt-4o-mini"
-                response = await openai_fallback.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    stream=True
-                )
-                async for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        _emitted[0] = True
-                        yield chunk.choices[0].delta.content
-                return
-            except Exception as oe:
-                _raise_if_emitted(_emitted, oe)
-                logger.error(f"Groq streaming failover error: {oe}")
-
-        yield fallback_answer(prompt)
-        return
-
-    elif is_claude:
-        # Anthropic (Claude) streaming flow
-        client = get_anthropic_client()
-        if client:
-            try:
-                log_prompt(provider="anthropic", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=True)
-                async with client.messages.stream(
-                    model=model,
-                    max_tokens=4096,
-                    system=system_prompt,
-                    messages=[{"role": "user", "content": prompt}],
-                ) as stream:
-                    async for text in stream.text_stream:
-                        _emitted[0] = True
-                        yield text
-                return
-            except Exception as e:
-                _raise_if_emitted(_emitted, e)
-                logger.error(f"Anthropic (Claude) streaming error: {e}. Failing over...")
-
-        # Failover to OpenAI for streaming if Anthropic is unconfigured or failed
-        openai_fallback = get_openai_client()
-        if openai_fallback:
-            try:
-                fallback_m = "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else "gpt-4o-mini"
-                response = await openai_fallback.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    stream=True
-                )
-                async for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        _emitted[0] = True
-                        yield chunk.choices[0].delta.content
-                return
-            except Exception as oe:
-                _raise_if_emitted(_emitted, oe)
-                logger.error(f"Claude streaming failover error: {oe}")
-
-        yield fallback_answer(prompt)
-
-    elif is_grok:
-        # xAI (Grok) Flow
-        client = get_xai_client()
-        if client:
-            try:
-                response_format = {"type": "json_object"} if response_json else None
-                log_file = log_prompt(provider="xai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=False)
-                resp = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    response_format=response_format
-                )
-                content = resp.choices[0].message.content or ""
-                if log_file:
-                    log_response(log_file, response_text=content)
-                _emitted[0] = True
-                yield content
-                return
-            except Exception as ge:
-                _raise_if_emitted(_emitted, ge)
-                logger.error(f"xAI (Grok) API generation error: {ge}. Failing over...")
-
-        # Failover to OpenAI if xAI unconfigured or failed
-        openai_fallback = get_openai_client()
-        if openai_fallback:
-            try:
-                fallback_m = "gpt-4o" if "mini" not in model_lower else "gpt-4o-mini"
-                response_format = {"type": "json_object"} if response_json else None
-                openai_resp = await openai_fallback.chat.completions.create(
-                    model=fallback_m,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.3,
-                    response_format=response_format
-                )
-                _emitted[0] = True
-                yield openai_resp.choices[0].message.content or ""
-                return
-            except Exception as oe:
-                _raise_if_emitted(_emitted, oe)
-                logger.error(f"Grok failover error: {oe}")
-
-        yield fallback_answer(prompt)
-        return
-
-    elif "gpt" in model_lower or "o3" in model_lower or "terra" in model_lower or "sol" in model_lower or "luna" in model_lower:
-        client = get_openai_client()
-        if not client:
-            yield fallback_answer(prompt)
-            return
+    plan = _attempt_plan(model, response_json, 0.3, streaming=True)
+    primary_error: Optional[BaseException] = None
+    emitted = False
+    for att in plan.attempts:
+        adapter = _runnable(att, primary_error)
+        if adapter is None:
+            continue
+        if att.primary:
+            log_prompt(provider=att.provider, model=att.model, system_prompt=system_prompt, user_prompt=prompt,
+                       response_json=response_json, temperature=att.temperature or 0.0, stream=att.stream)
+        req = _request(prompt, system_prompt, att)
         try:
-            response_format = {"type": "json_object"} if response_json else None
-            log_prompt(provider="openai", model=model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=True)
-            
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt}
-                ],
-                "stream": True
-            }
-            if response_format:
-                kwargs["response_format"] = response_format
-            if not model.lower().startswith("o"):
-                kwargs["temperature"] = 0.3
-                
-            response = await client.chat.completions.create(**kwargs)
-            async for chunk in response:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    _emitted[0] = True
-                    yield chunk.choices[0].delta.content
-        except Exception as e:
-            _raise_if_emitted(_emitted, e)
-            logger.error(f"OpenAI streaming error for model {model}: {e}")
-            if model != "gpt-4o-mini":
-                try:
-                    logger.info("Failing over to gpt-4o-mini...")
-                    response = await client.chat.completions.create(
-                        model="gpt-4o-mini",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=0.3,
-                        stream=True
-                    )
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            _emitted[0] = True
-                            yield chunk.choices[0].delta.content
-                    return
-                except Exception as fallback_e:
-                    _raise_if_emitted(_emitted, fallback_e)
-                    logger.error(f"OpenAI fallback error: {fallback_e}")
-            yield fallback_answer(prompt)
-    else:
-        # Gemini Flow with seamless Groq/OpenAI streaming failover
-        gemini_model = model if model else settings.GEMINI_MODEL
-        client = get_gemini_client()
-        if not client or is_gemini_disabled():
-            # Direct low-latency streaming failover when Gemini is unavailable or disabled
-            groq_fallback = get_groq_client()
-            if groq_fallback:
-                try:
-                    logger.info("Streaming via Groq (Gemini unavailable/disabled)...")
-                    response = await groq_fallback.chat.completions.create(
-                        model=settings.GROQ_MODEL or "openai/gpt-oss-120b",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=0.3,
-                        stream=True
-                    )
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            _emitted[0] = True
-                            yield chunk.choices[0].delta.content
-                    return
-                except Exception as ge:
-                    _raise_if_emitted(_emitted, ge)
-                    logger.error(f"Groq direct streaming failover error: {ge}")
-
-            openai_fallback = get_openai_client()
-            if openai_fallback:
-                try:
-                    logger.info("Streaming via OpenAI (Gemini unavailable/disabled)...")
-                    response = await openai_fallback.chat.completions.create(
-                        model="gpt-4o-mini",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=0.3,
-                        stream=True
-                    )
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            _emitted[0] = True
-                            yield chunk.choices[0].delta.content
-                    return
-                except Exception as oe:
-                    _raise_if_emitted(_emitted, oe)
-                    logger.error(f"OpenAI direct streaming failover error: {oe}")
-
-            yield fallback_answer(prompt)
+            if att.stream:
+                async for chunk in adapter.stream(req):
+                    emitted = True
+                    yield chunk
+            else:
+                resp = await adapter.generate(req)
+                emitted = True
+                yield resp.text
             return
+        except Exception as exc:
+            if emitted:
+                raise LLMStreamInterruptedError("LLM stream failed after visible output") from exc
+            if att.primary:
+                primary_error = exc
+            logger.error(f"[LLM] {att.provider} {att.model} stream failed ({type(exc).__name__}); trying next attempt")
 
-        try:
-            config = types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=0.3,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),  # Disables 5-7s thinking delay
-            )
-            if response_json:
-                config.response_mime_type = "application/json"
-            log_prompt(provider="gemini", model=gemini_model, system_prompt=system_prompt, user_prompt=prompt, response_json=response_json, temperature=0.3, stream=True)
-
-            response_stream = await client.aio.models.generate_content_stream(
-                model=gemini_model,
-                contents=prompt,
-                config=config
-            )
-            async for chunk in response_stream:
-                if chunk.text:
-                    _emitted[0] = True
-                    yield chunk.text
-        except Exception as e:
-            _raise_if_emitted(_emitted, e)
-            err_msg = str(e)
-            if any(k in err_msg for k in ["403", "PERMISSION_DENIED", "leaked", "API_KEY_INVALID"]):
-                disable_gemini()
-            logger.error(f"Gemini streaming error: {e}. Attempting failover to Groq/OpenAI...")
-
-            # 1. Fast Groq streaming failover
-            groq_fallback = get_groq_client()
-            if groq_fallback:
-                try:
-                    logger.info("Failing over to Groq for streaming...")
-                    response = await groq_fallback.chat.completions.create(
-                        model=settings.GROQ_MODEL or "openai/gpt-oss-120b",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=0.3,
-                        stream=True
-                    )
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            _emitted[0] = True
-                            yield chunk.choices[0].delta.content
-                    return
-                except Exception as ge:
-                    _raise_if_emitted(_emitted, ge)
-                    logger.error(f"Groq streaming failover error: {ge}")
-
-            # 2. OpenAI streaming failover
-            openai_fallback = get_openai_client()
-            if openai_fallback:
-                try:
-                    logger.info("Failing over to OpenAI for streaming...")
-                    response = await openai_fallback.chat.completions.create(
-                        model="gpt-4o-mini",
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": prompt}
-                        ],
-                        temperature=0.3,
-                        stream=True
-                    )
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            _emitted[0] = True
-                            yield chunk.choices[0].delta.content
-                    return
-                except Exception as oe:
-                    _raise_if_emitted(_emitted, oe)
-                    logger.error(f"OpenAI streaming failover error: {oe}")
-
-            yield fallback_answer(prompt)
+    yield fallback_answer(prompt)
 
 async def generate_resume_summaries(parsed_content: str) -> dict:
     import json

@@ -11,10 +11,11 @@ import logging
 import time
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from app.core.config import settings
 
+from app.cache.keys import K
 logger = logging.getLogger("roundmate.cache")
 
 
@@ -30,6 +31,11 @@ def cap_transcript(text: str, max_chars: Optional[int] = None) -> str:
     tail = text[-limit:]
     cut = tail.find(" ")
     return tail[cut + 1:] if 0 <= cut < 200 else tail
+
+def _glob_escape(value: str) -> str:
+    """Escape Valkey MATCH glob characters so a tenant id can only match itself."""
+    return "".join("\\" + c if c in "*?[]\\" else c for c in value)
+
 
 class _TTLLRUCache:
     """
@@ -67,6 +73,14 @@ class _TTLLRUCache:
         with self._lock:
             self._store.pop(key, None)
 
+    def delete_matching(self, match: Callable[[str], bool]) -> int:
+        """Delete every key for which match(key) is true."""
+        with self._lock:
+            doomed = [k for k in self._store if match(k)]
+            for k in doomed:
+                del self._store[k]
+            return len(doomed)
+
 
 # ---------------------------------------------------------------------------
 # Unified Cache Class (Maintains RedisCache interface for zero breakage)
@@ -98,7 +112,9 @@ class RedisCache:
                 logger.info("Connected to Valkey / Redis instance via REDIS_URL.")
                 return
             except Exception as e:
-                logger.warning(f"Valkey connection failed ({e}). Falling back to in-memory LRU cache.")
+                logger.warning(f"Valkey connection failed ({type(e).__name__}). Falling back to in-memory LRU cache.")
+                from app.core.reliability import dependencies
+                dependencies.mark_failure("valkey", e, op="connect")
                 self._client = None
                 self._redis_available = False
         logger.info("In-memory LRU cache active (local dev / test mode).")
@@ -116,18 +132,31 @@ class RedisCache:
     # ------------------------------------------------------------------
     # Internal read/write helpers (Valkey atomic or in-memory fallback)
     # ------------------------------------------------------------------
+    def _on_error(self, op: str, exc: BaseException) -> None:
+        """A Valkey call failed and the in-process fallback answered instead (LLD #61): report it once
+        per outage (state change), count every fallback, never log the key or value."""
+        from app.core.reliability import dependencies, _metric
+        dependencies.mark_failure("valkey", exc, op=op)
+        _metric("cache.valkey_fallback")
+
+    def _on_ok(self) -> None:
+        from app.core.reliability import dependencies
+        if dependencies.is_degraded("valkey"):
+            dependencies.mark_ok("valkey")
+
     async def _get(self, key: str) -> Optional[str]:
         val = None
         if self._redis_available and self._client:
             try:
                 val = await self._client.get(key)
+                self._on_ok()
                 if val is not None:
                     self._hits += 1
                 else:
                     self._misses += 1
                 return val
             except Exception as e:
-                logger.debug(f"Valkey _get error ({key}): {e}")
+                self._on_error("_get", e)
         val = self._local_cache.get(key)
         if val is not None:
             self._hits += 1
@@ -157,7 +186,7 @@ class RedisCache:
                     "hit_ratio_pct": round((hits / total) * 100, 2) if total else 0.0,
                 }
             except Exception as e:
-                logger.debug(f"Valkey stats error: {e}")
+                self._on_error("stats", e)
 
         total = self._hits + self._misses
         return {
@@ -174,7 +203,7 @@ class RedisCache:
                 await self._client.set(key, value, ex=ttl)
                 return
             except Exception as e:
-                logger.debug(f"Valkey _set error ({key}): {e}")
+                self._on_error("_set", e)
         self._local_cache.set(key, value, ttl_seconds=ttl)
 
     async def _set_nx(self, key: str, value: str, ttl: int = 86400) -> bool:
@@ -183,33 +212,64 @@ class RedisCache:
             try:
                 return bool(await self._client.set(key, value, ex=ttl, nx=True))
             except Exception as e:
-                logger.debug(f"Valkey _set_nx error ({key}): {e}")
+                self._on_error("_set_nx", e)
         if self._local_cache.get(key) is not None:
             return False
         self._local_cache.set(key, value, ttl_seconds=ttl)
         return True
 
     async def _incr_by(self, key: str, amount: int, ttl: int = 86400) -> int:
+        """Atomic INCRBY + EXPIRE (one MULTI/EXEC), so a counter can never be left without a TTL (LLD #46)."""
         if self._redis_available and self._client:
             try:
-                val = await self._client.incrby(key, amount)
-                await self._client.expire(key, ttl)
+                async with self._client.pipeline(transaction=True) as pipe:
+                    pipe.incrby(key, amount)
+                    pipe.expire(key, ttl)
+                    val, _ = await pipe.execute()
                 return int(val)
             except Exception as e:
-                logger.debug(f"Valkey _incr_by error ({key}): {e}")
+                self._on_error("_incr_by", e)
         current = self._local_cache.get(key)
         new_val = (int(current) if current is not None else 0) + int(amount)
         self._local_cache.set(key, str(new_val), ttl_seconds=ttl)
         return new_val
 
     async def _incr(self, key: str, ttl: int = 86400) -> int:
+        return await self._incr_by(key, 1, ttl=ttl)
+
+    async def incr_pair(self, key_a: str, key_b: str, ttl: int = 86400) -> tuple:
+        """Increment two counters in one transaction (question + generation version move together)."""
         if self._redis_available and self._client:
             try:
-                val = await self._client.incr(key)
-                await self._client.expire(key, ttl)
+                async with self._client.pipeline(transaction=True) as pipe:
+                    pipe.incr(key_a)
+                    pipe.expire(key_a, ttl)
+                    pipe.incr(key_b)
+                    pipe.expire(key_b, ttl)
+                    a, _, b, _ = await pipe.execute()
+                return int(a), int(b)
+            except Exception as e:
+                self._on_error("incr_pair", e)
+        with self._local_cache._lock:
+            out = []
+            for key in (key_a, key_b):
+                entry = self._local_cache._store.get(key)
+                cur = int(entry[0]) if entry and time.monotonic() <= entry[1] else 0
+                self._local_cache._store[key] = (str(cur + 1), time.monotonic() + ttl)
+                out.append(cur + 1)
+        return out[0], out[1]
+
+    async def incr_window(self, key: str, ttl: int) -> int:
+        """Fixed-window counter: INCR, and set the TTL only when the window starts (atomic)."""
+        if self._redis_available and self._client:
+            try:
+                async with self._client.pipeline(transaction=True) as pipe:
+                    pipe.incr(key)
+                    pipe.expire(key, ttl, nx=True)
+                    val, _ = await pipe.execute()
                 return int(val)
             except Exception as e:
-                logger.debug(f"Valkey _incr error ({key}): {e}")
+                self._on_error("incr_window", e)
         current = self._local_cache.get(key)
         new_val = (int(current) if current is not None else 0) + 1
         self._local_cache.set(key, str(new_val), ttl_seconds=ttl)
@@ -221,7 +281,7 @@ class RedisCache:
             try:
                 return await self._client.getdel(key)
             except Exception as e:
-                logger.debug(f"Valkey getdel error ({key}): {e}")
+                self._on_error("getdel", e)
         with self._local_cache._lock:
             entry = self._local_cache._store.pop(key, None)
         if entry is None:
@@ -235,14 +295,14 @@ class RedisCache:
                 await self._client.delete(key)
                 return
             except Exception as e:
-                logger.debug(f"Valkey _del error ({key}): {e}")
+                self._on_error("_del", e)
         self._local_cache.delete(key)
 
     # ------------------------------------------------------------------
     # Session state
     # ------------------------------------------------------------------
     async def get_session_state(self, session_id: str) -> Optional[Dict[str, Any]]:
-        raw = self._local_cache.get(f"session:{session_id}")
+        raw = self._local_cache.get(K.session_local_state(session_id))
         if raw is not None:
             return raw if isinstance(raw, dict) else json.loads(raw)
         return None
@@ -250,40 +310,40 @@ class RedisCache:
     async def set_session_state(
         self, session_id: str, state: Dict[str, Any], expire_seconds: int = 14400
     ):
-        self._local_cache.set(f"session:{session_id}", state, ttl_seconds=expire_seconds)
+        self._local_cache.set(K.session_local_state(session_id), state, ttl_seconds=expire_seconds)
 
     # ------------------------------------------------------------------
     # Transcript
     # ------------------------------------------------------------------
     async def get_transcript(self, session_id: str) -> Optional[str]:
-        return await self._get(f"transcript:{session_id}")
+        return await self._get(K.transcript(session_id))
 
     async def set_transcript(
         self, session_id: str, transcript: str, expire_seconds: int = 14400
     ):
-        await self._set(f"transcript:{session_id}", cap_transcript(transcript), expire_seconds)
+        await self._set(K.transcript(session_id), cap_transcript(transcript), expire_seconds)
 
     # ------------------------------------------------------------------
     # Prepared prompt
     # ------------------------------------------------------------------
     async def get_prepared_prompt(self, session_id: str) -> Optional[str]:
-        return await self.get_cached_item(f"prepared_prompt:{session_id}")
+        return await self.get_cached_item(K.prepared_prompt(session_id))
 
     async def set_prepared_prompt(
         self, session_id: str, prompt: str, expire_seconds: int = 14400
     ):
-        await self.set_cached_item(f"prepared_prompt:{session_id}", prompt, expire_seconds)
+        await self.set_cached_item(K.prepared_prompt(session_id), prompt, expire_seconds)
 
     # ------------------------------------------------------------------
     # Resume
     # ------------------------------------------------------------------
     async def get_resume(self, resume_id: str) -> Optional[str]:
-        return await self.get_cached_item(f"resume:{resume_id}")
+        return await self.get_cached_item(K.resume_text(resume_id))
 
     async def set_resume(
         self, resume_id: str, content: str, expire_seconds: int = 14400
     ):
-        await self.set_cached_item(f"resume:{resume_id}", content, expire_seconds)
+        await self.set_cached_item(K.resume_text(resume_id), content, expire_seconds)
 
     # ------------------------------------------------------------------
     # Generic key/value
@@ -303,7 +363,7 @@ class RedisCache:
     # Predictive Question & RAG Cache
     # ------------------------------------------------------------------
     async def get_predictive_cache(self, session_id: str) -> Optional[Dict[str, Any]]:
-        raw = self._local_cache.get(f"predictive:{session_id}")
+        raw = self._local_cache.get(K.prediction(session_id))
         if raw is not None:
             return raw if isinstance(raw, dict) else json.loads(raw)
         return None
@@ -311,7 +371,7 @@ class RedisCache:
     async def set_predictive_cache(
         self, session_id: str, data: Dict[str, Any], expire_seconds: int = 120
     ):
-        self._local_cache.set(f"predictive:{session_id}", data, ttl_seconds=expire_seconds)
+        self._local_cache.set(K.prediction(session_id), data, ttl_seconds=expire_seconds)
 
     # ------------------------------------------------------------------
     # Versioned & Tenant-Scoped Supporting Evidence Cache (LLD v1.3 Item 38)
@@ -325,7 +385,7 @@ class RedisCache:
         context_fingerprint: str,
         ttl_seconds: int = 300,
     ) -> None:
-        scoped_key = f"rm:tenant:{tenant_id}:evidence:{key}"
+        scoped_key = K.evidence(tenant_id, key)
         envelope = {
             "data": data,
             "source_version": source_version,
@@ -342,7 +402,7 @@ class RedisCache:
         expected_fingerprint: str,
     ) -> Optional[Any]:
         """Rejects stale or fingerprint-mismatched evidence."""
-        scoped_key = f"rm:tenant:{tenant_id}:evidence:{key}"
+        scoped_key = K.evidence(tenant_id, key)
         raw = await self._get(scoped_key)
         if not raw:
             return None
@@ -355,6 +415,53 @@ class RedisCache:
             return env.get("data")
         except Exception:
             return None
+
+    async def corpus_version(self, tenant_id: Optional[str], include_public: bool = False) -> str:
+        """Version stamp for a tenant's retrievable corpus (LLD #38): global epoch, the tenant's own
+        counter and, when shared chunks are searched too, the public counter. Any change to the chunks
+        bumps one of them, so evidence cached under an older stamp is never served."""
+        parts = [await self._get(K.corpus_epoch()) or "0", await self._get(K.corpus_version(tenant_id or "public")) or "0"]
+        if include_public and tenant_id:
+            parts.append(await self._get(K.corpus_version("public")) or "0")
+        return ":".join(str(p) for p in parts)
+
+    async def bump_corpus_version(self, tenant_id: Optional[str] = None) -> None:
+        """tenant_id None bumps the global epoch (every tenant's evidence cache becomes stale).
+        The bump alone makes old entries unreadable; they are also deleted right away, so deleted
+        chunks don't sit in the cache until their TTL runs out."""
+        key = K.corpus_version(tenant_id) if tenant_id else K.corpus_epoch()
+        await self._incr_by(key, 1, ttl=30 * 86400)
+        await self.purge_evidence(tenant_id)
+
+    async def purge_evidence(self, tenant_id: Optional[str] = None) -> int:
+        """Delete cached evidence for one tenant, or for everyone when tenant_id is None or "public"
+        (shared chunks can be in any tenant's evidence). Uses SCAN, never KEYS. Returns keys removed."""
+        if tenant_id and tenant_id != "public":
+            prefix = K.evidence(str(tenant_id), "")
+            pattern = K.evidence(_glob_escape(str(tenant_id)), "*")
+
+            def match(k: str) -> bool:
+                return k.startswith(prefix)
+        else:
+            pattern = K.evidence("*", "*")
+
+            def match(k: str) -> bool:
+                return k.startswith("rm:cache:") and ":evidence:" in k
+        removed = self._local_cache.delete_matching(match)
+        if self._redis_available and self._client:
+            try:
+                batch: List[str] = []
+                async for k in self._client.scan_iter(match=pattern, count=500):
+                    batch.append(k)
+                    if len(batch) >= 500:
+                        removed += int(await self._client.delete(*batch))
+                        batch = []
+                if batch:
+                    removed += int(await self._client.delete(*batch))
+                self._on_ok()
+            except Exception as e:
+                self._on_error("purge_evidence", e)
+        return removed
 
     # ------------------------------------------------------------------
     # Distributed Generation & Question Version Guard (LLD v1.3 Valkey)
@@ -523,8 +630,7 @@ class ValkeySessionCoordinator:
         q_key = ValkeyKeyFactory.question_version(session_id, question_id)
         g_key = ValkeyKeyFactory.generation_version(session_id, question_id)
         await ValkeySessionCoordinator._seed_from_db(session_id, question_id, q_key, g_key)
-        q_v = await redis_cache._incr(q_key, ttl=86400)
-        g_v = await redis_cache._incr(g_key, ttl=86400)
+        q_v, g_v = await redis_cache.incr_pair(q_key, g_key, ttl=86400)
         return (q_v, g_v)
 
     @staticmethod
@@ -585,16 +691,29 @@ class SessionFenceManager:
     LLD v1.3 Item 56: Lease/epoch fencing mechanism across multi-instance Render deploys.
     Prevents an old worker from committing writes after a new connection takes ownership.
     """
-    @staticmethod
-    async def acquire_epoch(session_id: str) -> int:
-        key = f"rm:session:{session_id}:fence_epoch"
-        return await redis_cache._incr(key, ttl=86400)
+    CHANNELS = {"default", "mic", "system", "desktop"}
 
     @staticmethod
-    async def validate_epoch(session_id: str, expected_epoch: int) -> bool:
-        key = f"rm:session:{session_id}:fence_epoch"
-        val = await redis_cache._get(key)
+    def _key(session_id: str, channel: str = "default") -> str:
+        from app.cache.keys import K
+        base = K.fence_epoch(session_id)
+        return base if channel in ("", "default") else f"{base}:{channel}"
+
+    @staticmethod
+    def channel_from(raw: Optional[str]) -> str:
+        c = (raw or "").strip().lower()
+        return c if c in SessionFenceManager.CHANNELS else "default"
+
+    @staticmethod
+    async def acquire_epoch(session_id: str, channel: str = "default") -> int:
+        """A new connection for (session, audio channel) takes ownership; older ones become stale.
+        Channels keep the web app's mic and system-audio sockets from fencing each other."""
+        return await redis_cache._incr(SessionFenceManager._key(session_id, channel), ttl=86400)
+
+    @staticmethod
+    async def validate_epoch(session_id: str, expected_epoch: int, channel: str = "default") -> bool:
+        val = await redis_cache._get(SessionFenceManager._key(session_id, channel))
         if val is None:
-            return True
+            return True  # cache lost: no newer owner is known, keep going
         return int(val) == expected_epoch
 

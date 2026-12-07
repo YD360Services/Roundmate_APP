@@ -12,24 +12,44 @@ except ImportError:  # pragma: no cover
     pyjwt = None  # type: ignore[assignment]
 
 try:
-    from passlib.context import CryptContext
-    pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-except Exception:
-    pwd_context = None
+    import bcrypt as _bcrypt  # pinned in requirements.txt
+except Exception:  # pragma: no cover
+    _bcrypt = None  # type: ignore[assignment]
 
 from app.core.config import settings
 
+# bcrypt only reads the first 72 bytes; longer passwords are refused instead of silently truncated.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+BCRYPT_ROUNDS = 12
+
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    if pwd_context:
-        return pwd_context.verify(plain_password, hashed_password)
-    return hmac.compare_digest(plain_password, hashed_password)
+    """True only for a bcrypt hash that matches. Fails closed: placeholders (e.g. "firebase_authenticated"),
+    legacy unsalted/plaintext values, malformed hashes, over-long passwords and a missing bcrypt all
+    return False. There is no plaintext or unsalted fallback."""
+    if _bcrypt is None or not plain_password or not hashed_password:
+        return False
+    if not hashed_password.startswith(("$2a$", "$2b$", "$2y$")):
+        return False
+    pw = plain_password.encode("utf-8")
+    if len(pw) > BCRYPT_MAX_PASSWORD_BYTES:
+        return False
+    try:
+        return bool(_bcrypt.checkpw(pw, hashed_password.encode("ascii")))
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return False
 
 
 def get_password_hash(password: str) -> str:
-    if pwd_context:
-        return pwd_context.hash(password)
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    """Salted bcrypt hash. Raises instead of ever storing a weak hash."""
+    if _bcrypt is None:
+        raise RuntimeError("bcrypt is not installed; refusing to store a password hash.")
+    pw = (password or "").encode("utf-8")
+    if not pw:
+        raise ValueError("Password must not be empty.")
+    if len(pw) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise ValueError(f"Password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes.")
+    return str(_bcrypt.hashpw(pw, _bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii"))
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -46,6 +66,10 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
     tenant_id: Optional[str] = None,
 ) -> str:
+    """Issue a signed JWT accepted by the auth dependency (deps.get_current_user_optional) and the WS
+    handshake. The web and desktop apps sign in with opaque session tokens instead, so the app itself
+    never calls this; it is the one issuer for service/admin tooling and the auth tests, kept next to
+    decode_token_claims so issuing and checking can't drift apart."""
     if not settings.JWT_SECRET:
         raise RuntimeError("JWT_SECRET is not configured.")
     now = datetime.now(timezone.utc)

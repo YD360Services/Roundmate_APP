@@ -151,8 +151,9 @@ async def google_auth(
             # Commit handled by the async session dependency or save manually
             await db.commit()
     
-    user_key = f"active_login:{str(user.id)}"
-    device_key = f"active_login_device:{str(user.id)}"
+    from app.cache.keys import K
+    user_key = K.active_login(user.id)
+    device_key = K.active_device(user.id)
     
     if payload.login_token:
         # Explicit login: assign new token and overwrite active session
@@ -215,8 +216,8 @@ async def check_existing_session(
     
     existing_token = user.active_session_token
     if not existing_token:
-        user_key = f"active_login:{str(user.id)}"
-        existing_token = await redis_cache.get_cached_item(user_key)
+        from app.cache.keys import K
+        existing_token = await redis_cache.get_cached_item(K.active_login(user.id))
     
     if not existing_token:
         return {
@@ -249,8 +250,9 @@ async def _clear_active_session(user, db: AsyncSession) -> None:
     user.active_session_token = None
     user.active_session_expires_at = None
     await db.commit()
-    await redis_cache.delete_cached_item(f"active_login:{str(user.id)}")
-    await redis_cache.delete_cached_item(f"active_login_device:{str(user.id)}")
+    from app.cache.keys import K
+    for _k in [K.active_login(user.id), K.active_device(user.id), *K.legacy_user_keys(user.id)]:
+        await redis_cache.delete_cached_item(_k)
 
 
 async def _find_user_by_identifiers(user_repo: UserRepository, user_id=None, firebase_uid=None, email=None):

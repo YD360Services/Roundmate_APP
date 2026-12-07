@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from typing import Optional, Dict, Any, List, Tuple
 import asyncio
 import json
+import re
 import websockets
 import logging
 import uuid
@@ -28,8 +29,53 @@ _generation_versions: dict = {}
 _outbound_queues: dict = {}  # session_id -> asyncio.Queue for single-writer serialization
 _session_sequences: dict = {} # session_id -> int for strictly increasing packet sequence
 _last_run_time: dict = {}
+# session_id -> the provisional answer started from a predicted question (LLD #26/#27)
+_provisional: Dict[str, Dict[str, Any]] = {}
+# LLD #45: a rejected provisional answer is marked "superseded" by the final answer that replaced it.
+# Keyed by that final answer id -> (provisional generation id, session id); applied by the final's
+# own "started" write, so the row it points at already exists (superseded_by_id is a foreign key).
+_pending_supersede: Dict[str, Tuple[str, str]] = {}
 # Per-session last transcript timestamp for pause duration detection
 _last_transcript_time: dict = {}
+
+async def _close_slow_client(client_ws, session_id: str) -> None:
+    try:
+        await asyncio.wait_for(client_ws.close(code=1013, reason="Client too slow; reconnect"), timeout=2.0)
+    except Exception:
+        pass
+
+
+async def _release_session_state(session_id: str) -> None:
+    """Free the per-session in-process state once this worker has no socket left for the session
+    (LLD #18: these maps used to grow for the life of the process). The outbound sequence is kept in
+    Valkey for a day so a reconnect continues above it: clients drop frames at or below their last one."""
+    if session_id in _outbound_queues:
+        return  # another socket for this session is still open on this worker
+    seq = _session_sequences.pop(session_id, 0)
+    if seq:
+        from app.cache.keys import K
+        await redis_cache._set(K.session_seq(session_id), str(seq), ttl=86400)
+    for task_map in (_active_analysis_tasks, _active_generation_tasks):
+        task = task_map.pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+    prov = _provisional.pop(session_id, None)
+    if prov:
+        if prov.get("task") is not None and not prov["task"].done():
+            prov["task"].cancel()
+        asyncio.create_task(_mark_generation_disposition(prov["generation_id"], "discarded"))
+    for final_id in [k for k, (_, sid) in _pending_supersede.items() if sid == session_id]:
+        _pending_supersede.pop(final_id, None)
+    for m in (_generation_versions, _last_run_time, _last_transcript_time):
+        m.pop(session_id, None)
+
+
+async def _restore_session_sequence(session_id: str) -> None:
+    from app.cache.keys import K
+    raw = await redis_cache._get(K.session_seq(session_id))
+    if raw and raw.isdigit() and _session_sequences.get(session_id, 0) < int(raw):
+        _session_sequences[session_id] = int(raw)
+
 
 def _get_next_seq(session_id: str) -> int:
     current = _session_sequences.get(session_id, 0) + 1
@@ -51,10 +97,17 @@ class PriorityOutboundQueue:
     - Coalesces/drops replaceable interim events when queue depth exceeds 75%.
     - Strictly preserves answer chunks, completion, cancellation, and control events.
     """
+    # Slow-client policy (LLD #18): a critical frame that can't be queued within this time, or a single
+    # socket write that takes longer than WS_WRITE_DEADLINE_S, means the client can't keep up. Silently
+    # dropping an answer chunk would leave it showing a wrong answer, so the socket is closed with 1013
+    # instead and the client reconnects and resyncs.
+    CRITICAL_ENQUEUE_TIMEOUT_S = 2.0
+
     def __init__(self, maxsize: int = 150):
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
         self._maxsize = maxsize
         self.dropped_interim_count = 0
+        self.slow_client = asyncio.Event()
 
     @property
     def qsize(self) -> int:
@@ -75,12 +128,17 @@ class PriorityOutboundQueue:
                 self.dropped_interim_count += 1
                 return False
 
-        # Critical events: preserve strictly (wait up to 2s for slow-client drain)
+        # Critical events: never dropped silently. If the client can't drain in time it is cut off.
+        if self.slow_client.is_set():
+            return False
         try:
-            await asyncio.wait_for(self._queue.put(payload), timeout=2.0)
+            await asyncio.wait_for(self._queue.put(payload), timeout=self.CRITICAL_ENQUEUE_TIMEOUT_S)
             return True
         except asyncio.TimeoutError:
-            logger.error(f"[WS:Backpressure] Critical frame timeout for {payload.get('session_id')}: {evt_name}")
+            from app.core.telemetry import metrics_registry
+            metrics_registry.incr("ws.slow_client_disconnects")
+            logger.error(f"[WS:Backpressure] slow client, closing session_id={payload.get('session_id')} event={evt_name}")
+            self.slow_client.set()
             return False
 
     async def get(self):
@@ -153,6 +211,48 @@ async def _send_ws_event(client_ws: Optional[WebSocket], session_id: str, payloa
     """Convenience wrapper forwarding (client_ws, session_id, payload) to send_ws_event."""
     await send_ws_event(session_id, payload, client_ws=client_ws)
 
+async def _build_generation_inputs(session_id: str, question: str, model: Optional[str]) -> Dict[str, Any]:
+    """Everything the model will be given for one answer, plus its fingerprint (LLD #39). The fingerprint
+    covers the input (question), the context and the policy (system prompt + model), so equal
+    fingerprints mean an earlier provisional answer was produced from exactly the same inputs (#27)."""
+    import hashlib as _hashlib
+    from app.db.database import SessionLocal
+    from app.db.repositories import SessionRepository
+    from app.services.context_service import build_session_context
+    from app.services.prompt_builder import (
+        build_system_prompt, build_context_message, resolve_mode, session_type_from_name,
+    )
+    async with SessionLocal() as db_session:
+        sid = uuid.UUID(session_id) if len(session_id) == 36 else None
+        sess_obj = await SessionRepository(db_session).get_by_id(sid) if sid else None
+        ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session, session=sess_obj)
+    mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
+    sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False)
+    context_prompt = build_context_message(
+        question=ctx_dict.get("resolved_question") or question,
+        role_info=ctx_dict.get("role_info", ""),
+        jd_context=ctx_dict.get("jd_context", ""),
+        resume_context=ctx_dict.get("resume_context", ""),
+        knowledge_context=ctx_dict.get("knowledge_context", ""),
+        history=ctx_dict.get("previous_context", ""),
+        transcript="",
+    )
+    resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
+    return {
+        "sys_prompt": sys_prompt,
+        "context_prompt": context_prompt,
+        "model": resolved_model,
+        "allow_first_person_claims": bool((ctx_dict.get("answerability") or {}).get("allow_first_person_claims", True)),
+        "user_id": str(sess_obj.user_id) if sess_obj is not None and getattr(sess_obj, "user_id", None) else None,
+        "prompt_chars": len(sys_prompt) + len(context_prompt),
+        "intent": (ctx_dict.get("question_classification") or {}).get("primary_label"),
+        "resolution": ctx_dict.get("pronoun_resolution"),
+        "fingerprint": _hashlib.sha256(
+            "\x1f".join([resolved_model, sys_prompt, context_prompt]).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
 async def stream_answer_over_websocket(
     session_id: str,
     question: str,
@@ -163,9 +263,13 @@ async def stream_answer_over_websocket(
     source_type: str = "transcript",
     answer_id: Optional[str] = None,
     question_id: Optional[str] = None,
-    is_provisional: bool = False
+    is_provisional: bool = False,
+    record: Optional[Dict[str, Any]] = None,
+    inputs: Optional[Dict[str, Any]] = None,
 ):
     """
+    `record` (provisional answers, LLD #26/#27) is filled with the fingerprint, status and final text so
+    the answer can later be promoted; `inputs` lets a caller pass prompts it already built.
     Streams answer tokens directly over the persistent WebSocket connection
     governed by LLD v1.3 envelope, provisional/final event transitions, and Valkey distributed state.
     """
@@ -195,6 +299,9 @@ async def stream_answer_over_websocket(
                             context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
                             validation_status=validation_status,
                         )
+                    replaced = _pending_supersede.pop(answer_id, None) if not is_provisional else None
+                    if replaced:
+                        await _mark_generation_disposition(replaced[0], "superseded", superseded_by=answer_id)
                 except Exception as gen_err:
                     logger.debug(f"[WS] answer_generations write skipped ({type(gen_err).__name__})")
         asyncio.create_task(_write())
@@ -245,50 +352,17 @@ async def stream_answer_over_websocket(
     seq = 0
     answer_chars = 0
     truncated = False
-    max_chars = int(settings.WS_MAX_ANSWER_CHARS)
+    max_chars = settings.WS_MAX_ANSWER_CHARS
 
     try:
-        from app.db.database import SessionLocal
-        from app.db.repositories import SessionRepository
-        from app.services.context_service import build_session_context
-        from app.services.prompt_builder import (
-            build_system_prompt,
-            build_context_message,
-            resolve_mode,
-            session_type_from_name,
-        )
         from app.services.ai_service import stream_llm_with_failover
-
-        async with SessionLocal() as db_session:
-            sid = uuid.UUID(session_id) if len(session_id) == 36 else None
-            sess_obj = await SessionRepository(db_session).get_by_id(sid) if sid else None
-            ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session, session=sess_obj)
-            mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
-            sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False)
-            context_prompt = build_context_message(
-                question=ctx_dict.get("resolved_question") or question,
-                role_info=ctx_dict.get("role_info", ""),
-                jd_context=ctx_dict.get("jd_context", ""),
-                resume_context=ctx_dict.get("resume_context", ""),
-                knowledge_context=ctx_dict.get("knowledge_context", ""),
-                history=ctx_dict.get("previous_context", ""),
-                transcript="",
-            )
-            resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
-            gen_meta["model"] = resolved_model
-            gen_meta["allow_first_person_claims"] = bool(
-                (ctx_dict.get("answerability") or {}).get("allow_first_person_claims", True)
-            )
-            gen_meta["user_id"] = str(sess_obj.user_id) if sess_obj is not None and getattr(sess_obj, "user_id", None) else None
-            gen_meta["prompt_chars"] = len(sys_prompt) + len(context_prompt)
-            gen_meta["intent"] = (ctx_dict.get("question_classification") or {}).get("primary_label")
-            gen_meta["resolution"] = ctx_dict.get("pronoun_resolution")
-            # Context fingerprint (LLD #39): exact identity of what the model was given. Promotion of a
-            # provisional answer to final is only allowed when this matches exactly.
-            import hashlib as _hashlib
-            gen_meta["fingerprint"] = _hashlib.sha256(
-                "".join([resolved_model, sys_prompt, context_prompt]).encode("utf-8")
-            ).hexdigest()
+        built = inputs or await _build_generation_inputs(session_id, question, model)
+        sys_prompt, context_prompt, resolved_model = built["sys_prompt"], built["context_prompt"], built["model"]
+        for _k in ("model", "allow_first_person_claims", "user_id", "prompt_chars", "intent", "resolution", "fingerprint"):
+            gen_meta[_k] = built.get(_k)
+        if record is not None:
+            record["fingerprint"] = gen_meta["fingerprint"]
+            record["model"] = resolved_model
 
         _record_gen("started")
         # Emit started event (provisional vs final)
@@ -328,6 +402,8 @@ async def stream_answer_over_websocket(
                         "payload": {"reason": "superseded"}
                     }, client_ws=client_ws)
                 _record_gen("superseded")
+                if record is not None:
+                    record["status"] = "superseded"
                 return
 
             if not chunk:
@@ -369,19 +445,27 @@ async def stream_answer_over_websocket(
             raise LLMStreamInterruptedError("empty model output")
         # LLD #14/#15: deterministic first-person claim guard on the live path (same check as REST).
         from app.services.response_validator import ResponseValidator
-        claim = ResponseValidator.check_unsupported_first_person_claims(
-            full_answer, bool(gen_meta.get("allow_first_person_claims", True))
+        checks = ResponseValidator.validate_completed_answer(
+            question or "", full_answer, bool(gen_meta.get("allow_first_person_claims", True))
         )
+        claim, relevance = checks["claim"], checks["relevance"]
         validation = {
             "first_person_claims_ok": bool(claim["valid"]),
             "flagged_count": len(claim["flagged_phrases"]),
+            "relevant": bool(relevance["relevant"]),
+            "relevance_judged": bool(relevance["judged"]),
             "truncated": truncated,
         }
+        from app.core.telemetry import metrics_registry
         if not claim["valid"]:
-            from app.core.telemetry import metrics_registry
             metrics_registry.incr("answers.claim_guard_flagged")
-        _record_gen("completed", full_answer, "passed" if claim["valid"] else "flagged")
+        if not relevance["relevant"]:
+            metrics_registry.incr("answers.relevance_flagged")
+        _record_gen("completed", full_answer, checks["status"])
         _record_usage(int(duration_ms), full_answer)
+        if record is not None:
+            record.update(status="completed", full_answer=full_answer, validation=validation,
+                          duration_ms=duration_ms, question_version=active_q_v)
 
         if is_provisional:
             await send_ws_event(session_id, {
@@ -419,62 +503,22 @@ async def stream_answer_over_websocket(
                 }
             }, client_ws=client_ws)
 
-        # Decoupled persistence: save finalized QA exchange to PostgreSQL WITH DISTRIBUTED ATOMIC VERSION GUARD
+        # Decoupled persistence of the finalized Q/A, guarded by the distributed generation version.
         if full_answer and not is_provisional:
-            async def _persist_qa(target_version: int, target_prediction_id: str, target_answer_id: str):
-                try:
-                    # ATOMIC CHECK 1: Ensure Valkey generation version is STILL current across all workers
-                    _, active_redis_v = await ValkeySessionCoordinator.get_state(session_id)
-                    if (active_redis_v > 0 and active_redis_v != target_version) or _generation_versions.get(session_id, 0) != target_version:
-                        logger.info(f"[WS:Persist] Multi-worker atomic guard rejected stale QA persist v{target_version} (valkey_active={active_redis_v})")
-                        return
-
-                    from app.db.database import SessionLocal
-                    from app.db.repositories import QARepository
-                    async with SessionLocal() as db:
-                        # ATOMIC CHECK 2: Re-verify right before committing transaction
-                        _, active_redis_v2 = await ValkeySessionCoordinator.get_state(session_id)
-                        if (active_redis_v2 > 0 and active_redis_v2 != target_version) or _generation_versions.get(session_id, 0) != target_version:
-                            logger.info(f"[WS:Persist] Multi-worker race detected! Discarding commit for superseded v{target_version}")
-                            return
-
-                        qa_repo = QARepository(db)
-                        await qa_repo.create(
-                            session_id=uuid.UUID(session_id) if len(session_id) == 36 else uuid.uuid4(),
-                            question=question,
-                            answer=full_answer,
-                            source_type=source_type
-                        )
-                        # conversation_turns (LLD #12/#29): one durable row per finalized Q/A turn.
-                        from sqlalchemy import func, select
-                        from app.db.models import ConversationTurn
-                        n_turns = (await db.execute(
-                            select(func.count(ConversationTurn.id)).where(ConversationTurn.session_id == session_id)
-                        )).scalar() or 0
-                        db.add(ConversationTurn(
-                            session_id=session_id,
-                            tenant_id=gen_meta.get("user_id"),
-                            turn_index=int(n_turns) + 1,
-                            question_id=question_id,
-                            final_question=question,
-                            final_answer=full_answer,
-                            generation_id=target_answer_id,
-                            intent=(str(gen_meta["intent"])[:100] if gen_meta.get("intent") else None),
-                            latency_ms=int(duration_ms),
-                            resolution_json=json.dumps(gen_meta["resolution"]) if gen_meta.get("resolution") else None,
-                        ))
-                        await db.commit()
-                        logger.info(f"[WS:Persist] Atomically committed QA exchange for answer {target_answer_id} v{target_version}")
-                except Exception as p_err:
-                    logger.warning(f"Error persisting QA to DB: {p_err}")
-
-            asyncio.create_task(_persist_qa(version, prediction_id, answer_id))
+            asyncio.create_task(_persist_final_turn(
+                session_id, question, full_answer, source_type, question_id, answer_id, version,
+                gen_meta, int(duration_ms),
+            ))
 
     except asyncio.CancelledError:
         _record_gen("cancelled")
+        if record is not None:
+            record["status"] = "cancelled"
         logger.info(f"[WS] Generation task {prediction_id} v{version} cancelled successfully.")
     except Exception as e:
         _record_gen("failed")
+        if record is not None:
+            record["status"] = "failed"
         # No QA row on failure (QA persistence only runs after a completed final stream); the
         # answer_generations row records status=failed.
         # The client gets a structured, content-free error; internal exception text stays in server logs.
@@ -503,6 +547,53 @@ async def stream_answer_over_websocket(
             }, client_ws=client_ws)
         except Exception:
             pass
+
+
+async def _persist_final_turn(session_id: str, question: str, full_answer: str, source_type: str,
+                              question_id: str, answer_id: str, target_version: int,
+                              gen_meta: Dict[str, Any], duration_ms: int) -> None:
+    """Save a finalized Q/A exchange (question_answers + conversation_turns) unless a newer generation
+    version has superseded it on any worker (checked before and inside the transaction)."""
+    try:
+        _, active_redis_v = await ValkeySessionCoordinator.get_state(session_id)
+        if (active_redis_v > 0 and active_redis_v != target_version) or _generation_versions.get(session_id, 0) != target_version:
+            logger.info(f"[WS:Persist] Multi-worker atomic guard rejected stale QA persist v{target_version} (valkey_active={active_redis_v})")
+            return
+        from app.db.database import SessionLocal
+        from app.db.repositories import QARepository
+        async with SessionLocal() as db:
+            _, active_redis_v2 = await ValkeySessionCoordinator.get_state(session_id)
+            if (active_redis_v2 > 0 and active_redis_v2 != target_version) or _generation_versions.get(session_id, 0) != target_version:
+                logger.info(f"[WS:Persist] Multi-worker race detected! Discarding commit for superseded v{target_version}")
+                return
+            await QARepository(db).create(
+                session_id=uuid.UUID(session_id) if len(session_id) == 36 else uuid.uuid4(),
+                question=question,
+                answer=full_answer,
+                source_type=source_type,
+            )
+            # conversation_turns (LLD #12/#29): one durable row per finalized Q/A turn.
+            from sqlalchemy import func, select
+            from app.db.models import ConversationTurn
+            n_turns = (await db.execute(
+                select(func.count(ConversationTurn.id)).where(ConversationTurn.session_id == session_id)
+            )).scalar() or 0
+            db.add(ConversationTurn(
+                session_id=session_id,
+                tenant_id=gen_meta.get("user_id"),
+                turn_index=n_turns + 1,
+                question_id=question_id,
+                final_question=question,
+                final_answer=full_answer,
+                generation_id=answer_id,
+                intent=(str(gen_meta["intent"])[:100] if gen_meta.get("intent") else None),
+                latency_ms=duration_ms,
+                resolution_json=json.dumps(gen_meta["resolution"]) if gen_meta.get("resolution") else None,
+            ))
+            await db.commit()
+            logger.info(f"[WS:Persist] Atomically committed QA exchange for answer {answer_id} v{target_version}")
+    except Exception as p_err:
+        logger.warning(f"Error persisting QA to DB ({type(p_err).__name__})")
 
 
 async def run_background_pipeline(session_id: str, transcript_text: str, client_ws: WebSocket, pause_duration: float = 0.0):
@@ -822,8 +913,232 @@ async def _mark_prediction_promoted(session_id: str, prediction_id: Optional[str
         logger.debug(f"[WS] prediction promotion skipped ({type(e).__name__})")
 
 
+# ── Provisional answers: predict → speculate → promote or discard (LLD #24/#26/#27) ─────────────────
+
+def _norm_question(text: Optional[str]) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _final_in_flight(session_id: str) -> bool:
+    task = _active_generation_tasks.get(session_id)
+    return task is not None and not task.done()
+
+
+async def _cancel_provisional(session_id: str, reason: str, client_ws: Optional[WebSocket] = None,
+                              replaced_by: Optional[str] = None) -> None:
+    """Stop the session's provisional answer (provider stream and retrieval are cancelled with the task)
+    and tell the client to discard it. Its answer_generations row ends as "superseded" (linked to the final
+    answer `replaced_by`) or "discarded" (LLD #45), so used and wasted provisional answers can be counted."""
+    rec = _provisional.pop(session_id, None)
+    if not rec:
+        return
+    task = rec.get("task")
+    if task is not None and not task.done():
+        task.cancel()
+    from app.core.telemetry import metrics_registry
+    metrics_registry.incr("prediction.provisional_cancelled")
+    if replaced_by:
+        _pending_supersede[replaced_by] = (rec["generation_id"], session_id)
+        metrics_registry.incr("prediction.provisional_superseded")
+    else:
+        asyncio.create_task(_mark_generation_disposition(rec["generation_id"], "discarded"))
+        metrics_registry.incr("prediction.provisional_discarded")
+    try:
+        await send_ws_event(session_id, {
+            "protocol_version": 1, "event": "answer.provisional.cancelled", "session_id": session_id,
+            "prediction_id": rec["prediction_id"], "generation_id": rec["generation_id"],
+            "generation_version": rec["version"], "payload": {"reason": reason},
+        }, client_ws=client_ws)
+    except Exception:
+        pass
+
+
+async def maybe_start_provisional(client_ws: WebSocket, session_id: str, prediction_id: str, pred: dict) -> bool:
+    """#24/#26: a confident prediction starts a provisional answer (retrieval + generation) so the final
+    answer can be ready sooner. Never while a final answer is streaming; a newer prediction replaces an
+    older provisional (cancelled), debounced so a stream of interim words doesn't thrash the provider."""
+    if not settings.PROVISIONAL_ANSWERS_ENABLED:
+        return False
+    if float(pred.get("confidence") or 0.0) < float(settings.PROVISIONAL_MIN_CONFIDENCE):
+        return False
+    if _final_in_flight(session_id):
+        return False
+    now = time.monotonic()
+    prev = _provisional.get(session_id)
+    if prev and prev.get("promoting"):
+        return False
+    if prev:
+        if _norm_question(prev["question"]) == _norm_question(pred.get("question")):
+            return False  # already speculating on this question
+        if now - prev["started_at"] < float(settings.PROVISIONAL_DEBOUNCE_S):
+            return False
+        await _cancel_provisional(session_id, "superseded_by_new_prediction", client_ws)
+    _, version = await ValkeySessionCoordinator.get_state(session_id, question_id="default")
+    _generation_versions.setdefault(session_id, version)
+    if _generation_versions[session_id] != version:
+        return False
+    rec: Dict[str, Any] = {
+        "prediction_id": prediction_id, "question": pred.get("question") or "", "version": version,
+        "generation_id": str(uuid.uuid4()), "started_at": now, "status": "running",
+    }
+    rec["task"] = asyncio.create_task(stream_answer_over_websocket(
+        session_id=session_id, question=rec["question"], model=None, client_ws=client_ws,
+        prediction_id=prediction_id, version=version, answer_id=rec["generation_id"],
+        question_id="default", is_provisional=True, record=rec,
+    ))
+    _provisional[session_id] = rec
+    from app.core.telemetry import metrics_registry
+    metrics_registry.incr("prediction.provisional_started")
+    return True
+
+
+async def try_promote_provisional(client_ws: WebSocket, session_id: str, question: str, model: Optional[str],
+                                  prediction_id: Optional[str], question_id: str, answer_id: str,
+                                  source_type: str) -> bool:
+    """#27: the final question arrived. Promote the provisional answer only if its input, context and
+    policy fingerprints match exactly (same question, same context, same prompt/model). Otherwise discard
+    it and let the caller run a fresh final generation. Returns True if promoted."""
+    from app.core.telemetry import metrics_registry
+    rec = _provisional.get(session_id)
+    if not rec:
+        return False
+    reason = None
+    if prediction_id and prediction_id != rec["prediction_id"] and _norm_question(question) != _norm_question(rec["question"]):
+        reason = "different_question"
+    elif _norm_question(question) != _norm_question(rec["question"]):
+        reason = "input_changed"
+    if reason is None and rec["status"] == "running":
+        try:
+            await asyncio.wait_for(asyncio.shield(rec["task"]), timeout=float(settings.PROVISIONAL_PROMOTION_WAIT_S))
+        except Exception:
+            reason = "not_ready"
+    if reason is None and rec.get("status") != "completed":
+        reason = f"provisional_{rec.get('status')}"
+    built: Optional[Dict[str, Any]] = None
+    if reason is None:
+        try:
+            built = await _build_generation_inputs(session_id, question, model or rec.get("model"))
+        except Exception:
+            reason = "context_unavailable"
+    if reason is None and built is not None and built["fingerprint"] != rec.get("fingerprint"):
+        reason = "fingerprint_mismatch"
+    if reason is not None:
+        metrics_registry.incr("prediction.rejected")
+        await _cancel_provisional(session_id, reason, client_ws, replaced_by=answer_id)  # a fresh final follows
+        return False
+
+    assert built is not None
+    _provisional.pop(session_id, None)
+    _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=question_id)
+    _generation_versions[session_id] = curr_ver
+    asyncio.create_task(_record_question_event(session_id, question_id, curr_ver, question, "finalized"))
+    asyncio.create_task(_mark_prediction_promoted(session_id, rec["prediction_id"], question_id))
+    gen_id, full = rec["generation_id"], rec["full_answer"]
+    base = {"protocol_version": 1, "session_id": session_id, "question_id": question_id,
+            "question_version": curr_ver, "prediction_id": rec["prediction_id"], "generation_id": gen_id,
+            "answer_id": gen_id, "generation_version": curr_ver}
+    await send_ws_event(session_id, {**base, "event": "answer.final.started", "model": rec.get("model"),
+                                     "payload": {"model": rec.get("model"), "is_provisional": False,
+                                                 "source_type": source_type, "promoted": True}}, client_ws=client_ws)
+    await send_ws_event(session_id, {**base, "event": "answer.final.delta",
+                                     "payload": {"delta_index": 1, "delta_text": full, "accumulated_length": len(full),
+                                                 "is_speculative": False}}, client_ws=client_ws)
+    await send_ws_event(session_id, {**base, "event": "answer.final.completed",
+                                     "payload": {"full_text": full, "tokens": max(1, len(full) // 4),
+                                                 "duration_ms": rec.get("duration_ms"), "model_resolved": rec.get("model"),
+                                                 "validation": rec.get("validation"), "promoted": True,
+                                                 "promoted_from_generation_id": gen_id}}, client_ws=client_ws)
+    asyncio.create_task(_mark_generation_promoted(gen_id, curr_ver))
+    asyncio.create_task(_persist_final_turn(session_id, question, full, source_type, question_id, gen_id,
+                                            curr_ver, built, int(rec.get("duration_ms") or 0)))
+    metrics_registry.incr("prediction.promoted")
+    return True
+
+
+async def _start_final_answer(client_ws: WebSocket, session_id: str, req: Dict[str, Any]) -> None:
+    """Fresh final generation for an answer.request: bump the question version, start streaming, ack."""
+    q_id = req["question_id"]
+    _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
+    asyncio.create_task(_record_question_event(session_id, q_id, curr_ver, req["question"], "finalized"))
+    asyncio.create_task(_mark_prediction_promoted(session_id, req.get("echoed_prediction_id"), q_id))
+    _generation_versions[session_id] = curr_ver
+    gen_task = asyncio.create_task(stream_answer_over_websocket(
+        session_id=session_id, question=req["question"], model=req["model"], client_ws=client_ws,
+        prediction_id=req["prediction_id"], version=curr_ver, source_type=req["source_type"],
+        answer_id=req["answer_id"], question_id=q_id,
+    ))
+    current = asyncio.current_task()
+    prev = _active_generation_tasks.get(session_id)
+    if prev is not None and prev is not current and not prev.done():
+        prev.cancel()
+    _active_generation_tasks[session_id] = gen_task
+    await _send_ws_event(client_ws, session_id, {
+        "protocol_version": 1, "event_id": str(uuid.uuid4()), "event": "ack", "reply_to": "answer.request",
+        "status": "started", "answer_id": req["answer_id"], "prediction_id": req["prediction_id"],
+        "generation_version": curr_ver,
+    })
+    if prev is current:
+        await gen_task  # keep this wrapper task "in flight" until the answer finishes
+
+
+async def _promote_or_start_final(client_ws: WebSocket, session_id: str, req: Dict[str, Any]) -> None:
+    try:
+        if await try_promote_provisional(client_ws, session_id, req["question"], req["model"],
+                                         req.get("echoed_prediction_id"), req["question_id"], req["answer_id"],
+                                         req["source_type"]):
+            await _send_ws_event(client_ws, session_id, {
+                "protocol_version": 1, "event_id": str(uuid.uuid4()), "event": "ack", "reply_to": "answer.request",
+                "status": "promoted", "prediction_id": req["prediction_id"],
+                "generation_version": _generation_versions.get(session_id),
+            })
+            return
+        await _start_final_answer(client_ws, session_id, req)
+    except asyncio.CancelledError:
+        await _cancel_provisional(session_id, "cancelled", client_ws)
+        raise
+
+
+async def _mark_generation_disposition(generation_id: str, status: str, superseded_by: Optional[str] = None) -> None:
+    """Final outcome of a provisional answer (LLD #45): "discarded", or "superseded" by a final answer."""
+    try:
+        from sqlalchemy import update
+        from app.db.database import SessionLocal
+        from app.db.models import AnswerGeneration
+        if SessionLocal is None:
+            return
+        values: Dict[str, Any] = {"status": status}
+        if superseded_by:
+            values["superseded_by_id"] = superseded_by
+        async with SessionLocal() as db:
+            await db.execute(update(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id)
+                             .where(AnswerGeneration.status != "promoted").values(**values))
+            await db.commit()
+    except Exception as e:
+        logger.debug(f"[WS] provisional disposition write skipped ({type(e).__name__})")
+
+
+async def _mark_generation_promoted(generation_id: str, question_version: int) -> None:
+    try:
+        from sqlalchemy import update
+        from app.db.database import SessionLocal
+        from app.db.models import AnswerGeneration
+        if SessionLocal is None:
+            return
+        async with SessionLocal() as db:
+            await db.execute(update(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id)
+                             .values(status="promoted", question_version=question_version))
+            await db.commit()
+    except Exception as e:
+        logger.debug(f"[WS] promotion status write skipped ({type(e).__name__})")
+
+
+
 async def _send_question_preview(client_ws: WebSocket, session_id: str, pred: dict) -> None:
     prediction_id = str(uuid.uuid4())
+    try:
+        await maybe_start_provisional(client_ws, session_id, prediction_id, pred)
+    except Exception as prov_err:
+        logger.debug(f"[Provisional] not started ({type(prov_err).__name__})")
     asyncio.create_task(_record_prediction(session_id, prediction_id, pred["question"], pred.get("confidence", 0.0)))
     await _send_ws_event(client_ws, session_id, {
         "protocol_version": 1,
@@ -864,6 +1179,8 @@ async def _persist_gap(session_id: str, principal: Optional[dict], reason: str) 
             )
             db.add(seg)
             await db.commit()
+            from app.core.telemetry import metrics_registry
+            metrics_registry.incr("asr.gaps_recorded")
             return seg.id
     except Exception as e:
         logger.warning(f"[ASR gap] persist failed for session {session_id}: {type(e).__name__}")
@@ -947,7 +1264,7 @@ class LiveSessionMeter:
         elapsed, self._last = now - self._last, now
         if elapsed < 1:
             return int(await redis_cache._get(self.key) or 0)
-        return await redis_cache._incr_by(self.key, int(round(elapsed)), ttl=2 * 86400)
+        return await redis_cache._incr_by(self.key, round(elapsed), ttl=2 * 86400)
 
     async def run(self, client_ws: WebSocket) -> None:
         from app.services import entitlements as ent
@@ -976,6 +1293,110 @@ class LiveSessionMeter:
             except Exception:
                 pass
             return
+
+
+async def record_asr_usage(user_id: Optional[str], session_id: str, provider: Optional[str], seconds: float) -> None:
+    """One `ai_token_usage` row per live-audio connection (LLD #14): ASR minutes become auditable next
+    to LLM usage. Tokens are 0; cost uses ASR_COST_PER_MINUTE_USD (0 = not priced yet). Never raises."""
+    if not provider or seconds < 1:
+        return
+    try:
+        from app.db import database
+        from app.db.models import AITokenUsage
+        model = settings.DEEPGRAM_MODEL if provider == "deepgram" else "speechmatics-rt"
+        async with database.SessionLocal() as db:
+            db.add(AITokenUsage(
+                user_id=user_id or None, session_id=session_id, endpoint="/ws/audio",
+                model=model, provider=provider, prompt_tokens=0, completion_tokens=0, total_tokens=0,
+                estimated_cost_usd=round(seconds / 60.0 * float(settings.ASR_COST_PER_MINUTE_USD), 6),
+                duration_ms=int(seconds * 1000), generation_id=f"asr:{uuid.uuid4()}",
+            ))
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"[Usage] ASR usage row not written ({type(e).__name__})")
+
+
+FENCE_CHECK_S = 5.0
+
+
+async def _still_owner(session_id: str, principal: Optional[dict]) -> bool:
+    """LLD #56: durable writes from a socket that lost ownership are dropped (and counted)."""
+    if not principal:
+        return True
+    if principal.get("fenced_out"):
+        return False
+    fence = principal.get("fence")
+    if not fence:
+        return True
+    from app.cache.redis import SessionFenceManager
+    if await SessionFenceManager.validate_epoch(session_id, fence[1], fence[0]):
+        return True
+    from app.core.telemetry import metrics_registry
+    metrics_registry.incr("ws.fenced_write_dropped")
+    principal["fenced_out"] = True
+    return False
+
+
+async def _session_status(session_id: str) -> Optional[str]:
+    try:
+        from app.db import database
+        from app.db.models import Session as SessionModel
+        from app.services import session_lifecycle as lifecycle
+        async with database.SessionLocal() as db:
+            sess = await db.get(SessionModel, uuid.UUID(session_id))
+            if sess is None:
+                return None
+            # The first live connection starts a created session.
+            if lifecycle.normalize(sess.status) == "created":
+                await lifecycle.transition(db, sess, "active", tenant_id=str(sess.user_id) if sess.user_id else None)
+            return lifecycle.normalize(sess.status)
+    except Exception:
+        return None
+
+
+async def apply_ws_lifecycle(session_id: str, user_id: Optional[str], target: str) -> Dict[str, Any]:
+    """Apply a session.pause / resume / end from the live socket through the shared state machine."""
+    from app.db import database
+    from app.db.models import Session as SessionModel
+    from app.services import session_lifecycle as lifecycle
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        return {"ok": False, "status": None, "message": "Unknown session"}
+    async with database.SessionLocal() as db:
+        sess = await db.get(SessionModel, sid)
+        if sess is None or (user_id and str(sess.user_id) != user_id):
+            return {"ok": False, "status": None, "message": "Unknown session"}
+        try:
+            await lifecycle.transition(db, sess, target, tenant_id=user_id or None)
+        except lifecycle.InvalidTransition as e:
+            return {"ok": False, "status": lifecycle.normalize(sess.status), "message": str(e)}
+        return {"ok": True, "status": lifecycle.normalize(sess.status), "message": ""}
+
+
+LIFECYCLE_EVENTS = {"session.pause": "paused", "session.resume": "active", "session.end": "ended"}
+
+
+async def handle_ws_lifecycle_event(client_ws: WebSocket, session_id: str, principal: Dict[str, Any],
+                                    evt_name: str, live_state: Dict[str, Any]) -> bool:
+    """session.pause / resume / end from a live socket, for every ASR provider (LLD #10).
+    Updates live_state["paused"], acks (or errors), and closes the socket on end.
+    Returns True when the session ended and the caller should stop reading."""
+    result = await apply_ws_lifecycle(session_id, principal.get("user_id"), LIFECYCLE_EVENTS[evt_name])
+    if result["ok"]:
+        live_state["paused"] = result["status"] == "paused"
+    await send_ws_event(session_id, {
+        "protocol_version": 1, "event": "ack" if result["ok"] else "error",
+        "reply_to": evt_name, "session_id": session_id,
+        **({} if result["ok"] else {"code": "INVALID_TRANSITION", "retryable": False,
+                                    "message": result["message"]}),
+        "payload": {"status": result["status"]},
+    }, client_ws=client_ws)
+    if result["ok"] and result["status"] == "ended":
+        await asyncio.sleep(0.2)  # let the ack flush
+        await client_ws.close(code=1000, reason="Session ended")
+        return True
+    return False
 
 
 async def reject_ws(client_ws: WebSocket, code: int, reason: str) -> None:
@@ -1048,13 +1469,43 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
         except Exception:
             pass
 
+    # LLD #56: this connection owns (session, channel) until a newer one takes over. A stale owner
+    # stops writing and is closed with 4409, so two workers never both write the same live stream.
+    from app.cache.redis import SessionFenceManager
+    channel = SessionFenceManager.channel_from(client_ws.query_params.get("channel"))
+    principal["fence"] = (channel, await SessionFenceManager.acquire_epoch(session_id, channel))
+    conn_state: Dict[str, Any] = principal  # same dict; non-optional so the closure below type-checks
+
+    async def _fence_watch():
+        while True:
+            await asyncio.sleep(FENCE_CHECK_S)
+            ch, epoch = conn_state["fence"]
+            if not await SessionFenceManager.validate_epoch(session_id, epoch, ch):
+                from app.core.telemetry import metrics_registry
+                metrics_registry.incr("ws.fenced_out")
+                conn_state["fenced_out"] = True
+                try:
+                    await client_ws.send_json({
+                        "protocol_version": 1, "event": "error", "type": "error", "session_id": session_id,
+                        "code": "SESSION_TAKEN_OVER", "retryable": False,
+                        "message": "This session was opened on another connection.",
+                    })
+                    await client_ws.close(code=4409, reason="Session taken over by a newer connection")
+                except Exception:
+                    pass
+                return
+
     started = time.monotonic()
+    from app.core.telemetry import metrics_registry as _mr
+    _mr.incr("ws.connections_opened")
     watchdog = asyncio.create_task(_duration_watchdog())
+    fence_task = asyncio.create_task(_fence_watch())
     meter_task = asyncio.create_task(meter.run(client_ws)) if meter is not None else None
     try:
         await _run_websocket_proxy_inner(client_ws, session_id, principal)
     finally:
         watchdog.cancel()
+        fence_task.cancel()
         if meter_task is not None:
             meter_task.cancel()
             if meter is not None:
@@ -1062,6 +1513,9 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
         if user_id:
             await redis_cache.release_user_ws_slot(str(user_id))
             await plan_quota.record_audio_seconds(user_id, time.monotonic() - started)
+        await record_asr_usage(user_id, session_id, principal.get("asr_provider"), time.monotonic() - started)
+        _mr.incr("ws.connections_closed")
+        _mr.incr("asr.session_seconds", int(time.monotonic() - started))
 
 
 async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, principal: dict):
@@ -1072,14 +1526,27 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     _outbound_queues[session_id] = outbound_queue
 
     async def dedicated_writer_loop():
-        """Single dedicated coroutine to sequentially write all frames to client_ws with bounded backpressure."""
+        """Single writer: frames go out in order, each write bounded by WS_WRITE_DEADLINE_S (LLD #18)."""
         try:
             while True:
-                payload = await outbound_queue.get()
+                getter = asyncio.ensure_future(outbound_queue.get())
+                slow = asyncio.ensure_future(outbound_queue.slow_client.wait())
+                done, _ = await asyncio.wait({getter, slow}, return_when=asyncio.FIRST_COMPLETED)
+                if slow in done:
+                    getter.cancel()
+                    await _close_slow_client(client_ws, session_id)
+                    break
+                slow.cancel()
+                payload = getter.result()
                 if payload is None:
                     break
                 try:
-                    await client_ws.send_json(payload)
+                    await asyncio.wait_for(client_ws.send_json(payload), timeout=settings.WS_WRITE_DEADLINE_S)
+                except asyncio.TimeoutError:
+                    from app.core.telemetry import metrics_registry
+                    metrics_registry.incr("ws.slow_client_disconnects")
+                    await _close_slow_client(client_ws, session_id)
+                    break
                 except Exception as ws_write_err:
                     logger.debug(f"[WS:Writer] Write error: {ws_write_err}")
                     break
@@ -1089,6 +1556,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             pass
 
     writer_task = asyncio.create_task(dedicated_writer_loop())
+    await _restore_session_sequence(session_id)
     await resume_from_drain_checkpoint(session_id)
 
     # Extract language from query params (e.g. ?language=hi or ?lang=te)
@@ -1120,6 +1588,14 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     else:
         use_speechmatics = settings.USE_SPEECHMATICS
     
+    principal["asr_provider"] = "speechmatics" if use_speechmatics else "deepgram"
+    live_state = {"paused": await _session_status(session_id) == "paused"}  # shared by both providers
+    # LLD #17: one validator per client socket (it outlives ASR reconnects, so sequence continuity
+    # is tracked across them). ?framing=rm1 = every frame carries sequence + capture timestamp.
+    audio_validator = AudioFrameValidator(
+        framed=(client_ws.query_params.get('framing') or '').lower() == 'rm1',
+        pcm=raw_audio is not None,
+    )
     if use_speechmatics:
         sm_url = "wss://eu.rt.speechmatics.com/v2"
         headers = {
@@ -1156,9 +1632,35 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         while True:
                             msg = await client_ws.receive()
                             if "bytes" in msg and msg["bytes"]:
-                                await sm_ws.send(msg["bytes"])
+                                if live_state["paused"]:
+                                    continue  # LLD #10: paused sessions send no audio to ASR
+                                audio, val_res = audio_validator.accept(msg["bytes"])
+                                if audio is None:
+                                    logger.debug(f"[AudioValidator] Dropping invalid frame in {session_id}: {val_res.reason}")
+                                    continue
+                                if val_res.gap_detected:
+                                    logger.info(f"[AudioValidator] Frame gap in {session_id}: expected {val_res.expected_sequence}, got {val_res.received_sequence}")
+                                await sm_ws.send(audio)
                             elif "text" in msg and msg["text"]:
-                                pass
+                                try:
+                                    data = json.loads(msg["text"])
+                                except ValueError:
+                                    continue
+                                if not isinstance(data, dict):
+                                    continue
+                                evt_name = data.get("event") or data.get("type") or data.get("action", "")
+                                if evt_name in LIFECYCLE_EVENTS:
+                                    if await handle_ws_lifecycle_event(client_ws, session_id, principal, evt_name, live_state):
+                                        try:
+                                            await sm_ws.close()  # stops speechmatics_to_browser too
+                                        except Exception:
+                                            pass
+                                        return
+                                elif evt_name in ("heartbeat.ping", "heartbeat", "ping"):
+                                    await send_ws_event(session_id, {
+                                        "protocol_version": 1, "event": "heartbeat.pong", "session_id": session_id,
+                                        "payload": {"timestamp": time.time()},
+                                    }, client_ws=client_ws)
                     except WebSocketDisconnect:
                         pass
                     except Exception as e:
@@ -1237,16 +1739,19 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                     await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})
 
                     async def browser_to_deepgram():
-                        audio_validator = AudioFrameValidator()
                         try:
                             while True:
                                 msg = await client_ws.receive()
                                 if "bytes" in msg and msg["bytes"]:
-                                    val_res = audio_validator.validate_frame(msg["bytes"])
-                                    if not val_res.valid:
+                                    if live_state["paused"]:
+                                        continue  # LLD #10: paused sessions send no audio to ASR
+                                    audio, val_res = audio_validator.accept(msg["bytes"])
+                                    if audio is None:
                                         logger.debug(f"[AudioValidator] Dropping invalid frame in {session_id}: {val_res.reason}")
                                         continue
-                                    await dg_ws.send(msg["bytes"])
+                                    if val_res.gap_detected:
+                                        logger.info(f"[AudioValidator] Frame gap in {session_id}: expected {val_res.expected_sequence}, got {val_res.received_sequence}")
+                                    await dg_ws.send(audio)
                                 elif "text" in msg and msg["text"]:
                                     try:
                                         data = json.loads(msg["text"])
@@ -1271,45 +1776,27 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                                 q_id = data.get("question_id") or "default"
                                                 pred_id = data.get("prediction_id") or str(uuid.uuid4())
                                                 ans_id = data.get("answer_id") or str(uuid.uuid4())
-                                                _, curr_ver = await ValkeySessionCoordinator.bump_question_version(session_id, question_id=q_id)
-                                                asyncio.create_task(_record_question_event(session_id, q_id, curr_ver, question_text, "finalized"))
-                                                asyncio.create_task(_mark_prediction_promoted(session_id, data.get("prediction_id"), q_id))
-                                                _generation_versions[session_id] = curr_ver
-
                                                 # Cancel any previously running answer generation for this session
-                                                if session_id in _active_generation_tasks:
-                                                    old_gen = _active_generation_tasks.pop(session_id, None)
-                                                    if old_gen and not old_gen.done():
-                                                        old_gen.cancel()
-
-                                                gen_task = asyncio.create_task(
-                                                    stream_answer_over_websocket(
-                                                        session_id=session_id,
-                                                        question=question_text,
-                                                        model=model_req,
-                                                        client_ws=client_ws,
-                                                        prediction_id=pred_id,
-                                                        version=curr_ver,
-                                                        source_type=data.get("source_type", "transcript"),
-                                                        answer_id=ans_id,
-                                                        question_id=q_id,
-                                                    )
-                                                )
-                                                _active_generation_tasks[session_id] = gen_task
-                                                await _send_ws_event(client_ws, session_id, {
-                                                    "protocol_version": 1,
-                                                    "event_id": str(uuid.uuid4()),
-                                                    "event": "ack",
-                                                    "reply_to": "answer.request",
-                                                    "status": "started",
-                                                    "answer_id": ans_id,
-                                                    "prediction_id": pred_id,
-                                                    "generation_version": curr_ver
-                                                })
+                                                old_gen = _active_generation_tasks.pop(session_id, None)
+                                                if old_gen and not old_gen.done():
+                                                    old_gen.cancel()
+                                                req = dict(question=question_text, model=model_req, question_id=q_id,
+                                                           prediction_id=pred_id, answer_id=ans_id,
+                                                           echoed_prediction_id=data.get("prediction_id"),
+                                                           source_type=data.get("source_type", "transcript"))
+                                                if session_id in _provisional:
+                                                    # LLD #27: promotion may wait for the provisional answer to finish, so it
+                                                    # runs as its own task; audio keeps flowing meanwhile.
+                                                    _provisional[session_id]["promoting"] = True
+                                                    _active_generation_tasks[session_id] = asyncio.create_task(
+                                                        _promote_or_start_final(client_ws, session_id, req))
+                                                else:
+                                                    await _start_final_answer(client_ws, session_id, req)
 
                                             # 2. Prediction / Answer Cancellation (LLD v1.3 generation.cancel)
                                             elif evt_name in ("generation.cancel", "prediction.cancel", "answer.cancel", "cancel", "abort", "cancel_stream"):
                                                 cancel_q_id = data.get("question_id") or "default"
+                                                await _cancel_provisional(session_id, data.get("reason", "user_cancelled"), client_ws)
                                                 curr_ver = await ValkeySessionCoordinator.cancel_generation(session_id, data.get("generation_id"), question_id=cancel_q_id)
                                                 _generation_versions[session_id] = curr_ver
                                                 if session_id in _active_generation_tasks:
@@ -1341,6 +1828,11 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                             elif evt_name == "KeepAlive":
                                                 await dg_ws.send(json.dumps({"type": "KeepAlive"}))
 
+                                            # 5. Lifecycle over the socket (LLD #10): pause / resume / end.
+                                            elif evt_name in LIFECYCLE_EVENTS:
+                                                if await handle_ws_lifecycle_event(client_ws, session_id, principal, evt_name, live_state):
+                                                    return
+
                                             # 4. Session Start Acknowledgement (LLD v1.3 session.start)
                                             elif evt_name in ("session.start", "init"):
                                                 await send_ws_event(session_id, {
@@ -1369,6 +1861,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         # Track the accumulated text for the current utterance to avoid Redis duplication
                         current_utterance_parts: list = []
                         seq_counter = 0
+                        persist_state: Dict[str, bool] = {}
                         last_preview_ts = 0.0
                         last_preview_q = ""
 
@@ -1442,13 +1935,10 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                         corr_reason: Optional[str] = None,
                                         corr_json: Optional[str] = None,
                                     ):
-                                        try:
-                                            from app.db.database import SessionLocal
-                                            from app.db.models import TranscriptSegment
-                                            if SessionLocal is None:
-                                                return
-                                            async with SessionLocal() as db:
-                                                db.add(TranscriptSegment(
+                                        from app.core.reliability import dependencies, segment_buffer, write_segment
+                                        if not await _still_owner(session_id, principal):
+                                            return
+                                        row = dict(
                                                     session_id=session_id,
                                                     tenant_id=str(principal.get("user_id")) if principal and principal.get("user_id") else None,
                                                     sequence=seq_num,
@@ -1463,10 +1953,25 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                                     duration_seconds=dur_s,
                                                     correction_reason=corr_reason,
                                                     correction_json=corr_json,
-                                                ))
-                                                await db.commit()
+                                        )
+                                        try:
+                                            await write_segment(row)
+                                            dependencies.mark_ok("postgres")
                                         except Exception as seg_err:
-                                            logger.warning(f"[TranscriptSegment] Persist failed for session {session_id}: {seg_err}")
+                                            # LLD #61: don't claim persistence. Keep the row in a bounded retry
+                                            # buffer and tell the client once per session.
+                                            dependencies.mark_failure("postgres", seg_err, op="transcript segment")
+                                            segment_buffer.add(row)
+                                            if not persist_state.get("warned"):
+                                                persist_state["warned"] = True
+                                                try:
+                                                    await send_ws_event(session_id, {
+                                                        "type": "status", "event": "persistence.degraded",
+                                                        "code": "PERSISTENCE_DEGRADED", "retryable": True,
+                                                        "message": "Transcript saving is delayed; it will be retried.",
+                                                    }, client_ws=client_ws)
+                                                except Exception:
+                                                    pass
                                     asyncio.create_task(_persist_segment(
                                         norm.raw_text,
                                         transcript,
@@ -1602,8 +2107,14 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                 break
     finally:
         writer_task.cancel()
-        _outbound_queues.pop(session_id, None)
+        if audio_validator.total_frames:
+            stats = audio_validator.summary()
+            if stats["gaps"] or stats["duplicates"] or stats["out_of_order"] or stats["bad_headers"] or stats["timestamp_regressions"]:
+                logger.info(f"[AudioValidator] Session {session_id} audio stream: {stats}")
+        if _outbound_queues.get(session_id) is outbound_queue:
+            _outbound_queues.pop(session_id, None)
         await redis_cache.track_websocket(session_id, client_id, register=False)
+        await _release_session_state(session_id)
 
 @router.websocket("/ws/transcribe/{session_id}")
 async def transcribe_session_ws(client_ws: WebSocket, session_id: str):

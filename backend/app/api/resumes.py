@@ -3,19 +3,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 import uuid
-import io
 
 logger = logging.getLogger("roundmate.resumes")
 
-try:
-    import pypdf
-except ImportError:
-    pypdf = None  # type: ignore[assignment]
-
-try:
-    import docx
-except ImportError:
-    docx = None  # type: ignore[assignment]
+# Extraction lives in app/services/document_text.py (shared with the ingestion worker); the names stay importable here.
+from app.services.document_text import extract_text_from_docx, extract_text_from_pdf  # noqa: E402,F401
 
 from app.db.database import get_db
 from app.db.models import Resume, User
@@ -37,6 +29,12 @@ async def _enqueue_profile_refresh(user_id) -> None:
         logger.debug(f"[resumes] profile refresh enqueue skipped ({type(e).__name__})")
 
 
+async def _summarize(parsed_content: str) -> dict:
+    # Looked up at call time so tests can replace the provider call.
+    from app.services import ai_service
+    return await ai_service.generate_resume_summaries(parsed_content)
+
+
 @router.post("/resumes", response_model=ResumeResponse)
 async def upload_resume(
     payload: ResumeCreate,
@@ -47,7 +45,8 @@ async def upload_resume(
     resume = await repo.create(
         user_id=current_user.id,
         file_name=payload.file_name,
-        parsed_content=payload.parsed_content
+        parsed_content=payload.parsed_content,
+        summaries=await _summarize(payload.parsed_content),
     )
     try:
         from app.core.job_queue import job_queue
@@ -64,24 +63,6 @@ async def upload_resume(
         pass
     await _enqueue_profile_refresh(current_user.id)
     return resume
-
-def extract_text_from_pdf(file_bytes: bytes) -> str:
-    if not pypdf:
-        raise ImportError("The 'pypdf' package is not installed. Please run 'pip install pypdf' in your active environment.")
-    pdf = pypdf.PdfReader(io.BytesIO(file_bytes))
-    text = ""
-    for page in pdf.pages:
-        text += page.extract_text() or ""
-    return text.strip()
-
-def extract_text_from_docx(file_bytes: bytes) -> str:
-    if not docx:
-        raise ImportError("The 'python-docx' package is not installed. Please run 'pip install python-docx' in your active environment.")
-    doc = docx.Document(io.BytesIO(file_bytes))
-    text = ""
-    for para in doc.paragraphs:
-        text += para.text + "\n"
-    return text.strip()
 
 @router.post("/resumes/upload", response_model=ResumeResponse)
 async def upload_resume_file(
@@ -120,8 +101,13 @@ async def upload_resume_file(
     resume = await repo.create(
         user_id=current_user.id,
         file_name=file_name,
-        parsed_content=parsed_content
+        parsed_content=parsed_content,
+        summaries=await _summarize(parsed_content),
     )
+    if resume and resume.id:
+        # LLD #52: keep the original file in object storage when a bucket is configured.
+        from app.services.object_storage import store_original_upload
+        await store_original_upload(db, current_user.id, "resume", resume.id, file_bytes, file.content_type)
 
     try:
         from app.cache.redis import redis_cache

@@ -1,0 +1,120 @@
+"""
+Module ownership map (LLD #3: modular monolith, 12 domains).
+
+The code is still laid out by technical layer (api/, services/, core/, db/, cache/, schemas/). Moving files
+into per-domain packages would touch every import in the app, the tests and the deploy, so instead every
+module is assigned here to exactly one owning domain, and tests/test_module_boundaries.py enforces:
+
+  * every module under app/ is listed (a new file must pick an owner), and every listed module exists;
+  * dependency direction api -> services -> platform: nothing outside app/api (and main) imports app.api,
+    and platform modules never import services or api;
+  * the boundary protocols in app/core/interfaces.py are satisfied by the real implementations.
+
+"platform" and "jobs" are the shared layers from the target layout, not domains.
+"""
+from typing import Dict, List
+
+DOMAINS = (
+    "identity", "users", "interviews", "audio_gateway", "transcript", "conversation",
+    "questions", "candidate", "knowledge", "llm", "answers", "usage_audit",
+)
+LAYERS = ("platform", "jobs")
+
+MODULE_OWNERS: Dict[str, str] = {
+    # platform: config, logging, telemetry, errors, db, cache; no domain imports
+    "app.main": "platform",
+    "app.domains": "platform",
+    "app.core.config": "platform",
+    "app.core.context": "platform",
+    "app.core.errors": "platform",
+    "app.core.idempotency": "platform",
+    "app.core.interfaces": "platform",
+    "app.core.logging": "platform",
+    "app.core.metric_catalog": "platform",
+    "app.core.middleware": "platform",
+    "app.core.rate_limiter": "platform",
+    "app.core.reliability": "platform",
+    "app.core.telemetry": "platform",
+    "app.db.database": "platform",
+    "app.db.types": "platform",
+    "app.db.models": "platform",
+    "app.db.repositories": "platform",
+    "app.cache.keys": "platform",
+    "app.cache.redis": "platform",
+    "app.schemas.common": "platform",
+    "app.api.health": "platform",
+    # jobs: handlers for ingest, deletion, summaries, aggregation
+    "app.core.job_queue": "jobs",
+    # identity: tokens, OAuth, principal resolution
+    "app.api.auth": "identity",
+    "app.core.deps": "identity",
+    "app.core.security": "identity",
+    "app.core.session_tokens": "identity",
+    "app.core.user_utils": "identity",
+    # users: plans/entitlements, admin, support
+    "app.api.admins": "users",
+    "app.api.billing": "users",
+    "app.api.notifications": "users",
+    "app.api.tickets": "users",
+    "app.services.entitlements": "users",
+    "app.services.plan_limits": "users",
+    # interviews: session aggregate, state machine, retention and deletion
+    "app.api.privacy": "interviews",
+    "app.api.sessions": "interviews",
+    "app.schemas.session": "interviews",
+    "app.services.scoped_deletion": "interviews",
+    "app.services.session_lifecycle": "interviews",
+    "app.services.session_summary": "interviews",
+    # audio_gateway: WS endpoint, framing, ASR adapters
+    "app.api.websockets": "audio_gateway",
+    "app.schemas.websocket_events": "audio_gateway",
+    "app.services.audio_validator": "audio_gateway",
+    "app.services.deepgram_service": "audio_gateway",
+    # transcript: segments, normalization, correction, vocabulary
+    "app.api.transcripts": "transcript",
+    "app.schemas.transcript": "transcript",
+    "app.services.asr_eval": "transcript",
+    "app.services.transcript_corpus": "transcript",
+    "app.services.transcript_intelligence": "transcript",
+    "app.services.transcript_vocab": "transcript",
+    # conversation: turns, recent history, conversation state
+    "app.services.context_service": "conversation",
+    # questions: prediction, classification
+    "app.services.predictive_engine": "questions",
+    # candidate: profile facts, resumes, evidence
+    "app.api.resumes": "candidate",
+    "app.schemas.resume": "candidate",
+    "app.services.candidate_facts": "candidate",
+    "app.services.candidate_memory": "candidate",
+    # knowledge: documents, chunks, embeddings, retrieval, interview intelligence
+    "app.api.intelligence": "knowledge",
+    "app.api.job_descriptions": "knowledge",
+    "app.api.knowledge": "knowledge",
+    "app.schemas.job_description": "knowledge",
+    "app.schemas.knowledge": "knowledge",
+    "app.services.document_text": "knowledge",
+    "app.services.embedding_service": "knowledge",
+    "app.services.interview_intelligence": "knowledge",
+    "app.services.object_storage": "knowledge",
+    "app.services.rag_service": "knowledge",
+    # llm: providers, registry, prompt policy, context assembly
+    "app.core.model_registry": "llm",
+    "app.services.ai_service": "llm",
+    "app.services.context_orchestrator": "llm",
+    "app.services.llm_adapter": "llm",
+    "app.services.prompt_builder": "llm",
+    # answers: generation entry points, validation, screenshots, mock interviews
+    "app.api.answers": "answers",
+    "app.api.mock_interviews": "answers",
+    "app.api.screenshots": "answers",
+    "app.schemas.answer": "answers",
+    "app.services.response_validator": "answers",
+    "app.services.screenshot_service": "answers",
+    # usage_audit: platform health reports, usage
+    "app.api.platform_health": "usage_audit",
+    "app.api.platform_reports": "usage_audit",
+}
+
+
+def modules_of(owner: str) -> List[str]:
+    return sorted(m for m, o in MODULE_OWNERS.items() if o == owner)

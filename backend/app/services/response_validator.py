@@ -10,6 +10,27 @@ from typing import Any, Dict, List, Optional
 from app.cache.redis import ValkeySessionCoordinator
 
 
+_WORD_RE = re.compile(r"[a-z][a-z0-9+#.]{2,}")
+_STOPWORDS = frozenset("""
+the and for are but not you your yours with this that these those what which who whom whose when where why how
+can could would should will shall may might must have has had having was were been being does did doing about
+into from over under than then them they their there here also just very more most some any all each every
+other such only own same too out off again further once tell explain describe give example walk through talk
+know think mean like please would okay right well really using used use way ways thing things
+""".split())
+
+
+def _stem(word: str) -> str:
+    for suffix in ("ations", "ation", "ings", "ing", "ies", "ed", "es", "s"):
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            return word[: -len(suffix)]
+    return word
+
+
+def _content_terms(text: str) -> set:
+    return {_stem(w.strip(".")) for w in _WORD_RE.findall((text or "").lower()) if w.strip(".") not in _STOPWORDS}
+
+
 _FIRST_PERSON_CLAIM_RE = re.compile(
     r"\b(i built|i implemented|i designed|i deployed|in my last project|at my previous company|my team and i)\b",
     re.IGNORECASE,
@@ -42,6 +63,32 @@ class ResponseValidator:
             "flagged_phrases": matches,
         }
 
+    # A question needs this many content words before relevance is judged ("Tell me about
+    # yourself" has too few to say anything), and the answer must share this share of them.
+    MIN_QUESTION_TERMS = 3
+    MIN_OVERLAP = 0.15
+
+    @staticmethod
+    def check_relevance(question: str, answer_text: str) -> Dict[str, Any]:
+        """Deterministic relevance guard (LLD #44): does the answer talk about what was asked?
+        Word overlap on content terms, no second LLM call. Returns judged=False when the question is
+        too short to judge, so it never flags open questions."""
+        q_terms = _content_terms(question)
+        if len(q_terms) < ResponseValidator.MIN_QUESTION_TERMS or not answer_text:
+            return {"relevant": True, "judged": False, "overlap": None}
+        a_terms = _content_terms(answer_text)
+        overlap = len(q_terms & a_terms) / len(q_terms)
+        return {"relevant": overlap >= ResponseValidator.MIN_OVERLAP, "judged": True, "overlap": round(overlap, 3)}
+
+    @staticmethod
+    def validate_completed_answer(question: str, answer_text: str, allow_first_person_claims: bool) -> Dict[str, Any]:
+        """Every completed-answer check in one place; status is "passed" or "flagged"."""
+        claim = ResponseValidator.check_unsupported_first_person_claims(answer_text, allow_first_person_claims)
+        relevance = ResponseValidator.check_relevance(question, answer_text)
+        ok = bool(claim["valid"]) and bool(relevance["relevant"])
+        return {"valid": ok, "status": "passed" if ok else "flagged", "claim": claim, "relevance": relevance,
+                "flagged_phrases": claim["flagged_phrases"]}
+
 
 class AnswerProvenanceService:
     @staticmethod
@@ -68,7 +115,11 @@ class AnswerProvenanceService:
         res = await db.execute(select(AnswerGeneration).where(AnswerGeneration.generation_id == generation_id))
         existing = res.scalar_one_or_none()
         if existing:
-            existing.status = status
+            # A provisional answer's outcome (promoted / superseded / discarded) is final: a late
+            # "completed" or "cancelled" write from its own stream must not overwrite it (LLD #45).
+            if not (existing.status in ("promoted", "superseded", "discarded")
+                    and status in ("started", "completed", "cancelled")):
+                existing.status = status
             if answer_text is not None:
                 existing.answer_text = answer_text
             if superseded_by_id is not None:

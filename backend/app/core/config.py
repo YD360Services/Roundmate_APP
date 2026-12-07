@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings
 from typing import List, Union
 import json
 import os
+import secrets
 import logging
 
 logger = logging.getLogger("roundmate.config")
@@ -15,6 +16,15 @@ class Settings(BaseSettings):
     # Live-session quotas (LLD #60): concurrent sockets per user, hard cap on one socket's duration.
     WS_MAX_CONNECTIONS_PER_USER: int = 3
     WS_MAX_SESSION_SECONDS: int = 4 * 3600
+    # Slow-client policy (LLD #18): one socket write may take at most this long before the client is
+    # disconnected with 1013 (reconnect and resync) instead of silently losing answer frames.
+    WS_WRITE_DEADLINE_S: float = 5.0
+    # Provisional answers (LLD #24/#26/#27). Off by default: each one is an extra LLM call, spent only
+    # when a prediction is confident; it becomes the final answer only on an exact fingerprint match.
+    PROVISIONAL_ANSWERS_ENABLED: bool = False
+    PROVISIONAL_MIN_CONFIDENCE: float = 0.75
+    PROVISIONAL_DEBOUNCE_S: float = 1.5
+    PROVISIONAL_PROMOTION_WAIT_S: float = 15.0
     WS_MAX_ANSWER_CHARS: int = 6000  # LLD #31: hard cap on one streamed answer (~1500 tokens)
     # LLD #28: the cached whole-session transcript keeps only its most recent N characters (durable
     # history is in transcript_segments; prompts never need the whole session).
@@ -40,8 +50,12 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24 hours
     
     # Database Pool & Timeout Settings (LLD v1.3)
+    # Sized for Render Postgres max_connections = 103 (100 usable; measured 2026-12-07). Each Uvicorn
+    # worker holds up to POOL_SIZE + MAX_OVERFLOW = 20 connections: 2 workers = 40 per instance, and
+    # 80 while a deploy runs the old and new instance side by side, leaving ~20 for migrations,
+    # psql and the platform. (The old 10 + 20 reached 120 during a deploy and could exhaust the DB.)
     DB_POOL_SIZE: int = 10
-    DB_MAX_OVERFLOW: int = 20
+    DB_MAX_OVERFLOW: int = 10
     DB_STATEMENT_TIMEOUT_MS: int = 15000
     DB_LOCK_TIMEOUT_MS: int = 5000
     
@@ -70,6 +84,8 @@ class Settings(BaseSettings):
     
     # Standard Production Real Model Identifiers
     GEMINI_MODEL: str = "gemini-3.8-flash-lite-tts"
+    # Price per streamed ASR minute for ai_token_usage rows. 0 = not priced (set it on Render).
+    ASR_COST_PER_MINUTE_USD: float = 0.0
     DEEPGRAM_MODEL: str = "nova-3"  # default streaming ASR model (LLD: Nova-3)
     OPENAI_MODEL: str = "gpt-5.6-luna"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
@@ -105,7 +121,10 @@ class Settings(BaseSettings):
     REDIS_URL: str = ""
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
     S3_BUCKET: str = ""
-    S3_ENDPOINT_URL: str = ""
+    S3_ENDPOINT_URL: str = ""          # e.g. https://<account>.r2.cloudflarestorage.com; empty = AWS S3
+    S3_REGION: str = "auto"            # "auto" for R2; the bucket's region for AWS
+    S3_ACCESS_KEY_ID: str = ""         # secret: set on Render only
+    S3_SECRET_ACCESS_KEY: str = ""     # secret: set on Render only
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = ""
     GOOGLE_OAUTH_REDIRECT_URI: str = "http://localhost:8000/api/auth/google/callback"
@@ -136,8 +155,6 @@ class Settings(BaseSettings):
             env_jwt = env.get("JWT_SECRET") or env.get("SECRET_KEY")
             if env_jwt:
                 self.JWT_SECRET = env_jwt
-            elif (self.ENVIRONMENT or "local").lower() in ("local", "test"):
-                self.JWT_SECRET = "roundmate-local-dev-secret-do-not-use-in-prod"
         if not self.GEMINI_API_KEY:
             self.GEMINI_API_KEY = env.get("GEMINI_API_KEY") or env.get("GEMINI_KEY") or env.get("GOOGLE_API_KEY") or ""
         if not self.DEEPGRAM_API_KEY:
@@ -214,6 +231,12 @@ class Settings(BaseSettings):
                     except Exception:
                         continue
 
+        if not self.JWT_SECRET and (self.ENVIRONMENT or "local").lower() in ("local", "test"):
+            # Random per process, never a value from source: if a deployed service ever runs without
+            # ENVIRONMENT set (it defaults to "local"), nobody can forge tokens with a known secret.
+            # Tokens signed locally simply stop working after a restart; set JWT_SECRET to keep them.
+            self.JWT_SECRET = secrets.token_urlsafe(48)
+
     def get_cors_origins(self) -> List[str]:
         if isinstance(self.CORS_ORIGINS, list):
             return self.CORS_ORIGINS
@@ -235,20 +258,29 @@ class Settings(BaseSettings):
         return f"***{value[-4:]}"
 
     def validate_critical_config(self, fail_fast: bool = False) -> List[str]:
-        """Validates critical configuration for production/staging deployments."""
-        errors: List[str] = []
+        """Validates critical configuration for production/staging deployments.
+        Returns every problem found. With fail_fast, only the fatal ones (missing or known-placeholder
+        JWT secret, no DATABASE_URL) stop startup; the rest are logged as warnings, so a check meant as
+        advice can never take a running service down on its next deploy."""
+        fatal: List[str] = []
+        warnings: List[str] = []
         env = (self.ENVIRONMENT or "local").lower()
         if env in ("production", "staging"):
-            if not self.JWT_SECRET or self.JWT_SECRET.startswith("roundmate-jwt-secret"):
-                errors.append("JWT_SECRET must be set to a strong non-default secret in production/staging.")
+            if (not self.JWT_SECRET or self.JWT_SECRET.startswith("roundmate-jwt-secret")
+                    or self.JWT_SECRET.startswith("roundmate-local-dev-secret")):
+                fatal.append("JWT_SECRET must be set to a strong non-default secret in production/staging.")
+            elif len(self.JWT_SECRET) < 32:
+                warnings.append("JWT_SECRET is shorter than 32 characters; replace it with a longer random value.")
             if not self.DATABASE_URL:
-                errors.append("DATABASE_URL must be configured in production/staging.")
+                fatal.append("DATABASE_URL must be configured in production/staging.")
             if not (self.INITIAL_ADMIN_EMAILS or "").strip():
                 # Not fatal: admins can also come from the admin_emails table.
-                errors.append("INITIAL_ADMIN_EMAILS is empty; only admin_emails table rows grant admin.")
-        if fail_fast and errors:
-            raise RuntimeError("Critical configuration validation failed: " + "; ".join(errors))
-        return errors
+                warnings.append("INITIAL_ADMIN_EMAILS is empty; only admin_emails table rows grant admin.")
+        for w in warnings:
+            logger.warning(w)
+        if fail_fast and fatal:
+            raise RuntimeError("Critical configuration validation failed: " + "; ".join(fatal))
+        return fatal + warnings
 
     def redacted_summary(self) -> dict:
         """Returns a safe configuration summary with all secrets redacted."""

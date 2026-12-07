@@ -422,9 +422,11 @@ async def generate_answer(
             from app.services.response_validator import ResponseValidator, AnswerProvenanceService
             from app.core.telemetry import metrics_registry
 
-            val_res = ResponseValidator.check_unsupported_first_person_claims(answer, ctx.allow_first_person_claims)
-            if not val_res["valid"]:
+            val_res = ResponseValidator.validate_completed_answer(ctx.latest_question or "", answer, ctx.allow_first_person_claims)
+            if not val_res["claim"]["valid"]:
                 metrics_registry.incr("answers.claim_guard_flagged")
+            if not val_res["relevance"]["relevant"]:
+                metrics_registry.incr("answers.relevance_flagged")
             metrics_registry.incr("answers.completed")
             metrics_registry.observe("answers.latency_ms", float(elapsed_ms))
 
@@ -438,7 +440,7 @@ async def generate_answer(
             cost = reg_cost if reg_cost is not None else (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
             db.add(AITokenUsage(
                 user_id=str(get_user_id()) if get_user_id() else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
-                session_id=str(ctx.session_uuid),
+                session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
                 endpoint="/api/answer",
                 model=resolved_model or "unknown",
                 provider=provider_name,
@@ -631,9 +633,11 @@ async def generate_answer_stream(
                             from app.services.response_validator import ResponseValidator, AnswerProvenanceService
                             from app.core.telemetry import metrics_registry
 
-                            val_res = ResponseValidator.check_unsupported_first_person_claims(answer, ctx.allow_first_person_claims)
-                            if not val_res["valid"]:
+                            val_res = ResponseValidator.validate_completed_answer(ctx.latest_question or "", answer, ctx.allow_first_person_claims)
+                            if not val_res["claim"]["valid"]:
                                 metrics_registry.incr("answers.claim_guard_flagged")
+                            if not val_res["relevance"]["relevant"]:
+                                metrics_registry.incr("answers.relevance_flagged")
                             metrics_registry.incr("answers.stream_completed")
                             metrics_registry.observe("answers.stream_latency_ms", float(elapsed_ms))
 

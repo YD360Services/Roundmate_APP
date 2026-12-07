@@ -768,6 +768,23 @@ function createWindow() {
   // PCM; the socket URL says so (?encoding=linear16&sample_rate=16000). Transcripts come back as
   // unified-ws-event transcript.partial / transcript.final messages.
   let audioChunkCount = 0;
+  let audioFrameSeq = 0;        // LLD #17 rm1 frame sequence; restarts at 0 on every new socket
+  let lastAudioCaptureTs = 0;
+
+  // rm1 frame = 16-byte header (magic "RMA1", uint32 LE sequence, float64 LE capture time in epoch ms) + PCM.
+  function buildAudioFrame(pcm, captureTs) {
+    const header = Buffer.alloc(16);
+    header.write('RMA1', 0, 'ascii');
+    header.writeUInt32LE(audioFrameSeq >>> 0, 4);
+    // Capture time never runs backwards within a stream (the server drops regressions).
+    let ts = Number(captureTs);
+    if (!Number.isFinite(ts) || ts <= 0) ts = Date.now();
+    if (ts < lastAudioCaptureTs) ts = lastAudioCaptureTs;
+    lastAudioCaptureTs = ts;
+    header.writeDoubleLE(ts, 8);
+    audioFrameSeq = (audioFrameSeq + 1) >>> 0;
+    return Buffer.concat([header, pcm]);
+  }
 
   ipcMain.on('start-transcription', (event, config = {}) => {
     warmBackendConnection();
@@ -801,11 +818,12 @@ function createWindow() {
     });
   });
 
-  ipcMain.on('send-audio-chunk', (event, chunkBuffer) => {
+  ipcMain.on('send-audio-chunk', (event, chunkBuffer, captureTs) => {
     if (unifiedSessionWS && unifiedSessionWS.readyState === WebSocket.OPEN && unifiedWsAudio) {
       try {
         const buf = Buffer.from(chunkBuffer);
-        unifiedSessionWS.send(buf);
+        if (buf.length === 0) return;
+        unifiedSessionWS.send(buildAudioFrame(buf, captureTs));
         audioChunkCount++;
         if (audioChunkCount === 1 || audioChunkCount % 200 === 0) {
           console.log(`[Live STT] Streaming audio to backend (${audioChunkCount} chunks, ${buf.length} bytes each)`);
@@ -998,7 +1016,7 @@ function createWindow() {
         audio_source: config?.audio_source || 'browser_tab_audio',
         job_description_id: config?.job_description_id || null
       };
-      const pathWithQuery = userId ? `/api/sessions?user_id=${userId}` : '/api/sessions';
+      const pathWithQuery = userId ? `/api/v1/sessions?user_id=${userId}` : '/api/v1/sessions';
       const { data, status } = await backendRequest('POST', pathWithQuery, payload);
       if (status >= 400 || !data?.id) {
         throw new Error(data?.detail || 'Failed to create session on FastAPI backend');
@@ -1018,7 +1036,7 @@ function createWindow() {
   // Update a session on the backend (e.g. save duration and complete status)
   ipcMain.handle('update-backend-session', async (event, sessionId, updateData) => {
     try {
-      const { data, status } = await backendRequest('PATCH', `/api/sessions/${sessionId}`, updateData);
+      const { data, status } = await backendRequest('PATCH', `/api/v1/sessions/${sessionId}`, updateData);
       if (status >= 400) {
         throw new Error(data?.detail || 'Failed to update session');
       }
@@ -1045,7 +1063,7 @@ function createWindow() {
         content: blockData.content || '',
         source: blockData.source || 'browser_audio'
       };
-      const { data, status } = await backendRequest('POST', '/api/transcripts', payload);
+      const { data, status } = await backendRequest('POST', '/api/v1/transcripts', payload);
       if (status >= 400) {
         console.error('[Backend IPC] save-transcript-block request failed:', { status, data });
         throw new Error(data?.detail || (typeof data === 'string' ? data : null) || 'Failed to save transcript block');
@@ -1063,7 +1081,7 @@ function createWindow() {
       const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
       if (!backendUrl) throw new Error('BACKEND_URL not configured');
 
-      const url = new URL('/api/screenshot', backendUrl);
+      const url = new URL('/api/v1/screenshot', backendUrl);
       const useHttps = url.protocol === 'https:';
       const lib = useHttps ? https : require('http');
 
@@ -1112,7 +1130,9 @@ function createWindow() {
         path: url.pathname,
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': bodyBuffer.length
+          'Content-Length': bodyBuffer.length,
+          // The backend requires login for screenshots and checks that the session is ours.
+          ...(desktopAuthToken ? { Authorization: `Bearer ${desktopAuthToken}` } : {})
         }
       };
 
@@ -1217,7 +1237,7 @@ function createWindow() {
       };
 
       const { data, status } = await backendRequest(
-        'POST', '/api/answer',
+        'POST', '/api/v1/answer',
         payload,
         token
       );
@@ -1320,7 +1340,7 @@ function createWindow() {
       const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
       if (!backendUrl) throw new Error('BACKEND_URL not configured.');
 
-      const url = new URL('/api/answer/stream', backendUrl);
+      const url = new URL('/api/v1/answer/stream', backendUrl);
       const useHttps = url.protocol === 'https:';
       const lib = useHttps ? https : require('http');
       const bodyStr = JSON.stringify(payload);
@@ -1406,6 +1426,7 @@ function createWindow() {
   // ── LLD v1.3 Unified Session WebSocket Gateway (with draining reconnect & cancellation) ──
   let unifiedSessionWS = null;
   let unifiedSessionId = '';
+  let unifiedWsDraining = false; // server said SERVER_DRAINING: the next close is a planned restart
   let unifiedWsAudio = false;   // true when this socket carries live audio (start-transcription)
   let unifiedWsReconnectAttempts = 0;
   let unifiedWsShouldReconnect = false;
@@ -1447,6 +1468,8 @@ function createWindow() {
       if (opts.language) params.set('language', opts.language);
       if (opts.encoding) params.set('encoding', opts.encoding);
       if (opts.sampleRate) params.set('sample_rate', String(opts.sampleRate));
+      params.set('channel', 'desktop');
+      params.set('framing', 'rm1');
     }
     // A stop/disconnect/restart may have happened while the ticket request was in flight.
     if (generation !== unifiedWsGeneration) return;
@@ -1463,6 +1486,7 @@ function createWindow() {
         unifiedWsReconnectAttempts = 0;
         // Sequence numbers are per server process; a new socket starts a new stream.
         unifiedLastSeq = 0;
+        if (opts) { audioFrameSeq = 0; lastAudioCaptureTs = 0; }
         if (opts && sender && !sender.isDestroyed()) {
           sender.send('transcription-status', { status: 'listening', provider: 'backend' });
         }
@@ -1482,9 +1506,14 @@ function createWindow() {
             if (msg.sequence <= unifiedLastSeq && msg.event !== 'heartbeat.pong') return;
             unifiedLastSeq = msg.sequence;
           }
-          if (msg.event === 'error' && msg.code === 'SERVER_DRAINING') {
+          if ((msg.event === 'error' || msg.type === 'error') && msg.code === 'SERVER_DRAINING') {
+            unifiedWsDraining = true;
+            if (sender && !sender.isDestroyed()) sender.send('unified-ws-event', msg);
             ws.close(1012, 'Server draining');
             return;
+          }
+          if (msg.event === 'session.resumed' || msg.type === 'session.resumed') {
+            unifiedWsReconnectAttempts = 0;
           }
           if (sender && !sender.isDestroyed()) {
             sender.send('unified-ws-event', msg);
@@ -1519,9 +1548,11 @@ function createWindow() {
           return;
         }
         if (unifiedWsShouldReconnect && unifiedWsReconnectAttempts < 5) {
-          unifiedWsReconnectAttempts += 1;
-          const baseDelay = Math.min(8000, 500 * Math.pow(2, unifiedWsReconnectAttempts - 1));
-          const jitter = Math.floor(Math.random() * 400);
+          const draining = unifiedWsDraining;
+          unifiedWsDraining = false;
+          if (!draining) unifiedWsReconnectAttempts += 1;
+          const baseDelay = draining ? 500 : Math.min(8000, 500 * Math.pow(2, unifiedWsReconnectAttempts - 1));
+          const jitter = Math.floor(Math.random() * (draining ? 2000 : 400));
           setTimeout(() => {
             if (unifiedWsShouldReconnect && unifiedSessionWS === ws) openUnifiedSessionWS(sender, sessionId, token, opts);
           }, baseDelay + jitter);
@@ -1827,7 +1858,7 @@ function createWindow() {
       activeSessionStartTime = null;
       console.log(`[Stealth Main] Auto-saving active session ${sessId} with duration ${elapsed}s...`);
       try {
-        await backendRequest('PATCH', `/api/sessions/${sessId}`, {
+        await backendRequest('PATCH', `/api/v1/sessions/${sessId}`, {
           status: 'completed',
           duration_seconds: elapsed
         });

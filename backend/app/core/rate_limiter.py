@@ -107,10 +107,10 @@ def rate_limit(max_requests: int = 60, window_seconds: int = 60, key_prefix: str
 
         if redis_cache._redis_available and redis_cache._client:
             try:
-                rkey = f"rm:ratelimit:{limit_key}:{int(time.time() // window_seconds)}"
-                cnt = await redis_cache._client.incr(rkey)
-                if cnt == 1:
-                    await redis_cache._client.expire(rkey, window_seconds)
+                from app.cache.keys import K
+                tenant = str(current_user.id) if current_user is not None else "public"
+                rkey = K.rate_limit(tenant, limit_key, int(time.time() // window_seconds))
+                cnt = await redis_cache.incr_window(rkey, window_seconds)
                 allowed = cnt <= max_requests
                 remaining = max(0, max_requests - cnt)
             except Exception:

@@ -79,7 +79,7 @@ def test_cached_transcript_keeps_only_the_recent_tail():
 def test_question_version_resumes_from_postgres_after_cache_loss(db):
     from app.cache.redis import ValkeySessionCoordinator
     from app.db.models import QuestionEvent
-    sid = f"s-{uuid.uuid4()}"
+    sid = str(uuid.uuid4())
 
     async def run():
         async with db() as s:
@@ -125,9 +125,9 @@ def test_transcript_retention_purges_only_old_rows(db):
 
     async def seed():
         async with db() as s:
-            s.add(TranscriptSegment(session_id="a", raw_text="old", created_at=old))
-            s.add(TranscriptSegment(session_id="a", raw_text="new"))
-            s.add(ConversationTurn(session_id="a", question_id="q", final_question="old?", created_at=old))
+            s.add(TranscriptSegment(session_id="00000000-0000-4000-8000-000000000041", raw_text="old", created_at=old))
+            s.add(TranscriptSegment(session_id="00000000-0000-4000-8000-000000000041", raw_text="new"))
+            s.add(ConversationTurn(session_id="00000000-0000-4000-8000-000000000041", question_id="q", final_question="old?", created_at=old))
             await s.commit()
     asyncio.run(seed())
     res = asyncio.run(execute_transcript_retention({"retention_days": 90}))
@@ -294,7 +294,7 @@ def test_deleting_a_resume_removes_only_its_own_derived_data(db):
             await s.commit()
             return out
     out = asyncio.run(run())
-    assert out == {"embeddings": 1, "resumes": 1}
+    assert out == {"embeddings": 1, "objects": 0, "resumes": 1}  # no stored original in this test
     assert _count(db, Resume) == 1 and _count(db, SemanticEmbedding, SemanticEmbedding.source_id == str(r2)) == 1
     assert _count(db, User) == 1  # the account is untouched
 

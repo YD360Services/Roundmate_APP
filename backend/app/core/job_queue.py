@@ -28,6 +28,22 @@ MAINTENANCE_INTERVAL_S = 5 * 60
 _LOCAL_IDEMPOTENCY_MAX = 10_000
 
 
+
+def _is_uuid(value: Any) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _job_metric(name: str) -> None:
+    try:
+        from app.core.telemetry import metrics_registry
+        metrics_registry.incr(name)
+    except Exception:
+        pass
+
 @dataclass
 class Job:
     id: str
@@ -198,12 +214,14 @@ class JobQueueManager:
         try:
             await handler(job.payload)
             job.status = "COMPLETED"
+            _job_metric("jobs.completed")
             return True
         except Exception as exc:
             job.retry_count += 1
             job.error = type(exc).__name__  # no payload/content in the stored error
             if job.retry_count <= job.max_retries:
                 job.status = "PENDING"
+                _job_metric("jobs.retried")
                 await self._queue.put(job)
             else:
                 job.status = "DEAD_LETTER"
@@ -211,6 +229,7 @@ class JobQueueManager:
             return False
 
     async def _dead_letter(self, job: Job) -> None:
+        _job_metric("jobs.dead_lettered")
         """Keep the job for replay: in memory, and durably in Valkey (rm:arq:dlq) so a deploy doesn't lose it."""
         self._failed_jobs[job.id] = job
         from app.cache.redis import redis_cache
@@ -323,6 +342,16 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
     user_id = payload.get("user_id")
     storage_key = payload.get("storage_key")
     session_id = payload.get("session_id")
+    # Scope (LLD #49): "session" = that session only; "data" = all interview data, account kept;
+    # "account" = data + the users row. Jobs queued before scopes existed carried a session_id with the
+    # user_id, and must not wipe the whole account for a one-session request.
+    scope = payload.get("scope") or ("session" if session_id else "data")
+    request_id = payload.get("deletion_request_id")
+
+    if scope == "session":
+        result = await _delete_one_owned_session(user_id, session_id)
+        await _finish_deletion_request(request_id, "completed", result.get("stores", []))
+        return result
 
     deleted_stores = []
     if storage_key:
@@ -330,9 +359,9 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
         deleted_stores.append("object_storage")
 
     if session_id:
-        await redis_cache.delete_cached_item(f"session:{session_id}")
-        await redis_cache.delete_cached_item(f"transcript:{session_id}")
-        await redis_cache.delete_cached_item(f"rm:session:{session_id}:conv_state")
+        from app.cache.keys import session_keys
+        for _k in session_keys(session_id):
+            await redis_cache.delete_cached_item(_k)
         deleted_stores.append("valkey_session_cache")
 
     if user_id or tenant_id:
@@ -368,6 +397,8 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 async with database.SessionLocal() as db:
                     if user_id:
                         await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.user_id == str(user_id)))
+                        from app.services.rag_service import _bump_corpus
+                        await _bump_corpus(str(user_id))
                         await db.execute(delete(CandidateProject).where(CandidateProject.user_id == str(user_id)))
                         await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))
                         await db.execute(delete(Notification).where(Notification.user_id == str(user_id)))
@@ -401,8 +432,30 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 await db.execute(delete(SessionModel).where(SessionModel.id.in_(sess_ids)))
                         except ValueError:
                             pass
-                    if tenant_id:
-                        await db.execute(delete(SourceProvenance).where(SourceProvenance.tenant_id == str(tenant_id)))
+                    # LLD #33: contributed interview questions go too, and the patterns they fed are rebuilt.
+                    if user_id:
+                        from app.services.interview_intelligence import purge_user
+                        if await purge_user(db, str(user_id)):
+                            deleted_stores.append("interview_intelligence")
+                    # LLD #52: stored originals go with the data (provenance rows name them).
+                    from app.services.object_storage import delete_tenant_objects
+                    # tenant_id/user_id columns are uuid (migration 0012): a non-UUID owner can't match any row.
+                    for _owner in {str(o) for o in (tenant_id, user_id) if o and _is_uuid(o)}:
+                        if await delete_tenant_objects(db, _owner):
+                            deleted_stores.append("object_storage")
+                        await db.execute(delete(SourceProvenance).where(SourceProvenance.tenant_id == _owner))
+                    if scope == "account" and user_id:
+                        from app.db.models import TokenLedger
+                        import hashlib as _hashlib
+                        # Ledger rows stay for accounting, de-identified (no user link, no session link).
+                        anon = "deleted:" + _hashlib.sha256(str(user_id).encode()).hexdigest()[:32]
+                        await db.execute(update(TokenLedger).where(TokenLedger.user_id == str(user_id))
+                                         .values(user_id=anon, session_id=None, created_by=None))
+                        try:
+                            await db.execute(delete(User).where(User.id == _uuid.UUID(str(user_id))))
+                            deleted_stores.append("account")
+                        except ValueError:
+                            pass
                     await db.commit()
                     deleted_stores.append("postgres_all_user_data")
             # Ephemeral state for every deleted session (cache loss must not leave personal data behind).
@@ -413,15 +466,61 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
             if purge_session_ids:
                 deleted_stores.append("valkey_user_sessions")
             if user_id:
-                await redis_cache.delete_cached_item(f"active_login:{user_id}")
-                await redis_cache.delete_cached_item(f"active_login_device:{user_id}")
-                await redis_cache.delete_cached_item(f"rm:user:{user_id}:ws_count")
+                from app.cache.keys import K
+                for _k in [K.active_login(user_id), K.active_device(user_id), K.ws_count(user_id), *K.legacy_user_keys(user_id)]:
+                    await redis_cache.delete_cached_item(_k)
         except Exception as e:
             # Raise so the queue retries (handlers are idempotent; LLD #48). Never report success on a partial delete.
             logger.error(f"[PrivacyDeletion] cleanup failed ({type(e).__name__}); will retry")
+            await _finish_deletion_request(request_id, "failed", deleted_stores, error=type(e).__name__)
             raise
 
+    await _finish_deletion_request(request_id, "completed", deleted_stores)
     return {"status": "deleted", "stores": deleted_stores}
+
+
+async def _delete_one_owned_session(user_id: Optional[str], session_id: Optional[str]) -> Dict[str, Any]:
+    """Delete one session (and only it) if it belongs to user_id."""
+    import uuid as _uuid
+    from app.db import database
+    from app.db.models import Session as SessionModel
+    from app.services.scoped_deletion import delete_session_cascade
+    try:
+        sid = _uuid.UUID(str(session_id))
+    except (ValueError, TypeError):
+        return {"status": "skipped", "stores": []}
+    async with database.SessionLocal() as db:
+        sess = await db.get(SessionModel, sid)
+        if sess is None or (user_id and str(sess.user_id) != str(user_id)):
+            return {"status": "skipped", "stores": []}
+        counts = await delete_session_cascade(db, sid)
+        await db.commit()
+    return {"status": "deleted", "stores": sorted(counts)}
+
+
+async def _finish_deletion_request(request_id: Optional[str], status: str, stores: List[str],
+                                   error: Optional[str] = None) -> None:
+    """Mark the durable deletion record (LLD #49). Never raises."""
+    if not request_id:
+        return
+    try:
+        import json as _json
+        import uuid as _uuid
+        from datetime import datetime as _dt
+        from app.db import database
+        from app.db.models import DeletionRequest
+        async with database.SessionLocal() as db:
+            row = await db.get(DeletionRequest, _uuid.UUID(str(request_id)))
+            if row is None or row.status == "completed":
+                return
+            row.status = status
+            row.stores = _json.dumps(sorted(set(stores)))
+            row.error = (error or None) and str(error)[:100]
+            if status == "completed":
+                row.completed_at = _dt.utcnow()
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"[PrivacyDeletion] could not update deletion record ({type(e).__name__})")
 
 
 # Only these source types may be stored without an owner (curated, non-personal shared corpora).
@@ -477,6 +576,18 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 # Deleted (or not owned) before the job ran: nothing to index. Not an error, so no retry.
                 return {"status": "skipped", "reason": "source_missing"}
             text = payload.get("content", "")  # public seed sources (interview_bank) still pass text
+        text_source = "db"
+        if source_type in ("resume", "knowledge"):
+            # LLD #34: the stored original is the source of truth. Re-extract from it when it exists and
+            # passes its checksum; otherwise (no S3, missing, unreadable, empty) keep the Postgres text.
+            from app.services.document_text import extract_text_from_bytes
+            from app.services.object_storage import load_original
+            original = await load_original(db, source_id, payload.get("user_id"))
+            if original:
+                extracted = await asyncio.to_thread(extract_text_from_bytes, original)
+                if extracted.strip():
+                    text, text_source = extracted, "original"
+        _job_metric(f"jobs.ingest_from_{text_source}")
         checksum = content_checksum(text)
         prior = (await db.execute(
             select(SemanticEmbedding.metadata_json).where(
@@ -491,17 +602,17 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             source_type=source_type,
             source_id=source_id,
             text=text,
-            metadata={"checksum": checksum},
+            metadata={"checksum": checksum, "text_source": text_source},
         )
         await db.commit()
-    return {"status": "indexed", "chunks": count, "checksum": checksum}
+    return {"status": "indexed", "chunks": count, "checksum": checksum, "text_source": text_source}
 
 
 async def execute_session_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Generates and persists an end-of-session interview summary."""
     from app.db import database
     from app.db.repositories import SessionRepository
-    from app.api.sessions import generate_session_summary_if_needed
+    from app.services.session_summary import generate_session_summary_if_needed
     sid = payload.get("session_id")
     if not sid or database.SessionLocal is None:
         return {"status": "skipped"}
@@ -587,3 +698,12 @@ job_queue.register_handler("session_summary", execute_session_summary)
 job_queue.register_handler("candidate_profile_refresh", execute_candidate_profile_refresh)
 job_queue.register_handler("usage_reconciliation", execute_usage_reconciliation)
 job_queue.register_handler("transcript_retention", execute_transcript_retention)
+
+
+async def execute_interview_experience_process(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """LLD #33 interview.experience.process: consent re-checked, then patterns rebuilt."""
+    from app.services.interview_intelligence import process_experience
+    return await process_experience(str(payload.get("experience_id") or ""))
+
+
+job_queue.register_handler("interview_experience_process", execute_interview_experience_process)

@@ -33,10 +33,10 @@ def test_asr_gap_is_persisted_without_invented_text(monkeypatch):
             await conn.run_sync(Base.metadata.create_all)
         Session = async_sessionmaker(engine, expire_on_commit=False)
         monkeypatch.setattr(db_mod, "SessionLocal", Session)
-        gap_id = await ws_mod._persist_gap("sess-gap", {"user_id": "u1"}, "asr_disconnected:ConnectionClosed")
+        gap_id = await ws_mod._persist_gap("00000000-0000-4000-8000-000000000031", {"user_id": "00000000-0000-4000-8000-000000000032"}, "asr_disconnected:ConnectionClosed")
         await ws_mod._close_gap(gap_id, started_at=0.0)
         async with Session() as db:
-            seg = (await db.execute(select(TranscriptSegment).where(TranscriptSegment.session_id == "sess-gap"))).scalar_one()
+            seg = (await db.execute(select(TranscriptSegment).where(TranscriptSegment.session_id == "00000000-0000-4000-8000-000000000031"))).scalar_one()
         assert seg.is_gap and seg.raw_text == "" and seg.gap_reason.startswith("asr_disconnected")
         assert seg.duration_seconds and seg.duration_seconds > 0
         await engine.dispose()

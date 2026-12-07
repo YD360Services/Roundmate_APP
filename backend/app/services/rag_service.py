@@ -22,6 +22,24 @@ class _PgVector(UserDefinedType):
         return f"vector({DEFAULT_EMBEDDING_DIM})"
 
 
+EVIDENCE_TTL_S = 300
+
+
+def _evidence_fingerprint(query: str, top_k: int, include_public: bool, source_types: Optional[List[str]]) -> str:
+    import hashlib
+    norm = " ".join(query.lower().split())
+    raw = json.dumps([norm, top_k, include_public, sorted(source_types or [])], separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+async def _bump_corpus(tenant_id: Optional[str]) -> None:
+    try:
+        from app.cache.redis import redis_cache
+        await redis_cache.bump_corpus_version(tenant_id)
+    except Exception as e:
+        logger.warning(f"[RAGService] corpus version bump failed ({type(e).__name__})")
+
+
 def _dialect_name(db: AsyncSession) -> str:
     bind = db.bind
     return bind.dialect.name if bind is not None else ""
@@ -185,6 +203,7 @@ class RAGService:
         await db.flush()
         await _store_pgvector(db, to_mirror)
         await db.commit()
+        await _bump_corpus(str(user_id) if user_id else "public")
         logger.info(f"[RAGService] Successfully indexed {count} chunks for {source_type} id={source_id}")
         return count
 
@@ -371,9 +390,39 @@ class RAGService:
         if not query or not query.strip():
             return []
 
+        # LLD #38: tenant-scoped, versioned evidence cache. The key is a fingerprint of the query and
+        # options (never the text itself); the envelope carries the corpus version, so evidence cached
+        # before any document of this tenant (or a shared one) changed is ignored.
+        effective_owner = tenant_id or user_id
+        cache_fp = cache_version = None
+        if effective_owner:
+            from app.cache.redis import redis_cache
+            from app.core.telemetry import metrics_registry
+            cache_fp = _evidence_fingerprint(query, top_k, include_public, source_types)
+            try:
+                cache_version = await redis_cache.corpus_version(str(effective_owner), include_public)
+                cached = await redis_cache.get_versioned_evidence(str(effective_owner), cache_fp, cache_version, cache_fp)
+            except Exception:
+                cached = None
+            if isinstance(cached, list):
+                metrics_registry.incr("cache.evidence_hit")
+                return cached
+            metrics_registry.incr("cache.evidence_miss")
+        result_chunks = await self._retrieve_hybrid_uncached(db, query, effective_owner, top_k, include_public, source_types)
+        if effective_owner and cache_fp and cache_version is not None:
+            try:
+                await redis_cache.set_versioned_evidence(str(effective_owner), cache_fp, result_chunks, cache_version,
+                                                         cache_fp, ttl_seconds=EVIDENCE_TTL_S)
+            except Exception:
+                pass
+        return result_chunks
+
+    async def _retrieve_hybrid_uncached(
+        self, db: AsyncSession, query: str, effective_owner: Optional[str], top_k: int,
+        include_public: bool, source_types: Optional[List[str]],
+    ) -> List[Dict[str, Any]]:
         stmt = select(SemanticEmbedding)
         conditions = []
-        effective_owner = tenant_id or user_id
         if effective_owner:
             if include_public:
                 conditions.append(or_(SemanticEmbedding.user_id == str(effective_owner), SemanticEmbedding.user_id.is_(None)))
@@ -446,7 +495,13 @@ class ParallelRetrievalOrchestrator:
         if not tasks:
             return results
 
-        done, pending = await asyncio.wait(tasks.values(), timeout=timeout_s)
+        try:
+            done, pending = await asyncio.wait(tasks.values(), timeout=timeout_s)
+        except asyncio.CancelledError:
+            # LLD #26: a cancelled generation cancels its retrieval adapters too (they are separate tasks).
+            for t in tasks.values():
+                t.cancel()
+            raise
         task_to_name = {t: n for n, t in tasks.items()}
 
         for t in done:

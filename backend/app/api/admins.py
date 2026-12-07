@@ -324,3 +324,14 @@ async def grant_user_tokens(
     await db.refresh(user)
     logger.info(f"[Admin] token grant user_id={user.id} delta={body.tokens}")
     return await ent.summary(db, user)
+
+
+@router.get("/admins/metrics")
+async def get_metrics(format: str = "json", admin: User = Depends(require_admin_user)):
+    """LLD #58: every catalogued metric with its current value (this process only; counters reset on
+    restart). `?format=prometheus` returns the Prometheus text format for a scraper."""
+    from fastapi.responses import PlainTextResponse
+    from app.core.telemetry import metrics_registry
+    if format == "prometheus":
+        return PlainTextResponse(metrics_registry.prometheus_text(), media_type="text/plain; version=0.0.4")
+    return {"metrics": metrics_registry.catalogue_view(), "uncatalogued": sorted(metrics_registry.uncatalogued)}

@@ -1,11 +1,12 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, DateTime, Integer, CHAR, TypeDecorator, Float, LargeBinary
+from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 from app.db.database import Base
+from app.db.types import UTCDateTime, UUIDStr
 
 class GUID(TypeDecorator):
     """Platform-independent GUID type.
@@ -52,16 +53,16 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     plan: Mapped[str] = mapped_column(String(50), default="Free")
     active_session_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # sha256 hash (app/core/session_tokens.py)
-    active_session_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    active_session_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     # Entitlements (option A): server-side source of truth; every change is in token_ledger.
     tokens_balance: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
     tokens_used: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
     subscription_plan: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # weekly|monthly|yearly|lifetime
-    subscription_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    subscription_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     active_device_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
-    last_active_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
     sessions: Mapped[List["Session"]] = relationship("Session", back_populates="user", cascade="all, delete-orphan")
@@ -80,8 +81,8 @@ class JobDescription(Base):
     role_name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     user: Mapped[Optional["User"]] = relationship("User", back_populates="job_descriptions")
     sessions: Mapped[List["Session"]] = relationship("Session", back_populates="job_description")
@@ -99,11 +100,11 @@ class Session(Base):
     language: Mapped[str] = mapped_column(String(100), default="English")
     audio_source: Mapped[str] = mapped_column(String(100), default="browser_tab_audio")
     status: Mapped[str] = mapped_column(String(50), default="active")
-    started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
@@ -128,7 +129,7 @@ class TranscriptBlock(Base):
     speaker: Mapped[str] = mapped_column(String(100), nullable=False)  # 'interviewer', 'you', 'system', 'full_session'
     content: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(100), default="browser_audio")  # 'browser_audio', 'system_audio', 'mixed_audio', 'manual', 'session_end_flush'
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
     session: Mapped["Session"] = relationship("Session", back_populates="transcript_blocks")
 
@@ -141,7 +142,7 @@ class QuestionAnswer(Base):
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str] = mapped_column(String(100), nullable=False)  # 'transcript', 'manual', 'screenshot'
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
     session: Mapped["Session"] = relationship("Session", back_populates="question_answers")
 
@@ -154,7 +155,7 @@ class Resume(Base):
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     parsed_content: Mapped[str] = mapped_column(Text, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    uploaded_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
     
     introduction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     professional_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -173,7 +174,7 @@ class KnowledgeDocument(Base):
     document_name: Mapped[str] = mapped_column(String(255), nullable=False)
     document_type: Mapped[str] = mapped_column(String(100), default="text")
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    uploaded_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
     user: Mapped[Optional["User"]] = relationship("User", back_populates="knowledge_documents")
 
@@ -189,7 +190,7 @@ class MockInterview(Base):
     jd: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     duration: Mapped[str] = mapped_column(String(100), nullable=False)
     history_json: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
     user: Mapped[Optional["User"]] = relationship("User", back_populates="mock_interviews")
 
@@ -199,7 +200,77 @@ class AdminEmail(Base):
     
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+
+
+class IntelligenceConsent(Base):
+    """Opt-in to shared Interview Intelligence (LLD #32). One row per user; the durable source of truth
+    (the cache only mirrors it). Withdrawal is recorded, never silently reset by other writes."""
+    __tablename__ = "intelligence_consents"
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="declined")  # consented | declined | withdrawn
+    basis: Mapped[str] = mapped_column(String(50), nullable=False, default="explicit_opt_in")
+    policy_version: Mapped[str] = mapped_column(String(20), nullable=False, default="2026-12")
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    withdrawn_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+
+class InterviewExperience(Base):
+    """One contributed interview question (LLD #33). Private until processed under valid consent; the
+    stored text is anonymized. user_id links it for withdrawal/deletion and is never exposed in patterns."""
+    __tablename__ = "interview_experiences"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)  # NULL for curated public bank
+    session_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(30), nullable=False)  # consented_session | user_contributed | curated_public_bank
+    company: Mapped[Optional[str]] = mapped_column(String(120), index=True, nullable=True)
+    role: Mapped[Optional[str]] = mapped_column(String(120), index=True, nullable=True)
+    stage: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    question_text: Mapped[str] = mapped_column(Text, nullable=False)        # anonymized on write
+    topic: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")  # pending | processed | skipped
+    skip_reason: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
+    processed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+
+class InterviewQuestionPattern(Base):
+    """Aggregated, anonymized pattern (LLD #33): how often a topic was reported for a company/role/stage
+    segment. Rebuilt from the current processed experiences, so a withdrawal or deletion removes its
+    contribution. Labeled as a RoundMate dataset observation, not official company data."""
+    __tablename__ = "interview_question_patterns"
+    __table_args__ = (UniqueConstraint("segment_key", "topic", name="uq_interview_pattern_segment_topic"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    segment_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)  # sha256(company|role|stage)[:64]
+    company: Mapped[str] = mapped_column(String(120), nullable=False, default="all")
+    role: Mapped[str] = mapped_column(String(120), nullable=False, default="all")
+    stage: Mapped[str] = mapped_column(String(60), nullable=False, default="all")
+    topic: Mapped[str] = mapped_column(String(120), nullable=False)
+    source_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    example_question: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # anonymized, only shown when k-anonymous
+    freshness_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+
+
+class DeletionRequest(Base):
+    """Durable record of a privacy deletion (LLD #49): what was asked, and when it finished.
+
+    Holds no personal data: the subject is a SHA-256 of the user id (so the record survives an
+    account deletion and the owner can still check it), and `stores` lists store names only.
+    """
+    __tablename__ = "deletion_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    subject_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    scope: Mapped[str] = mapped_column(String(20), nullable=False)        # session | data | account
+    status: Mapped[str] = mapped_column(String(20), default="scheduled", nullable=False)  # scheduled | completed | failed
+    job_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    stores: Mapped[Optional[str]] = mapped_column(Text, nullable=True)    # JSON list of store names
+    error: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
 
 
 class TokenLedger(Base):
@@ -217,13 +288,13 @@ class TokenLedger(Base):
     kind: Mapped[str] = mapped_column(String(20), nullable=False)  # purchase|grant|adjust|charge
     amount: Mapped[float] = mapped_column(Float, default=0.0)      # tokens; negative for charges
     balance_after: Mapped[float] = mapped_column(Float, default=0.0)
-    session_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    session_id: Mapped[Optional[str]] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="SET NULL"), index=True, nullable=True)
     block_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     external_ref: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     plan_id: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     reason: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     created_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 class PlanLimit(Base):
@@ -237,7 +308,7 @@ class PlanLimit(Base):
     max_concurrent_sockets: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     max_session_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class Notification(Base):
@@ -253,7 +324,7 @@ class Notification(Base):
     duration: Mapped[int] = mapped_column(Integer, default=4500)
     target_screen: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     target_tab: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
 
 class SupportTicket(Base):
@@ -269,16 +340,16 @@ class SupportTicket(Base):
     priority: Mapped[str] = mapped_column(String(50), default="Medium")
     created_time: Mapped[str] = mapped_column(String(100), default="Recently")
     messages_json: Mapped[str] = mapped_column(Text, default="[]")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class AITokenUsage(Base):
     __tablename__ = "ai_token_usage"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
-    session_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    user_id: Mapped[Optional[str]] = mapped_column(UUIDStr, ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True)
+    session_id: Mapped[Optional[str]] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="SET NULL"), index=True, nullable=True)
     endpoint: Mapped[str] = mapped_column(String(100), default="/api/answer/stream")
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     provider: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -289,7 +360,7 @@ class AITokenUsage(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     trace_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     generation_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 class PlatformHealthCheck(Base):
@@ -303,13 +374,13 @@ class PlatformHealthCheck(Base):
 
     platform_id: Mapped[str] = mapped_column(String(50), primary_key=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
-    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    checked_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     result: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     troubleshooting: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class PlatformTestReport(Base):
@@ -322,8 +393,8 @@ class PlatformTestReport(Base):
 
     platform_id: Mapped[str] = mapped_column(String(50), primary_key=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False)  # operational | warning | failed
-    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    finished_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -332,7 +403,7 @@ class PlatformTestReport(Base):
     total_count: Mapped[int] = mapped_column(Integer, default=0)
     host: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class PlatformTestScreenshot(Base):
@@ -349,7 +420,7 @@ class PlatformTestScreenshot(Base):
     content_type: Mapped[str] = mapped_column(String(50), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
 
 class SemanticEmbedding(Base):
@@ -360,7 +431,7 @@ class SemanticEmbedding(Base):
     __tablename__ = "semantic_embeddings"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    user_id: Mapped[Optional[str]] = mapped_column(UUIDStr, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True)
     source_type: Mapped[str] = mapped_column(String(100), index=True, nullable=False)  # 'resume', 'knowledge_document', 'interview_bank', 'session_qa'
     source_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
     chunk_index: Mapped[int] = mapped_column(Integer, default=0)
@@ -372,7 +443,7 @@ class SemanticEmbedding(Base):
     # On Postgres the same vector is also stored in `embedding_vec vector(768)` (raw SQL, migration 0006).
     embedding_model: Mapped[Optional[str]] = mapped_column(String(100), index=True, nullable=True)
     metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 # =====================================================================
@@ -384,8 +455,8 @@ class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    session_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    tenant_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    session_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="CASCADE"), index=True, nullable=False)
+    tenant_id: Mapped[Optional[str]] = mapped_column(UUIDStr, index=True, nullable=True)
     sequence: Mapped[int] = mapped_column(Integer, default=0)
     speaker: Mapped[str] = mapped_column(String(100), default="interviewer")
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
@@ -404,7 +475,7 @@ class TranscriptSegment(Base):
     # and JSON {"replacements": [...], "asr_alternatives": [...]}. raw_text is never modified.
     correction_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     correction_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 class ConversationTurn(Base):
@@ -412,8 +483,8 @@ class ConversationTurn(Base):
     __tablename__ = "conversation_turns"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    session_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    tenant_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    session_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="CASCADE"), index=True, nullable=False)
+    tenant_id: Mapped[Optional[str]] = mapped_column(UUIDStr, index=True, nullable=True)
     turn_index: Mapped[int] = mapped_column(Integer, default=0)
     question_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     final_question: Mapped[str] = mapped_column(Text, nullable=False)
@@ -424,7 +495,7 @@ class ConversationTurn(Base):
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     # Follow-up/pronoun resolution (LLD #29): JSON {resolved, bound_entity, confidence, evidence}.
     resolution_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 class QuestionEvent(Base):
@@ -432,13 +503,13 @@ class QuestionEvent(Base):
     __tablename__ = "question_events"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    session_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    session_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="CASCADE"), index=True, nullable=False)
     question_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     question_version: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(50), default="predicted")  # predicted, revised, finalized, superseded
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
 
 
 class QuestionPrediction(Base):
@@ -447,13 +518,13 @@ class QuestionPrediction(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     prediction_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    session_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    session_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="CASCADE"), index=True, nullable=False)
     question_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     predicted_question: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
     fingerprint: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     was_promoted: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
 
 class AnswerGeneration(Base):
@@ -462,21 +533,26 @@ class AnswerGeneration(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     generation_id: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    session_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    session_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("sessions.id", ondelete="CASCADE"), index=True, nullable=False)
     question_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     question_version: Mapped[int] = mapped_column(Integer, default=1)
     generation_version: Mapped[int] = mapped_column(Integer, default=1)
     is_provisional: Mapped[bool] = mapped_column(Boolean, default=False)
-    status: Mapped[str] = mapped_column(String(50), default="started")  # started, completed, cancelled, superseded, failed
+    status: Mapped[str] = mapped_column(String(50), default="started")  # started, completed, cancelled, failed; provisional outcome: promoted, superseded, discarded
     provider: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     model_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     context_fingerprint: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
-    superseded_by_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # The generation that replaced this one (answer_generations.generation_id); NULL if it is deleted.
+    superseded_by_id: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        ForeignKey("answer_generations.generation_id", ondelete="SET NULL", name="fk_answer_generations_superseded_by"),
+        nullable=True,
+    )
     answer_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Deterministic post-generation checks (LLD #15): "passed" | "flagged" | NULL (not run).
     validation_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
 
 
 class CandidateProfile(Base):
@@ -484,13 +560,13 @@ class CandidateProfile(Base):
     __tablename__ = "candidate_profiles"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    tenant_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    user_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    tenant_id: Mapped[Optional[str]] = mapped_column(UUIDStr, index=True, nullable=True)
     profile_version: Mapped[int] = mapped_column(Integer, default=1)
     skills_json: Mapped[str] = mapped_column(Text, default="[]")
     verified_facts_json: Mapped[str] = mapped_column(Text, default="[]")
     verification_status: Mapped[str] = mapped_column(String(50), default="imported")  # imported, user_confirmed
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class CandidateProject(Base):
@@ -499,14 +575,14 @@ class CandidateProject(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("candidate_profiles.id", ondelete="CASCADE"), nullable=False)
-    user_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(UUIDStr, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
     project_name: Mapped[str] = mapped_column(String(255), nullable=False)
     ownership_role: Mapped[str] = mapped_column(String(255), nullable=False)
     evidence_source: Mapped[str] = mapped_column(String(100), default="resume")  # resume, user_confirmed, session_statement
     tech_stack_json: Mapped[str] = mapped_column(Text, default="[]")
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
 
 class SourceProvenance(Base):
@@ -514,14 +590,14 @@ class SourceProvenance(Base):
     __tablename__ = "source_provenance"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
-    tenant_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    user_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    tenant_id: Mapped[str] = mapped_column(UUIDStr, index=True, nullable=False)
+    user_id: Mapped[Optional[str]] = mapped_column(UUIDStr, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True)
     document_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     access_scope: Mapped[str] = mapped_column(String(50), default="private")  # private, tenant, shared_opt_in
     document_version: Mapped[int] = mapped_column(Integer, default=1)
     checksum: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     storage_key: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)  # S3/R2 object key
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
 
 
 class LLMModelRegistryRecord(Base):
@@ -537,5 +613,5 @@ class LLMModelRegistryRecord(Base):
     output_cost_per_1m: Mapped[float] = mapped_column(Float, default=0.0)
     avg_ttft_ms: Mapped[int] = mapped_column(Integer, default=500)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

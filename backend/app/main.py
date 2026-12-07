@@ -27,6 +27,7 @@ from app.api.platform_health import router as platform_health_router
 from app.api.privacy import router as privacy_router
 from app.api.platform_reports import router as platform_reports_router
 from app.api.billing import router as billing_router
+from app.api.intelligence import router as intelligence_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -40,6 +41,11 @@ async def lifespan(app: FastAPI):
     await redis_cache.connect()
     from app.core.job_queue import job_queue
     await job_queue.start_workers()
+    # LLD #61: retry transcript writes that failed while Postgres was unreachable (bounded buffer).
+    import asyncio as _asyncio
+    from app.core.reliability import flush_loop
+    _reliability_task = _asyncio.create_task(flush_loop())
+    app.state.reliability_task = _reliability_task
     
     # Initialize database tables with fallback support
     from app.db.database import verify_and_initialize_db, close_database_pool
@@ -65,6 +71,20 @@ async def lifespan(app: FastAPI):
     logger.info("Cleaning up backend resources...")
     from app.api.websockets import graceful_drain_websockets
     await graceful_drain_websockets()
+    # LLD #61: stop the retry loop and make one last attempt to save buffered transcript rows.
+    _reliability_task.cancel()
+    try:
+        await _reliability_task
+    except BaseException:
+        pass
+    from app.core.reliability import segment_buffer, write_segment
+    if len(segment_buffer):
+        try:
+            await _asyncio.wait_for(segment_buffer.flush(write_segment), timeout=5.0)
+        except Exception:
+            pass
+        if len(segment_buffer):
+            logger.warning(f"[Reliability] {len(segment_buffer)} transcript segment(s) could not be saved before shutdown")
     await job_queue.stop_workers()
     await redis_cache.disconnect()
     await close_database_pool()
@@ -112,6 +132,11 @@ def create_app() -> FastAPI:
         lifespan=lifespan
     )
 
+    # Idempotency-Key + legacy-path deprecation headers (LLD #8). Added before CORS so it sits inside
+    # it: replayed responses still get CORS headers.
+    from app.core.idempotency import ApiContractMiddleware
+    application.add_middleware(ApiContractMiddleware)
+
     # Configure CORS
     application.add_middleware(
         CORSMiddleware,
@@ -155,11 +180,15 @@ def create_app() -> FastAPI:
         (privacy_router, "Privacy & Consent"),
         (platform_reports_router, "Platform Test Reports"),
         (billing_router, "Billing"),
+        (intelligence_router, "Interview Intelligence"),
     ]
+    # /api/v1 is the documented contract (one copy in the OpenAPI schema, which shared client types are
+    # generated from). The legacy /api alias stays mounted for the current web/desktop clients, hidden
+    # from the schema and answering with `Deprecation: true` + a successor `Link` (ApiContractMiddleware).
     for _r, _tag in _rest_routers:
-        application.include_router(_r, prefix=settings.API_V1_STR, tags=[_tag])
+        application.include_router(_r, prefix="/api/v1", tags=[_tag])
         if settings.API_V1_STR != "/api/v1":
-            application.include_router(_r, prefix="/api/v1", tags=[f"{_tag} v1"])
+            application.include_router(_r, prefix=settings.API_V1_STR, include_in_schema=False)
 
     application.add_api_route("/", root, methods=["GET", "HEAD"])
     return application

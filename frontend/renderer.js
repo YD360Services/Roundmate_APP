@@ -249,7 +249,7 @@ async function syncUserEmail(email) {
   if (!email) return;
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    const res = await fetch(`${base}/api/auth/google`, {
+    const res = await fetch(`${base}/api/v1/auth/google`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -332,7 +332,7 @@ async function loadDropdowns() {
 
     // Fetch resumes list
     try {
-      const resResumes = await fetch(`${base}/api/resumes?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
+      const resResumes = await fetch(`${base}/api/v1/resumes?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
         headers: getAuthHeaders()
       });
       if (resResumes.ok) {
@@ -358,7 +358,7 @@ async function loadDropdowns() {
 
     // Fetch knowledge/reference docs list
     try {
-      const resDocs = await fetch(`${base}/api/knowledge?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
+      const resDocs = await fetch(`${base}/api/v1/knowledge?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, {
         headers: getAuthHeaders()
       });
       if (resDocs.ok) {
@@ -657,9 +657,9 @@ async function loadRecentSessions() {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, { headers: getAuthHeaders() }).catch(() => null);
+    let res = await fetch(`${base}/api/v1/sessions?user_id=${encodeURIComponent(normalizeUserId(USER_ID))}`, { headers: getAuthHeaders() }).catch(() => null);
     if (!res || !res.ok) {
-      res = await fetch(`${base}/api/sessions`, { headers: getAuthHeaders() }).catch(() => null);
+      res = await fetch(`${base}/api/v1/sessions`, { headers: getAuthHeaders() }).catch(() => null);
     }
     if (!res || !res.ok) throw new Error(res ? `HTTP ${res.status}` : 'Backend unreachable');
     let sessions = await res.json();
@@ -744,7 +744,7 @@ async function loadRecentSessions() {
         if (s.job_description_id) {
           try {
             const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-            const jdRes = await fetch(`${base}/api/job-descriptions/${s.job_description_id}`, { headers: getAuthHeaders() });
+            const jdRes = await fetch(`${base}/api/v1/job-descriptions/${s.job_description_id}`, { headers: getAuthHeaders() });
             if (jdRes.ok) {
               const jdData = await jdRes.json();
               if (jdData && jdData.raw_text && setupJd) setupJd.value = jdData.raw_text;
@@ -774,8 +774,8 @@ async function loadRecentSessions() {
         try {
           const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
           const [tRes, aRes] = await Promise.all([
-            fetch(`${base}/api/sessions/${s.id}/transcripts`, { headers: getAuthHeaders() }),
-            fetch(`${base}/api/sessions/${s.id}/answers`, { headers: getAuthHeaders() })
+            fetch(`${base}/api/v1/sessions/${s.id}/transcripts`, { headers: getAuthHeaders() }),
+            fetch(`${base}/api/v1/sessions/${s.id}/answers`, { headers: getAuthHeaders() })
           ]);
 
           if (!tRes.ok) throw new Error(`Transcripts: HTTP ${tRes.status}`);
@@ -937,7 +937,7 @@ async function loadRecentSessions() {
           `);
 
           const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-          const res = await fetch(`${base}/api/sessions/${s.id}`, { headers: getAuthHeaders() });
+          const res = await fetch(`${base}/api/v1/sessions/${s.id}`, { headers: getAuthHeaders() });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const sessionDetail = await res.json();
 
@@ -1023,7 +1023,7 @@ async function loadRecentSessions() {
             if (overlay) overlay.remove();
             try {
               const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-              const deleteRes = await fetch(`${base}/api/sessions/${s.id}`, { method: 'DELETE', headers: getAuthHeaders() });
+              const deleteRes = await fetch(`${base}/api/v1/sessions/${s.id}`, { method: 'DELETE', headers: getAuthHeaders() });
               if (deleteRes.ok) {
                 await loadRecentSessions();
               } else {
@@ -1165,7 +1165,7 @@ async function loadDropdowns() {
     const normUserId = normalizeUserId(USER_ID);
 
     // Fetch Resumes
-    const resResume = await fetch(`${base}/api/resumes?user_id=${normUserId}`, {
+    const resResume = await fetch(`${base}/api/v1/resumes?user_id=${normUserId}`, {
       headers: getAuthHeaders()
     });
     if (resResume.ok) {
@@ -1182,7 +1182,7 @@ async function loadDropdowns() {
     }
 
     // Fetch Knowledge Documents (Filtered into Docs vs Prompts)
-    const resDocs = await fetch(`${base}/api/knowledge?user_id=${normUserId}`, {
+    const resDocs = await fetch(`${base}/api/v1/knowledge?user_id=${normUserId}`, {
       headers: getAuthHeaders()
     });
     if (resDocs.ok) {
@@ -1228,9 +1228,9 @@ async function loadRecentSessionsForStep2() {
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
     const normUserId = normalizeUserId(USER_ID);
-    let res = await fetch(`${base}/api/sessions?user_id=${encodeURIComponent(normUserId)}`, { headers: getAuthHeaders() }).catch(() => null);
+    let res = await fetch(`${base}/api/v1/sessions?user_id=${encodeURIComponent(normUserId)}`, { headers: getAuthHeaders() }).catch(() => null);
     if (!res || !res.ok) {
-      res = await fetch(`${base}/api/sessions`, { headers: getAuthHeaders() }).catch(() => null);
+      res = await fetch(`${base}/api/v1/sessions`, { headers: getAuthHeaders() }).catch(() => null);
     }
     if (!res || !res.ok) return;
     const sessions = await res.json();
@@ -1695,7 +1695,7 @@ if (modalPromptSave && promptModal) {
 
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/knowledge`, {
+      const res = await fetch(`${base}/api/v1/knowledge`, {
         method: 'POST',
         headers: getAuthHeaders({
           'Content-Type': 'application/json'
@@ -1767,7 +1767,7 @@ async function updateResumeJdScore() {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    const res = await fetch(`${base}/api/answers/transcript`, {
+    const res = await fetch(`${base}/api/v1/answers/transcript`, {
       method: 'POST',
       headers: getAuthHeaders({
         'Content-Type': 'application/json'
@@ -1825,7 +1825,7 @@ setupResumeFile.addEventListener('change', async () => {
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
     const _tok3 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
-    const res = await fetch(`${base}/api/resumes/upload`, {
+    const res = await fetch(`${base}/api/v1/resumes/upload`, {
       method: 'POST',
       headers: _tok3 ? { 'Authorization': `Bearer ${_tok3}` } : {},
       body: formData
@@ -1900,7 +1900,7 @@ setupDocFile.addEventListener('change', async () => {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    const res = await fetch(`${base}/api/knowledge/upload`, {
+    const res = await fetch(`${base}/api/v1/knowledge/upload`, {
       method: 'POST',
       headers: getAuthHeaders(),
       body: formData
@@ -2505,7 +2505,7 @@ if (editUploadResumeBtn && editResumeFile) {
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
       const _tok4 = (typeof AUTH_TOKEN !== 'undefined' && AUTH_TOKEN) ? AUTH_TOKEN : (localStorage.getItem('roundmate_token') || '');
-      const res = await fetch(`${base}/api/resumes/upload`, {
+      const res = await fetch(`${base}/api/v1/resumes/upload`, {
         method: 'POST',
         headers: _tok4 ? { 'Authorization': `Bearer ${_tok4}` } : {},
         body: formData
@@ -2570,7 +2570,7 @@ if (editUploadDocBtn && editDocFile) {
 
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/knowledge/upload`, { method: 'POST', headers: getAuthHeaders(), body: formData });
+      const res = await fetch(`${base}/api/v1/knowledge/upload`, { method: 'POST', headers: getAuthHeaders(), body: formData });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       backendDocs.push(data);
@@ -3797,8 +3797,11 @@ function ensureMediaRecorderRunning(forceRestart = false) {
         if (!isRecording) return;
         const inputData = event.inputBuffer.getChannelData(0);
         if (inputData && inputData.length > 0) {
+          // Capture time of this buffer's first sample (monotonic clock, epoch ms) for the rm1 frame header.
+          const bufferMs = (inputData.length / audioCtx.sampleRate) * 1000;
+          const captureTs = performance.timeOrigin + performance.now() - bufferMs;
           const pcmBuffer = downsampleAndConvertToInt16(inputData, audioCtx.sampleRate, 16000);
-          window.electronAPI.sendAudioChunk(pcmBuffer);
+          window.electronAPI.sendAudioChunk(pcmBuffer, captureTs);
         }
       };
 
@@ -3893,6 +3896,10 @@ async function ensureAudioPipelineReady() {
           // The server stopped live time: the session token balance ran out (close code 4402).
           showInlineError('Your session tokens are used up. Top up or upgrade in the RoundMate web app to continue.', transcriptBlock);
           Promise.resolve().then(() => endSession()).catch((e) => console.warn('[Entitlement] endSession failed:', e && e.message));
+        } else if (evt === 'error' && msg.code === 'SERVER_DRAINING') {
+          console.info('[UnifiedWS] Server restarting; reconnecting');
+        } else if (evt === 'session.resumed') {
+          console.info('[UnifiedWS] Session resumed after reconnect');
         } else if (evt === 'error' && msg.code === 'SESSION_REFUSED') {
           showInlineError(msg.message || 'The server refused this live session.', transcriptBlock);
         }
@@ -5745,7 +5752,7 @@ async function verifySessionOnStartup() {
 
   try {
     const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    const res = await fetch(`${base}/api/auth/check-session`, {
+    const res = await fetch(`${base}/api/v1/auth/check-session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ user_id: USER_ID, login_token: token })
@@ -5827,7 +5834,7 @@ function startBackendSyncPolling(syncCode) {
 
     try {
       const base = (window.electronAPI && window.electronAPI.getBackendUrl && (await window.electronAPI.getBackendUrl())) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/auth/sync-session?code=${encodeURIComponent(syncCode)}`, {
+      const res = await fetch(`${base}/api/v1/auth/sync-session?code=${encodeURIComponent(syncCode)}`, {
         method: 'GET',
         headers: { 'Accept': 'application/json' }
       });
@@ -5885,7 +5892,7 @@ setInterval(async () => {
   if (email && token) {
     try {
       const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-      const res = await fetch(`${base}/api/auth/check-session`, {
+      const res = await fetch(`${base}/api/v1/auth/check-session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ user_id: USER_ID, login_token: token })
@@ -5947,7 +5954,7 @@ async function handleDirectEmailLogin() {
   try {
     const base = (window.electronAPI && window.electronAPI.getBackendUrl && (await window.electronAPI.getBackendUrl())) || 'https://round-mate-ai.onrender.com';
     const loginToken = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-    const res = await fetch(`${base}/api/auth/google`, {
+    const res = await fetch(`${base}/api/v1/auth/google`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

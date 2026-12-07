@@ -1,7 +1,7 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import update, delete
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 from datetime import datetime
 
@@ -123,7 +123,9 @@ class QARepository(BaseRepository):
 
 
 class ResumeRepository(BaseRepository):
-    async def create(self, user_id: Optional[uuid.UUID], file_name: str, parsed_content: str) -> Resume:
+    async def create(self, user_id: Optional[uuid.UUID], file_name: str, parsed_content: str,
+                     summaries: Optional[Dict[str, Any]] = None) -> Resume:
+        """`summaries` are produced by the caller (the LLM lives in the service layer, not in the repository)."""
         # verify user exists in DB before attaching to prevent ForeignKeyViolationError
         valid_user_id = None
         if user_id:
@@ -137,9 +139,7 @@ class ResumeRepository(BaseRepository):
                 update(Resume).where(Resume.user_id == valid_user_id).values(is_active=False)
             )
         
-        # Generate resume summaries using LLM
-        from app.services.ai_service import generate_resume_summaries
-        summaries = await generate_resume_summaries(parsed_content)
+        summaries = summaries or {}
 
         resume = Resume(
             user_id=valid_user_id,

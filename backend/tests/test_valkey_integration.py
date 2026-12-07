@@ -90,3 +90,39 @@ def test_daily_answer_cap_is_shared_through_valkey():
         limits = pl.PlanLimits("p", daily_answers=1)
         return [await pl.consume_answer("u-cap", limits) for _ in range(2)]
     assert _with_valkey(body) == [True, False]
+
+
+def test_counters_always_carry_a_ttl_and_windows_keep_their_first_expiry():
+    from app.cache.redis import redis_cache
+
+    async def body(client):
+        await redis_cache._incr_by("rm:t:c", 5, ttl=100)
+        ttl_c = await client.ttl("rm:t:c")
+        await redis_cache.incr_window("rm:t:w", 100)
+        await client.expire("rm:t:w", 50)              # pretend the window is half over
+        await redis_cache.incr_window("rm:t:w", 100)   # must not extend the window
+        ttl_w = await client.ttl("rm:t:w")
+        pair = await redis_cache.incr_pair("rm:t:a", "rm:t:b", ttl=100)
+        return ttl_c, ttl_w, pair, await client.ttl("rm:t:a")
+    ttl_c, ttl_w, pair, ttl_a = _with_valkey(body)
+    assert 0 < ttl_c <= 100 and 0 < ttl_w <= 50 and pair == (1, 1) and 0 < ttl_a <= 100
+
+
+def test_corpus_bump_deletes_evidence_with_scan_and_wildcards_match_nothing():
+    from app.cache.keys import K
+    from app.cache.redis import redis_cache
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+
+    async def body(client):
+        for i in range(700):  # more than one SCAN/delete batch
+            await redis_cache.set_versioned_evidence(a, f"fp{i}", ["c"], "v", "ctx")
+        await redis_cache.set_versioned_evidence(b, "fp", ["c"], "v", "ctx")
+        assert await redis_cache.purge_evidence("*") == 0          # a literal "*" tenant, not a wildcard
+        await redis_cache.bump_corpus_version(a)
+        left_a = [k async for k in client.scan_iter(match=K.evidence(a, "*"))]
+        has_b = await client.exists(K.evidence(b, "fp"))
+        await redis_cache.bump_corpus_version(None)
+        has_b_after = await client.exists(K.evidence(b, "fp"))
+        return left_a, has_b, has_b_after
+    left_a, has_b, has_b_after = _with_valkey(body)
+    assert left_a == [] and has_b == 1 and has_b_after == 0

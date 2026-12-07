@@ -27,12 +27,8 @@ logger = logging.getLogger("roundmate.scoped_deletion")
 
 def session_cache_keys(session_id: str) -> List[str]:
     """Every Valkey/cache key that holds per-session state."""
-    sid = str(session_id)
-    return [
-        f"session:{sid}", f"transcript:{sid}", f"rm:session:{sid}:conv_state",
-        f"rm:session:{sid}:state", f"rm:session:{sid}:recent_turns", f"rm:session:{sid}:context_summary",
-        f"rm:drain_checkpoint:{sid}",
-    ]
+    from app.cache.keys import session_keys
+    return session_keys(session_id)
 
 
 async def _delete_embeddings(db: AsyncSession, source_types: List[str], source_id: str) -> int:
@@ -42,7 +38,12 @@ async def _delete_embeddings(db: AsyncSession, source_types: List[str], source_i
             SemanticEmbedding.source_type.in_(source_types), SemanticEmbedding.source_id == str(source_id)
         )
     )
-    return int(getattr(res, "rowcount", 0) or 0)
+    deleted = int(getattr(res, "rowcount", 0) or 0)
+    if deleted:
+        # LLD #38: the owner isn't known here, so bump the global epoch; no cached evidence survives.
+        from app.services.rag_service import _bump_corpus
+        await _bump_corpus(None)
+    return deleted
 
 
 async def _drop_cache(keys: List[str]) -> None:
@@ -60,9 +61,12 @@ async def delete_resume_cascade(db: AsyncSession, resume_id: uuid.UUID) -> Dict[
     if resume is None:
         return {}
     counts = {"embeddings": await _delete_embeddings(db, ["resume"], str(resume_id))}
+    from app.services.object_storage import delete_document_objects
+    counts["objects"] = await delete_document_objects(db, resume_id)
     await db.delete(resume)
     await db.flush()
-    await _drop_cache([f"resume:{resume_id}"])
+    from app.cache.keys import K
+    await _drop_cache([K.resume_text(resume_id), f"resume:{resume_id}"])
     counts["resumes"] = 1
     return counts
 
@@ -73,6 +77,8 @@ async def delete_knowledge_cascade(db: AsyncSession, document_id: uuid.UUID) -> 
     if doc is None:
         return {}
     counts = {"embeddings": await _delete_embeddings(db, ["knowledge", "knowledge_document"], str(document_id))}
+    from app.services.object_storage import delete_document_objects
+    counts["objects"] = await delete_document_objects(db, document_id)
     await db.delete(doc)
     await db.flush()
     await _drop_cache([f"knowledge:{document_id}"])

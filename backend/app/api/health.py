@@ -40,7 +40,9 @@ async def health_check():
         db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         db_status = "connected"
     except Exception as e:
-        db_status = f"error: {str(e)[:50]}"
+        db_status = f"error: {type(e).__name__}"
+        from app.core.reliability import dependencies
+        dependencies.mark_failure("postgres", e, op="health probe")
         # If DB is down, system is degraded but may serve cached requests
         is_healthy = False
 
@@ -62,7 +64,7 @@ async def health_check():
             cache_status = "degraded"
         cache_stats = await redis_cache.get_cache_stats()
     except Exception as ce:
-        cache_status = f"error: {str(ce)[:50]}"
+        cache_status = f"error: {type(ce).__name__}"
         cache_stats = {"type": "unknown", "connected": False}
 
     checks["cache"] = {
@@ -77,8 +79,18 @@ async def health_check():
         "deepgram_configured": bool(settings.DEEPGRAM_API_KEY and settings.DEEPGRAM_API_KEY.strip()),
         "openai_configured": bool(settings.OPENAI_API_KEY and settings.OPENAI_API_KEY.strip()),
         "groq_configured": bool(settings.GROQ_API_KEY and settings.GROQ_API_KEY.strip()),
+        "anthropic_configured": bool(settings.ANTHROPIC_API_KEY and settings.ANTHROPIC_API_KEY.strip()),
+        "xai_configured": bool(settings.XAI_API_KEY and settings.XAI_API_KEY.strip()),
         "default_model": settings.GEMINI_MODEL
     }
+
+    # 4. Dependency states seen by live traffic (LLD #61): failures on real requests, not just this probe.
+    from app.core.reliability import dependencies, segment_buffer
+    checks["dependencies"] = dependencies.snapshot()
+    checks["pending_writes"] = {"transcript_segments": len(segment_buffer), "dropped": segment_buffer.dropped}
+    if dependencies.is_degraded("valkey") and cache_status == "ready":
+        cache_status = "degraded"
+        checks["cache"]["status"] = cache_status
 
     response_payload = {
         "status": "healthy" if is_healthy else "degraded",
@@ -109,11 +121,17 @@ async def readiness_check():
         from sqlalchemy import text
         async with db_module.SessionLocal() as session:
             await session.execute(text("SELECT 1"))
-        return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ready"})
+        from app.core.reliability import dependencies
+        dependencies.mark_ok("postgres")
+        # Valkey degraded is reported but not fatal: the live path runs on the in-process fallback.
+        return JSONResponse(status_code=status.HTTP_200_OK,
+                            content={"status": "ready", "degraded": dependencies.degraded()})
     except Exception as exc:
+        from app.core.reliability import dependencies
+        dependencies.mark_failure("postgres", exc, op="readiness probe")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"status": "not_ready", "reason": str(exc)[:120]},
+            content={"status": "not_ready", "reason": "database_unavailable", "error_type": type(exc).__name__},
         )
 
 

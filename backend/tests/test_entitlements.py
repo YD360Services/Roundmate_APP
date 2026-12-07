@@ -82,33 +82,33 @@ def test_plan_totals_and_productinfo_match_the_frontend_catalogue():
 # ── charging ───────────────────────────────────────────────────────────────────────────────────
 def test_each_block_is_charged_exactly_once(db):
     uid = _user(db, tokens=1.0)
-    first = _charge(db, uid, "s1", 0)
-    again = _charge(db, uid, "s1", 0)       # reconnect / second worker
+    first = _charge(db, uid, "00000000-0000-4000-8000-000000000001", 0)
+    again = _charge(db, uid, "00000000-0000-4000-8000-000000000001", 0)       # reconnect / second worker
     assert first.reason == "charged" and first.balance == 0.5
     assert again.ok and again.reason == "already_paid"
     assert _balance(db, uid) == 0.5
-    assert _charge(db, uid, "s1", 1).reason == "charged"
+    assert _charge(db, uid, "00000000-0000-4000-8000-000000000001", 1).reason == "charged"
     assert _balance(db, uid) == 0.0
-    assert _ledger(db, session_id="s1", kind="charge") == 2
+    assert _ledger(db, session_id="00000000-0000-4000-8000-000000000001", kind="charge") == 2
 
 
 def test_insufficient_balance_is_refused_and_never_goes_negative(db):
     uid = _user(db, tokens=0.25)
-    res = _charge(db, uid, "s2", 0)
+    res = _charge(db, uid, "00000000-0000-4000-8000-000000000002", 0)
     assert not res.ok and res.reason == "insufficient_tokens"
-    assert _balance(db, uid) == 0.25 and _ledger(db, session_id="s2") == 0
+    assert _balance(db, uid) == 0.25 and _ledger(db, session_id="00000000-0000-4000-8000-000000000002") == 0
 
 
 def test_active_subscription_and_admins_are_not_charged(db, monkeypatch):
     sub = _user(db, tokens=0.0, subscription_plan="monthly",
                 subscription_expires_at=datetime.utcnow() + timedelta(days=3))
-    assert _charge(db, sub, "s3", 0).reason == "unlimited"
+    assert _charge(db, sub, "00000000-0000-4000-8000-000000000003", 0).reason == "unlimited"
     expired = _user(db, tokens=0.0, subscription_plan="monthly",
                     subscription_expires_at=datetime.utcnow() - timedelta(days=1))
-    assert _charge(db, expired, "s4", 0).reason == "insufficient_tokens"
+    assert _charge(db, expired, "00000000-0000-4000-8000-000000000004", 0).reason == "insufficient_tokens"
     monkeypatch.setattr(settings, "INITIAL_ADMIN_EMAILS", "boss@example.test")
     admin = _user(db, tokens=0.0, email="boss@example.test")
-    assert _charge(db, admin, "s5", 0).reason == "unlimited"
+    assert _charge(db, admin, "00000000-0000-4000-8000-000000000005", 0).reason == "unlimited"
     assert _ledger(db, kind="charge") == 0
 
 
@@ -190,10 +190,10 @@ def _open_meter(uid, sid):
 def test_meter_refuses_an_empty_balance_and_charges_block_zero_once(db, monkeypatch):
     monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "enforce")
     broke = _user(db, tokens=0.0)
-    _, ok = _open_meter(broke, f"s-{uuid.uuid4()}")
+    _, ok = _open_meter(broke, str(uuid.uuid4()))
     assert ok is False
     rich = _user(db, tokens=2.0)
-    sid = f"s-{uuid.uuid4()}"
+    sid = str(uuid.uuid4())
     _, ok1 = _open_meter(rich, sid)
     _, ok2 = _open_meter(rich, sid)        # reconnect inside the same paid half hour
     assert ok1 and ok2 and _balance(db, rich) == 1.5
@@ -206,7 +206,7 @@ def test_meter_fails_open_when_billing_is_down(db, monkeypatch):
     async def boom(*_a, **_k):
         raise RuntimeError("db down")
     monkeypatch.setattr(entitlements, "paid_blocks", boom)
-    _, ok = _open_meter(_user(db, tokens=0.0), "s-down")
+    _, ok = _open_meter(_user(db, tokens=0.0), str(uuid.uuid4()))
     assert ok is True
 
 
@@ -216,7 +216,7 @@ def test_meter_closes_the_socket_with_4402_when_tokens_run_out(db, monkeypatch):
     monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "enforce")
     monkeypatch.setattr(LiveSessionMeter, "TICK_S", 0)
     uid = _user(db, tokens=0.5)
-    sid = f"s-{uuid.uuid4()}"
+    sid = str(uuid.uuid4())
 
     class WS:
         sent, closed = [], None
@@ -241,7 +241,7 @@ def test_meter_closes_the_socket_with_4402_when_tokens_run_out(db, monkeypatch):
 def test_shadow_mode_meters_but_never_closes(db, monkeypatch):
     from app.api.websockets import LiveSessionMeter
     monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "shadow")
-    m, ok = _open_meter(_user(db, tokens=0.0), f"s-{uuid.uuid4()}")
+    m, ok = _open_meter(_user(db, tokens=0.0), str(uuid.uuid4()))
     assert ok is False and m.paid == 1           # counted as unpaid, so the next try is the next block
     assert ent.mode() == "shadow"
     monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "bogus")
@@ -287,7 +287,7 @@ def test_meter_does_not_charge_inside_the_grace_minute(db, monkeypatch):
     monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "enforce")
     monkeypatch.setattr(settings, "LIVE_TOKEN_GRACE_SECONDS", 60)
     uid = _user(db, tokens=2.0)
-    sid = f"s-{uuid.uuid4()}"
+    sid = str(uuid.uuid4())
     key = f"rm:session:{sid}:metered_s"
 
     async def open_after(extra_seconds):

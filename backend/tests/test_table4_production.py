@@ -65,15 +65,19 @@ class TestTable4ProductionReadiness(unittest.IsolatedAsyncioTestCase):
         self.assertIn(j_fail, jq._failed_jobs)
         self.assertTrue(await jq.replay_failed_job(j_fail))
 
-        # Privacy deletion handler executes cleanly
+        # Privacy deletion is scoped (LLD #49): a session request only touches a session the user owns,
+        # so an unknown session id deletes nothing (no unverified storage key, no other user's cache).
         del_res = await execute_privacy_deletion({"session_id": "sess-del", "storage_key": "k-1"})
+        self.assertEqual(del_res["status"], "skipped")
+        self.assertEqual(del_res["stores"], [])
+        # Internal whole-data deletions still clear object storage and session caches.
+        del_res = await execute_privacy_deletion({"scope": "data", "session_id": "sess-del", "storage_key": "k-1"})
         self.assertEqual(del_res["status"], "deleted")
         self.assertIn("object_storage", del_res["stores"])
         self.assertIn("valkey_session_cache", del_res["stores"])
 
     async def test_03_object_storage_checksum_and_lifecycle(self):
-        store = ObjectStorageClient()
-        store.bucket = ""  # force memory store for unit test
+        store = ObjectStorageClient()  # no S3 credentials in tests -> local in-memory store
         meta = await store.upload_bytes("tenants/t1/resume.pdf", b"%PDF-1.4 test")
         self.assertEqual(meta["backend"], "memory")
         self.assertEqual(len(meta["checksum"]), 64)
@@ -100,8 +104,8 @@ class TestTable4ProductionReadiness(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sk-1234567890abcdef", redacted)
 
         with span_tracer.start_span("test.op", trace_id="tr-99", attributes={"raw_audio": "SECRET", "ok": 1}):
-            metrics_registry.observe("llm_ttft_ms", 120.5)
-        self.assertGreaterEqual(metrics_registry.p95("llm_ttft_ms"), 120.5)
+            metrics_registry.observe("llm.first_token_ms", 120.5)
+        self.assertGreaterEqual(metrics_registry.p95("llm.first_token_ms"), 120.5)
         # Sensitive attributes stripped from span
         self.assertNotIn("raw_audio", span_tracer.recent_spans[-1]["attributes"])
 

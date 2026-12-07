@@ -123,6 +123,10 @@ async def upload_knowledge_file(
         doc_type=document_type,
         content=parsed_content
     )
+    if doc and doc.id:
+        # LLD #52: keep the original file in object storage when a bucket is configured.
+        from app.services.object_storage import store_original_upload
+        await store_original_upload(db, current_user.id, "knowledge", doc.id, file_bytes, file.content_type)
 
     try:
         from app.cache.redis import redis_cache

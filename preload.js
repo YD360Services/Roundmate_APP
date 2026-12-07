@@ -35,7 +35,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ── Device / Media / Native Transcription ──────────────────────────
   getDesktopSources: () => ipcRenderer.invoke('get-desktop-sources'),
   startTranscription: (config) => ipcRenderer.send('start-transcription', config),
-  sendAudioChunk: (buffer) => ipcRenderer.send('send-audio-chunk', buffer),
+  sendAudioChunk: (buffer, captureTs) => ipcRenderer.send('send-audio-chunk', buffer, captureTs),
   stopTranscription: () => ipcRenderer.send('stop-transcription'),
   onTranscriptChunk: (cb) => ipcRenderer.on('transcription-chunk', (_, data) => cb(data)),
   onTranscriptionStatus: (cb) => ipcRenderer.on('transcription-status', (_, data) => cb(data)),

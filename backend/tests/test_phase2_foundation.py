@@ -16,7 +16,7 @@ def test_create_app_builds_independent_instances():
     client = TestClient(a)
     assert client.get("/").status_code == 200
     assert client.get("/health").status_code == 200
-    assert "/api/answer/stream" in a.openapi()["paths"]
+    assert "/api/v1/answer/stream" in a.openapi()["paths"]
 
 
 def test_json_logs_redact_secrets_and_carry_trace_id():

@@ -12,24 +12,15 @@ from app.schemas.session import SessionCreate, SessionUpdate, SessionResponse
 
 router = APIRouter()
 
-# LLD v1.3 Explicit Session Lifecycle State Machine
-VALID_SESSION_TRANSITIONS: Dict[str, Set[str]] = {
-    "created": {"active", "paused", "completed", "ended"},
-    "active": {"paused", "completed", "ended"},
-    "paused": {"active", "completed", "ended"},
-    "completed": set(),
-    "ended": set(),
-}
+# Session state machine lives in app/services/session_lifecycle.py (LLD #10); these names stay for callers.
+from app.services import session_lifecycle as lifecycle  # noqa: E402
+
+VALID_SESSION_TRANSITIONS: Dict[str, Set[str]] = lifecycle.TRANSITIONS
 
 
 def validate_session_transition(current_status: str, target_status: str) -> bool:
-    """Validates state transition. Same-state transitions are idempotent (True)."""
-    curr = (current_status or "active").lower()
-    tgt = (target_status or "").lower()
-    if curr == tgt:
-        return True
-    allowed = VALID_SESSION_TRANSITIONS.get(curr, set())
-    return tgt in allowed
+    """Same-state transitions are idempotent (True); "completed" is treated as "ended"."""
+    return lifecycle.can_transition(current_status, target_status)
 
 @router.post("/sessions", response_model=SessionResponse)
 async def start_session(
@@ -80,89 +71,9 @@ async def list_sessions(
     sessions = await repo.list_by_user(user_id=current_user.id)
     return sessions[offset:offset + limit]
 
-async def generate_session_summary_if_needed(session_id: uuid.UUID, db: AsyncSession, repo: SessionRepository) -> Optional[str]:
-    import logging
-    logger = logging.getLogger("roundmate.sessions")
-    try:
-        from app.cache.redis import redis_cache
-        from app.db.repositories import TranscriptRepository, QARepository
-        from app.services.ai_service import call_llm
+# Summary generation lives in app/services/session_summary.py; the name stays importable from here.
+from app.services.session_summary import generate_session_summary_if_needed  # noqa: E402,F401
 
-        db_session = await repo.get_by_id(session_id)
-        if not db_session:
-            return None
-
-        company = db_session.company_name or "Target Company"
-        role = db_session.role_name or "Software Engineer"
-
-        # 1. Retrieve Redis transcript if available
-        transcript_text = ""
-        try:
-            redis_transcript = await redis_cache.get_transcript(str(session_id))
-            if redis_transcript and redis_transcript.strip():
-                transcript_text = redis_transcript.strip()
-        except Exception:
-            pass
-
-        # 2. Retrieve PostgreSQL database transcripts
-        t_repo = TranscriptRepository(db)
-        qa_repo = QARepository(db)
-
-        db_transcripts = await t_repo.list_by_session(session_id)
-        db_qas = await qa_repo.list_by_session(session_id)
-
-        combined_log_parts = []
-        if transcript_text:
-            combined_log_parts.append(f"Full Audio Stream Transcript:\n{transcript_text}")
-        elif db_transcripts:
-            for t in db_transcripts:
-                speaker_label = "Interviewer" if t.speaker == "interviewer" else ("Candidate" if t.speaker == "you" else ("Session Audio" if t.speaker == "full_session" else t.speaker))
-                combined_log_parts.append(f"[{speaker_label}]: {t.content}")
-
-        if db_qas:
-            combined_log_parts.append("\nQuestions & Answers Exchanged:")
-            for qa in db_qas:
-                combined_log_parts.append(f"Question: {qa.question}\nAnswer Given: {qa.answer}")
-
-        full_session_log = "\n\n".join(combined_log_parts).strip()
-
-        if not full_session_log:
-            logger.info(f"No transcript or QA logs available to generate summary for session {session_id}")
-            return None
-
-        summary_prompt = f"""
-Analyze the following interview preparation session for a {role} position at {company}.
-Create a high-impact, professional summary and performance breakdown of the session.
-
-Session Transcript & Questions Log:
-{full_session_log}
-
-Please format the summary with the following clear markdown structure:
-### 1. Executive Summary
-- Brief 2-sentence overview of the session scope and performance.
-
-### 2. Key Questions & Topics Covered
-- Bulleted list of primary technical and behavioral interview questions asked.
-
-### 3. Key Strengths Demonstrated
-- Highlights of strong responses, algorithmic concepts, and system architecture depth.
-
-### 4. Actionable Improvements & Next Steps
-- Constructive feedback on edge cases to cover, clearer explanations, and areas for improvement in future rounds.
-"""
-        system_prompt = "You are a Principal Software Engineer and hiring manager. Generate an actionable, structured, professional markdown summary of this interview session."
-        summary_text = await call_llm(
-            prompt=summary_prompt,
-            system_prompt=system_prompt,
-            temperature=0.3
-        )
-        if summary_text and summary_text.strip():
-            await repo.update(session_id, summary=summary_text.strip())
-            await db.commit()
-            return summary_text.strip()
-    except Exception as err:
-        logger.error(f"Error generating session summary: {err}", exc_info=True)
-    return None
 
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
 async def get_session(
@@ -209,7 +120,8 @@ async def update_session(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Invalid session status transition from '{existing.status}' to '{update_data['status']}'."
             )
-        if update_data["status"].lower() in ("completed", "ended") and not existing.ended_at:
+        update_data["status"] = lifecycle.normalize(update_data["status"])
+        if update_data["status"] == "ended" and not existing.ended_at:
             update_data["ended_at"] = datetime.utcnow()
 
     session = await repo.update(session_id, **update_data)
@@ -236,39 +148,13 @@ async def _transition_session_lifecycle(
     current_user: User,
     db: AsyncSession,
 ):
-    repo = SessionRepository(db)
     existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
-    if existing.status == target_status:
-        return existing  # Idempotent duplicate request
-    if not validate_session_transition(existing.status, target_status):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot transition session from '{existing.status}' to '{target_status}'."
-        )
-    kwargs: Dict[str, Any] = {"status": target_status}
-    if target_status in ("completed", "ended") and not existing.ended_at:
-        kwargs["ended_at"] = datetime.utcnow()
-    updated = await repo.update(session_id, **kwargs)
-    await db.commit()
-    await db.refresh(updated)
-    if target_status in ("completed", "ended"):
-        try:
-            from app.core.job_queue import job_queue
-            await job_queue.enqueue(
-                "session_summary",
-                {"session_id": str(session_id)},
-                idempotency_key=f"summary:{session_id}",
-                tenant_id=str(current_user.id),
-            )
-            await job_queue.enqueue(
-                "usage_reconciliation",
-                {"user_id": str(current_user.id)},
-                idempotency_key=f"reconcile:{session_id}",
-                tenant_id=str(current_user.id),
-            )
-        except Exception:
-            pass
-    return updated
+    try:
+        await lifecycle.transition(db, existing, target_status, tenant_id=str(current_user.id))
+    except lifecycle.InvalidTransition as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    await db.refresh(existing)
+    return existing
 
 
 @router.post("/sessions/{session_id}/pause", response_model=SessionResponse)
