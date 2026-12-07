@@ -316,3 +316,60 @@ def test_late_stream_writes_cannot_overwrite_an_outcome(gen_db):
             await s.commit()
     asyncio.run(run())
     assert _rows(gen_db)["g"].status == "discarded"
+
+
+# promote_only (#27 for the web app, which streams its own answers over REST): promote or say no, never generate.
+
+@pytest.fixture
+def quota(monkeypatch):
+    from app.services import plan_limits
+    charged = []
+
+    async def fake_consume(user_id, limits):
+        charged.append(user_id)
+        return True
+    monkeypatch.setattr(plan_limits, "consume_answer", fake_consume)
+    return charged
+
+
+def _promote_only_req(question, prediction_id="p1", answer_id="po-1"):
+    return {"event": "answer.request", "promote_only": True, "question": question,
+            "prediction_id": prediction_id, "answer_id": answer_id}
+
+
+def test_promote_only_returns_a_matching_provisional_and_charges_once(env, quota):
+    sid, events, llm_calls, _ = env
+
+    async def run():
+        await ws.maybe_start_provisional(FakeWS(), sid, "p1", _pred("How do Kafka partitions work?"))
+        await ws._provisional[sid]["task"]
+        await ws._promote_only(FakeWS(), sid, {"user_id": "u1"}, _promote_only_req("How do Kafka partitions work?"))
+    asyncio.run(run())
+    assert len(llm_calls) == 1 and quota == ["u1"]
+    assert any(e.get("event") == "answer.final.completed" and e["payload"].get("promoted") for e in events)
+    assert any(e.get("event") == "ack" and e.get("status") == "promoted" for e in events)
+
+
+def test_promote_only_without_a_match_starts_nothing_and_charges_nothing(env, quota):
+    sid, events, llm_calls, _ = env
+
+    async def run():
+        await ws.maybe_start_provisional(FakeWS(), sid, "p1", _pred("How do Kafka partitions work?"))
+        await ws._provisional[sid]["task"]
+        await ws._promote_only(FakeWS(), sid, {"user_id": "u1"},
+                               _promote_only_req("What is your notice period?", prediction_id="p9",
+                                                 answer_id="po-nomatch"))
+    asyncio.run(run())
+    assert len(llm_calls) == 1 and quota == []  # only the provisional; no fresh final
+    assert not any(e.get("event", "").startswith("answer.final") for e in events)
+    acks = [e for e in events if e.get("event") == "ack"]
+    assert acks and acks[-1]["status"] == "not_promoted" and acks[-1]["answer_id"] == "po-nomatch"
+    assert "po-nomatch" not in ws._pending_supersede  # nothing waits for a final that will never come
+    assert sid not in ws._active_generation_tasks
+
+
+def test_promote_only_with_no_provisional_acks_not_promoted(env, quota):
+    sid, events, llm_calls, _ = env
+    asyncio.run(ws._promote_only(FakeWS(), sid, {"user_id": "u1"}, _promote_only_req("Anything?")))
+    assert llm_calls == [] and quota == []
+    assert [e.get("status") for e in events if e.get("event") == "ack"] == ["not_promoted"]

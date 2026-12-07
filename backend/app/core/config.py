@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     PROVISIONAL_MIN_CONFIDENCE: float = 0.75
     PROVISIONAL_DEBOUNCE_S: float = 1.5
     PROVISIONAL_PROMOTION_WAIT_S: float = 15.0
+    # promote_only requests (web app, #27): how long to wait for a still-streaming provisional before the
+    # client falls back to its own REST answer.
+    PROVISIONAL_PROMOTE_ONLY_WAIT_S: float = 3.0
     WS_MAX_ANSWER_CHARS: int = 6000  # LLD #31: hard cap on one streamed answer (~1500 tokens)
     # LLD #28: the cached whole-session transcript keeps only its most recent N characters (durable
     # history is in transcript_segments; prompts never need the whole session).

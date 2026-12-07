@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Set, Tuple
 import asyncio
 import json
 import re
@@ -994,7 +994,8 @@ async def maybe_start_provisional(client_ws: WebSocket, session_id: str, predict
 
 async def try_promote_provisional(client_ws: WebSocket, session_id: str, question: str, model: Optional[str],
                                   prediction_id: Optional[str], question_id: str, answer_id: str,
-                                  source_type: str) -> bool:
+                                  source_type: str, fresh_final_follows: bool = True,
+                                  max_wait_s: Optional[float] = None) -> bool:
     """#27: the final question arrived. Promote the provisional answer only if its input, context and
     policy fingerprints match exactly (same question, same context, same prompt/model). Otherwise discard
     it and let the caller run a fresh final generation. Returns True if promoted."""
@@ -1009,7 +1010,10 @@ async def try_promote_provisional(client_ws: WebSocket, session_id: str, questio
         reason = "input_changed"
     if reason is None and rec["status"] == "running":
         try:
-            await asyncio.wait_for(asyncio.shield(rec["task"]), timeout=float(settings.PROVISIONAL_PROMOTION_WAIT_S))
+            wait_s = float(settings.PROVISIONAL_PROMOTION_WAIT_S)
+            if max_wait_s is not None:
+                wait_s = min(wait_s, max_wait_s)
+            await asyncio.wait_for(asyncio.shield(rec["task"]), timeout=wait_s)
         except Exception:
             reason = "not_ready"
     if reason is None and rec.get("status") != "completed":
@@ -1024,7 +1028,10 @@ async def try_promote_provisional(client_ws: WebSocket, session_id: str, questio
         reason = "fingerprint_mismatch"
     if reason is not None:
         metrics_registry.incr("prediction.rejected")
-        await _cancel_provisional(session_id, reason, client_ws, replaced_by=answer_id)  # a fresh final follows
+        # Linked to the fresh final answer that follows; with promote_only no final follows here (the client
+        # answers over REST), so the provisional is simply discarded.
+        await _cancel_provisional(session_id, reason, client_ws,
+                                  replaced_by=answer_id if fresh_final_follows else None)
         return False
 
     assert built is not None
@@ -1096,6 +1103,41 @@ async def _promote_or_start_final(client_ws: WebSocket, session_id: str, req: Di
     except asyncio.CancelledError:
         await _cancel_provisional(session_id, "cancelled", client_ws)
         raise
+
+
+# Strong references for promote_only tasks (they are not answer generations, so not in _active_generation_tasks).
+_promote_only_tasks: Set["asyncio.Task[None]"] = set()
+
+
+async def _promote_only(client_ws: WebSocket, session_id: str, principal: Dict[str, Any], data: Dict[str, Any]) -> None:
+    """answer.request with promote_only (#27): promote a matching provisional answer, or ack "not_promoted"."""
+    answer_id = data.get("answer_id") or str(uuid.uuid4())
+    status = "not_promoted"
+    try:
+        from app.services import plan_limits as plan_quota
+        if session_id in _provisional and not _final_in_flight(session_id):
+            _provisional[session_id]["promoting"] = True
+            promoted = await try_promote_provisional(
+                client_ws, session_id, data.get("question") or "", data.get("model"),
+                data.get("prediction_id"), data.get("question_id") or "default", answer_id,
+                data.get("source_type", "transcript"), fresh_final_follows=False,
+                max_wait_s=float(settings.PROVISIONAL_PROMOTE_ONLY_WAIT_S),
+            )
+            if promoted:
+                status = "promoted"
+                await plan_quota.consume_answer(
+                    principal.get("user_id"), principal.get("limits") or plan_quota.PlanLimits("*"))
+            elif session_id in _provisional:
+                _provisional[session_id]["promoting"] = False
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"[WS] promote_only failed ({type(e).__name__})")
+    await _send_ws_event(client_ws, session_id, {
+        "protocol_version": 1, "event_id": str(uuid.uuid4()), "event": "ack", "reply_to": "answer.request",
+        "status": status, "answer_id": answer_id, "prediction_id": data.get("prediction_id"),
+        "generation_version": _generation_versions.get(session_id),
+    })
 
 
 async def _mark_generation_disposition(generation_id: str, status: str, superseded_by: Optional[str] = None) -> None:
@@ -1759,6 +1801,15 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                             evt_name = data.get("event") or data.get("type") or data.get("action", "")
 
                                             # 1. Answer Request over WebSocket (Unified Gateway)
+                                            if evt_name in ("answer.request", "request_answer") and data.get("promote_only"):
+                                                # #27 for clients that stream answers over REST: return the provisional
+                                                # answer only if it can be promoted (same question, same context
+                                                # fingerprint). Otherwise ack "not_promoted" and start nothing, so the
+                                                # client's own REST answer is the only generation and the only charge.
+                                                _t = asyncio.create_task(_promote_only(client_ws, session_id, principal, data))
+                                                _promote_only_tasks.add(_t)
+                                                _t.add_done_callback(_promote_only_tasks.discard)
+                                                continue
                                             if evt_name in ("answer.request", "request_answer"):
                                                 from app.services import plan_limits as plan_quota
                                                 if not await plan_quota.consume_answer(
