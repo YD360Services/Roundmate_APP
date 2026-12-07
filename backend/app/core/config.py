@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from typing import List, Union
+from typing import List, Tuple, Union
 import json
 import os
 import secrets
@@ -260,11 +260,9 @@ class Settings(BaseSettings):
             return "***"
         return f"***{value[-4:]}"
 
-    def validate_critical_config(self, fail_fast: bool = False) -> List[str]:
-        """Validates critical configuration for production/staging deployments.
-        Returns every problem found. With fail_fast, only the fatal ones (missing or known-placeholder
-        JWT secret, no DATABASE_URL) stop startup; the rest are logged as warnings, so a check meant as
-        advice can never take a running service down on its next deploy."""
+    def config_problems(self) -> Tuple[List[str], List[str]]:
+        """(fatal, warnings) for production/staging. Fatal: missing or known-placeholder JWT secret,
+        no DATABASE_URL. Warnings are advice and must never mark the service down (startup or /ready)."""
         fatal: List[str] = []
         warnings: List[str] = []
         env = (self.ENVIRONMENT or "local").lower()
@@ -279,6 +277,13 @@ class Settings(BaseSettings):
             if not (self.INITIAL_ADMIN_EMAILS or "").strip():
                 # Not fatal: admins can also come from the admin_emails table.
                 warnings.append("INITIAL_ADMIN_EMAILS is empty; only admin_emails table rows grant admin.")
+        return fatal, warnings
+
+    def validate_critical_config(self, fail_fast: bool = False) -> List[str]:
+        """Validates critical configuration for production/staging deployments.
+        Returns every problem found. With fail_fast, only the fatal ones stop startup; the rest are
+        logged as warnings, so a check meant as advice can never take a running service down."""
+        fatal, warnings = self.config_problems()
         for w in warnings:
             logger.warning(w)
         if fail_fast and fatal:

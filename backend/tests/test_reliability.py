@@ -156,3 +156,23 @@ def test_health_lists_dependency_states_and_pending_writes():
     body = TestClient(app).get("/health").json()
     assert set(body["checks"]["dependencies"]) >= {"postgres", "valkey", "asr", "llm"}
     assert body["checks"]["pending_writes"]["transcript_segments"] == 1
+
+
+def test_ready_fails_only_on_fatal_config_not_on_warnings(monkeypatch):
+    """Prod had /ready = 503 because INITIAL_ADMIN_EMAILS was empty (a warning startup ignores)."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "JWT_SECRET", "x" * 48)
+    monkeypatch.setattr(settings, "DATABASE_URL", settings.DATABASE_URL or "sqlite+aiosqlite:///./ci-test.db")
+    monkeypatch.setattr(settings, "INITIAL_ADMIN_EMAILS", "")
+    res = TestClient(app).get("/ready")
+    assert res.status_code == 200, res.text
+    assert any("INITIAL_ADMIN_EMAILS" in w for w in res.json()["config_warnings"])
+
+    monkeypatch.setattr(settings, "JWT_SECRET", "")  # fatal
+    res = TestClient(app).get("/ready")
+    assert res.status_code == 503 and res.json()["reason"] == "invalid_config"
+    assert not any("INITIAL_ADMIN_EMAILS" in e for e in res.json()["errors"])

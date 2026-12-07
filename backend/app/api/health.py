@@ -111,7 +111,8 @@ async def readiness_check():
     Separate Kubernetes/Render readiness probe.
     Returns 200 only when the database is reachable and critical config is valid.
     """
-    config_errors = settings.validate_critical_config(fail_fast=False)
+    # Only fatal config errors make the service not ready; warnings (same rule as startup) are reported.
+    config_errors, config_warnings = settings.config_problems()
     if config_errors:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -125,7 +126,8 @@ async def readiness_check():
         dependencies.mark_ok("postgres")
         # Valkey degraded is reported but not fatal: the live path runs on the in-process fallback.
         return JSONResponse(status_code=status.HTTP_200_OK,
-                            content={"status": "ready", "degraded": dependencies.degraded()})
+                            content={"status": "ready", "degraded": dependencies.degraded(),
+                                     "config_warnings": config_warnings})
     except Exception as exc:
         from app.core.reliability import dependencies
         dependencies.mark_failure("postgres", exc, op="readiness probe")
