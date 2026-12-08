@@ -76,6 +76,12 @@ _BASE: Dict[str, MetricDef] = {
     "jobs.dead_lettered": MetricDef(_C, "count", "Background jobs moved to the DLQ", "any > 0"),
     "jobs.ingest_from_original": MetricDef(_C, "count", "Ingestions that re-extracted text from the stored original"),
     "jobs.ingest_from_db": MetricDef(_C, "count", "Ingestions that used the Postgres text (no usable original)"),
+    # ── document extraction (LLD #34) ─────────────────────────────────────────────────────────
+    "documents.extracted": MetricDef(_C, "count", "Uploaded documents extracted and verified against the file"),
+    "documents.re_extracted": MetricDef(_C, "count", "Uploads where verification found missed text and re-extracted it"),
+    "documents.ocr_images": MetricDef(_C, "count", "Images read by OCR (scanned pages, picture resumes)"),
+    "documents.figures_read": MetricDef(_C, "count", "Diagrams/charts/screenshots described or charts read from XML"),
+    "documents.incomplete": MetricDef(_C, "count", "Uploads with text that could not be read (reported to the user)"),
     # ── storage ──────────────────────────────────────────────────────────────────────────────
     "storage.object_put": MetricDef(_C, "count", "Files written to object storage"),
     "storage.object_put_failed": MetricDef(_C, "count", "Object-storage writes that failed (upload kept in the DB)"),

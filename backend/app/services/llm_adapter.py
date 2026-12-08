@@ -240,6 +240,19 @@ class AnthropicAdapter(_ProviderAdapter):
 
 _GEMINI_KEY_ERRORS = ("403", "PERMISSION_DENIED", "leaked", "API_KEY_INVALID")
 
+# Lowest-latency thinking setting, tried in this order. Gemini models disagree on what they accept:
+# gemini-3.8-flash takes thinking_budget=0 but rejects thinking_level="minimal"; gemini-3.5-flash-lite rejects
+# budget 0 (400 INVALID_ARGUMENT) and answers in ~0.4 s with "minimal". Leaving thinking on default costs
+# 5-7 s on the bigger models. The first setting a model accepts is remembered for the process.
+_GEMINI_THINKING_ORDER = ("budget0", "minimal", "default")
+_gemini_thinking_ok: Dict[str, str] = {}
+_gemini_thinking_bad: Dict[str, set] = {}
+
+
+def _is_invalid_argument(exc: BaseException) -> bool:
+    text = str(exc)
+    return "400" in text and "INVALID_ARGUMENT" in text
+
 
 class GeminiAdapter(_ProviderAdapter):
     """Google Gemini (google-genai). A rejected or leaked key disables Gemini for the process."""
@@ -249,16 +262,32 @@ class GeminiAdapter(_ProviderAdapter):
     api_key_attr = "GEMINI_API_KEY"
 
     @staticmethod
-    def _config(req: LLMRequest):
+    def _config(req: LLMRequest, thinking: str = "budget0"):
         from google.genai import types
-        config = types.GenerateContentConfig(
-            system_instruction=req.system_prompt,
-            temperature=req.temperature,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),  # avoids a 5-7 s thinking delay
-        )
+        config = types.GenerateContentConfig(system_instruction=req.system_prompt, temperature=req.temperature)
+        if thinking == "budget0":
+            config.thinking_config = types.ThinkingConfig(thinking_budget=0)
+        elif thinking == "minimal":
+            config.thinking_config = types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
         if req.response_json:
             config.response_mime_type = "application/json"
         return config
+
+    @staticmethod
+    def _thinking_options(model_id: str):
+        known = _gemini_thinking_ok.get(model_id)
+        if known:
+            return [known]
+        bad = _gemini_thinking_bad.get(model_id, set())
+        return [t for t in _GEMINI_THINKING_ORDER if t not in bad] or ["default"]
+
+    @staticmethod
+    def _note_thinking(model_id: str, thinking: str, ok: bool) -> None:
+        if ok:
+            _gemini_thinking_ok[model_id] = thinking
+        else:
+            _gemini_thinking_ok.pop(model_id, None)
+            _gemini_thinking_bad.setdefault(model_id, set()).add(thinking)
 
     @staticmethod
     def _note_error(exc: BaseException) -> None:
@@ -266,29 +295,50 @@ class GeminiAdapter(_ProviderAdapter):
             _ai_service().disable_gemini()
 
     async def _complete(self, client, req: LLMRequest):
-        try:
-            resp = await client.aio.models.generate_content(
-                model=req.model_id, contents=req.prompt, config=self._config(req)
-            )
-        except Exception as exc:
-            self._note_error(exc)
-            raise
-        u = getattr(resp, "usage_metadata", None)
-        p = int(getattr(u, "prompt_token_count", 0) or 0) if u else 0
-        c = int(getattr(u, "candidates_token_count", 0) or 0) if u else 0
-        return (resp.text or ""), LLMUsage(prompt_tokens=p, completion_tokens=c, total_tokens=p + c)
+        options = self._thinking_options(req.model_id)
+        for i, thinking in enumerate(options):
+            try:
+                resp = await client.aio.models.generate_content(
+                    model=req.model_id, contents=req.prompt, config=self._config(req, thinking)
+                )
+            except Exception as exc:
+                if thinking != "default" and i < len(options) - 1 and _is_invalid_argument(exc):
+                    self._note_thinking(req.model_id, thinking, ok=False)
+                    continue
+                self._note_error(exc)
+                raise
+            self._note_thinking(req.model_id, thinking, ok=True)
+            u = getattr(resp, "usage_metadata", None)
+            p = int(getattr(u, "prompt_token_count", 0) or 0) if u else 0
+            c = int(getattr(u, "candidates_token_count", 0) or 0) if u else 0
+            return (resp.text or ""), LLMUsage(prompt_tokens=p, completion_tokens=c, total_tokens=p + c)
+        raise RuntimeError("no Gemini thinking option left")  # unreachable: the last option re-raises
 
     async def _stream(self, client, req: LLMRequest) -> AsyncGenerator[str, None]:
-        try:
-            resp = await client.aio.models.generate_content_stream(
-                model=req.model_id, contents=req.prompt, config=self._config(req)
-            )
-            async for chunk in resp:
-                if chunk.text:
-                    yield chunk.text
-        except Exception as exc:
-            self._note_error(exc)
-            raise
+        options = self._thinking_options(req.model_id)
+        for i, thinking in enumerate(options):
+            sent = False
+            try:
+                resp = await client.aio.models.generate_content_stream(
+                    model=req.model_id, contents=req.prompt, config=self._config(req, thinking)
+                )
+                async for chunk in resp:
+                    if chunk.text:
+                        if not sent:
+                            self._note_thinking(req.model_id, thinking, ok=True)
+                        sent = True
+                        yield chunk.text
+                if not sent:
+                    self._note_thinking(req.model_id, thinking, ok=True)
+                return
+            except Exception as exc:
+                # Retry with the next thinking setting only before any text was sent (no mid-answer splice).
+                if (not sent and thinking != "default" and i < len(options) - 1
+                        and _is_invalid_argument(exc)):
+                    self._note_thinking(req.model_id, thinking, ok=False)
+                    continue
+                self._note_error(exc)
+                raise
 
 
 def get_llm_adapter(provider: str) -> BaseLLMAdapter:

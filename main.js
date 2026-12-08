@@ -837,6 +837,7 @@ function createWindow() {
   ipcMain.on('stop-transcription', () => {
     if (unifiedSessionWS) console.log('[Live STT] Stopping transcription session...');
     closeUnifiedSessionWS();
+    closeMicLiveWS();
   });
 
   ipcMain.handle('get-saved-bounds', () => {
@@ -1468,7 +1469,8 @@ function createWindow() {
       if (opts.language) params.set('language', opts.language);
       if (opts.encoding) params.set('encoding', opts.encoding);
       if (opts.sampleRate) params.set('sample_rate', String(opts.sampleRate));
-      params.set('channel', 'desktop');
+      // Speaker audio only (the mic has its own socket, issue #69): the server separates interviewer voices.
+      params.set('channel', 'system');
       params.set('framing', 'rm1');
     }
     // A stop/disconnect/restart may have happened while the ticket request was in flight.
@@ -1605,7 +1607,194 @@ function createWindow() {
 
   ipcMain.handle('ws-disconnect-session', async () => {
     closeUnifiedSessionWS();
+    closeMicLiveWS();
     return { ok: true };
+  });
+
+  // ── Mic socket (issue #69) ─────────────────────────────────────────────────────────────────────────────────
+  // The candidate's mic goes to the backend on its own socket (channel=mic), separate from the speaker audio on
+  // the unified socket (channel=system). The server then labels mic speech "You" and speaker voices "Interviewer",
+  // "Interviewer 2", ..., stores the right speaker, and never answers the candidate's own words. With speaker
+  // capture off (in-person interview, interviewer on the mic) the renderer opens it with role=interviewer.
+  // The server sends session events (transcripts, answers) through the newest socket of a session, so everything
+  // this socket receives is forwarded exactly like the unified socket's events.
+  const micLive = {
+    ws: null, sessionId: '', role: 'you', generation: 0, shouldReconnect: false, attempts: 0,
+    draining: false, heartbeat: null, lastSeq: 0, frameSeq: 0, lastTs: 0, chunks: 0,
+  };
+
+  function buildMicAudioFrame(pcm, captureTs) {
+    const header = Buffer.alloc(16);
+    header.write('RMA1', 0, 'ascii');
+    header.writeUInt32LE(micLive.frameSeq >>> 0, 4);
+    let ts = Number(captureTs);
+    if (!Number.isFinite(ts) || ts <= 0) ts = Date.now();
+    if (ts < micLive.lastTs) ts = micLive.lastTs;
+    micLive.lastTs = ts;
+    header.writeDoubleLE(ts, 8);
+    micLive.frameSeq = (micLive.frameSeq + 1) >>> 0;
+    return Buffer.concat([header, pcm]);
+  }
+
+  function closeMicLiveWS(code = 1000, reason = 'Client ended') {
+    micLive.generation += 1;
+    micLive.shouldReconnect = false;
+    if (micLive.heartbeat) { clearInterval(micLive.heartbeat); micLive.heartbeat = null; }
+    if (micLive.ws) {
+      try { micLive.ws.close(code, reason); } catch {}
+      micLive.ws = null;
+    }
+    micLive.sessionId = '';
+  }
+
+  async function openMicLiveWS(sender, sessionId, token, opts) {
+    const generation = micLive.generation;
+    const backendUrl = (env.BACKEND_URL || 'https://round-mate-ai.onrender.com').trim();
+    const wsBase = backendUrl.replace(/^http/i, 'ws').replace(/\/$/, '');
+    const params = new URLSearchParams();
+    if (token) {
+      try {
+        const resp = await fetch(`${backendUrl.replace(/\/$/, '')}/api/v1/ws/ticket?session_id=${encodeURIComponent(sessionId)}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.ticket) params.set('ticket', data.ticket);
+        }
+      } catch { /* fallback to the Authorization header */ }
+    }
+    params.set('language', opts.language || 'en');
+    params.set('encoding', 'linear16');
+    params.set('sample_rate', '16000');
+    params.set('channel', 'mic');
+    params.set('role', opts.role === 'interviewer' ? 'interviewer' : 'you');
+    params.set('framing', 'rm1');
+    if (generation !== micLive.generation) return; // stopped while the ticket request was in flight
+    const wsUrl = `${wsBase}/ws/transcribe/${encodeURIComponent(sessionId)}?${params.toString()}`;
+
+    const status = (data) => { if (sender && !sender.isDestroyed()) sender.send('mic-transcription-status', data); };
+    try {
+      const ws = new WebSocket(wsUrl, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
+      micLive.ws = ws;
+      micLive.sessionId = sessionId;
+      micLive.role = params.get('role');
+
+      ws.on('open', () => {
+        micLive.attempts = 0;
+        micLive.lastSeq = 0;
+        micLive.frameSeq = 0;
+        micLive.lastTs = 0;
+        status({ status: 'listening', role: micLive.role });
+        ws.send(JSON.stringify({ protocol_version: 1, event: 'session.start', session_id: sessionId }));
+        if (micLive.heartbeat) clearInterval(micLive.heartbeat);
+        micLive.heartbeat = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ protocol_version: 1, event: 'heartbeat.ping', session_id: sessionId }));
+          }
+        }, 15000);
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if ((msg.event === 'error' || msg.type === 'error') && msg.code === 'WS_REJECTED') {
+            ws._rmRejected = { code: Number(msg.close_code) || 0, reason: msg.message || '' };
+            if (ws._rmRejected.code === 1012) micLive.draining = true;
+            try { ws.close(); } catch {}
+            return;
+          }
+          if (typeof msg.sequence === 'number') {
+            if (msg.sequence <= micLive.lastSeq && msg.event !== 'heartbeat.pong') return;
+            micLive.lastSeq = msg.sequence;
+          }
+          if ((msg.event === 'error' || msg.type === 'error') && msg.code === 'SERVER_DRAINING') {
+            micLive.draining = true;
+            ws.close(1012, 'Server draining');
+            return;
+          }
+          if (sender && !sender.isDestroyed()) {
+            sender.send('unified-ws-event', msg);
+            if (msg.event === 'answer.final.delta' || msg.event === 'answer.chunk') {
+              sender.send('answer-stream-chunk', { chunk: msg.payload?.delta_text || msg.text || '' });
+            } else if (msg.event === 'answer.final.completed' || msg.event === 'answer.completed') {
+              sender.send('answer-stream-end', { total_ms: msg.payload?.duration_ms || 0 });
+            }
+          }
+        } catch { /* ignore non-JSON */ }
+      });
+
+      ws.on('error', (err) => {
+        console.error('[MicWS] Socket error:', err && err.message ? err.message : err);
+      });
+
+      ws.on('close', (closeCode, closeReason) => {
+        if (micLive.ws !== ws) return;
+        const announced = ws._rmRejected;
+        const code = (closeCode >= 4400 && closeCode < 4500) || !announced ? closeCode : announced.code;
+        const reason = announced && code === announced.code ? announced.reason : closeReason;
+        if (micLive.heartbeat) { clearInterval(micLive.heartbeat); micLive.heartbeat = null; }
+        if (code >= 4400 && code < 4500) {
+          micLive.shouldReconnect = false;
+          status({ status: 'refused', code, reason: reason ? reason.toString() : '' });
+          return;
+        }
+        if (micLive.shouldReconnect && micLive.attempts < 5) {
+          const draining = micLive.draining;
+          micLive.draining = false;
+          if (!draining) micLive.attempts += 1;
+          const baseDelay = draining ? 500 : Math.min(8000, 500 * Math.pow(2, micLive.attempts - 1));
+          const jitter = Math.floor(Math.random() * (draining ? 2000 : 400));
+          setTimeout(() => {
+            if (micLive.shouldReconnect && micLive.ws === ws) openMicLiveWS(sender, sessionId, token, opts);
+          }, baseDelay + jitter);
+          return;
+        }
+        status({ status: 'closed', code, reason: reason ? reason.toString() : '' });
+      });
+    } catch (err) {
+      console.error('[MicWS] Failed to connect:', err.message);
+    }
+  }
+
+  ipcMain.on('start-mic-transcription', (event, config = {}) => {
+    const sessionId = (config.sessionId || '').trim();
+    const token = (config.token || '').trim() || desktopAuthToken;
+    if (!sessionId || !token) {
+      event.sender.send('mic-transcription-status', { status: 'error', code: 'NO_BACKEND_SESSION' });
+      return;
+    }
+    const role = config.role === 'interviewer' ? 'interviewer' : 'you';
+    if (micLive.ws && micLive.sessionId === sessionId && micLive.role === role
+        && (micLive.ws.readyState === WebSocket.OPEN || micLive.ws.readyState === WebSocket.CONNECTING)) {
+      if (micLive.ws.readyState === WebSocket.OPEN) event.sender.send('mic-transcription-status', { status: 'listening', role });
+      return;
+    }
+    closeMicLiveWS();
+    micLive.shouldReconnect = true;
+    micLive.attempts = 0;
+    micLive.chunks = 0;
+    openMicLiveWS(event.sender, sessionId, token, { language: config.language || 'en', role });
+  });
+
+  ipcMain.on('send-mic-audio-chunk', (event, chunkBuffer, captureTs) => {
+    if (micLive.ws && micLive.ws.readyState === WebSocket.OPEN) {
+      try {
+        const buf = Buffer.from(chunkBuffer);
+        if (buf.length === 0) return;
+        micLive.ws.send(buildMicAudioFrame(buf, captureTs));
+        micLive.chunks++;
+        if (micLive.chunks === 1 || micLive.chunks % 200 === 0) {
+          console.log(`[MicWS] Streaming mic audio (${micLive.chunks} chunks, ${buf.length} bytes each)`);
+        }
+      } catch (e) {
+        console.error('[MicWS] Error sending audio buffer:', e.message);
+      }
+    }
+  });
+
+  ipcMain.on('stop-mic-transcription', () => {
+    closeMicLiveWS();
   });
 
   // Get L4 context — load from local file in app data

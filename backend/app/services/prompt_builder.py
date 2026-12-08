@@ -76,6 +76,12 @@ MODE_GUIDANCE = {
     ),
 }
 
+NO_BACKGROUND_RULE = """No background about the candidate was given for this answer (no resume, notes or prepared answers).
+- Don't name any employer, past or current role, team, project, customer, metric or incident as the candidate's own. No "in my last role", "at my company", "I built", "I led".
+- Technical and design questions: answer from knowledge, in the first person as reasoning ("I'd...", "the way I think about it...").
+- "Have you used X?" or "tell me about a time...": don't say yes and don't make up a story. Say briefly that you'd rather not overstate hands-on experience, then give a solid answer on how it works and how you'd handle it.
+- Questions about the candidate's own job or motives: answer in general, honest terms without inventing facts."""
+
 CUSTOM_PROMPTS_HEADER = (
     "The candidate's own instructions. These take priority: follow them over any style, format, length, or "
     "structure guidance above. The only rule that still applies is not inventing experience."
@@ -190,7 +196,11 @@ def build_system_prompt(
     custom_prompts: Optional[List[Dict[str, str]]] = None,
     output: str = "text",
     headline: bool = False,
+    has_candidate_background: bool = True,
 ) -> str:
+    """`has_candidate_background=False` (no resume, notes or prepared answers in the context) adds an explicit
+    no-invented-experience rule (LLD non-negotiables 2 and 3): the general rule alone was not enough, and with no
+    background models filled the gap with made-up employers and projects."""
     if mode not in MODES:
         mode = "interview"
     custom_text = format_custom_prompts(custom_prompts or [])
@@ -200,6 +210,8 @@ def build_system_prompt(
     if mode not in ("screenshot", "introduction"):
         sections.append(LIVE_SPEECH_GUIDANCE)
     sections.append(MODE_GUIDANCE.get(mode, ""))
+    if not has_candidate_background and mode != "introduction":
+        sections.append(NO_BACKGROUND_RULE)
     if not custom_text:
         sections.append(DEFAULT_STYLE)
     else:
@@ -284,6 +296,12 @@ def build_context_message(
             sections.append(f"## {title}\n{parts[key]}")
     sections.append(f"## Question to answer now\n{(question or '').strip()}")
     return "\n\n".join(sections)
+
+
+def has_candidate_background(context: Dict[str, Any]) -> bool:
+    """True when the context carries anything about the candidate (resume, notes/prepared answers, verified
+    evidence). Decides whether build_system_prompt adds NO_BACKGROUND_RULE."""
+    return any(not _is_empty(context.get(k)) for k in ("resume_context", "knowledge_context", "candidate_evidence"))
 
 
 def build_introduction_message(introduction: str) -> str:

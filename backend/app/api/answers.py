@@ -27,6 +27,7 @@ from app.services.ai_service import (
 )
 from app.services.prompt_builder import (
     build_system_prompt,
+    has_candidate_background,
     split_headline,
     build_context_message,
     build_introduction_message,
@@ -124,12 +125,12 @@ class _AnswerContext:
     __slots__ = (
         "session", "session_uuid", "latest_question", "mode",
         "custom_prompts", "context_message", "stored_introduction",
-        "allow_first_person_claims", "context_fingerprint",
+        "allow_first_person_claims", "context_fingerprint", "has_background",
     )
 
     def __init__(self, session, session_uuid, latest_question, mode,
                  custom_prompts, context_message, stored_introduction,
-                 allow_first_person_claims=True, context_fingerprint=""):
+                 allow_first_person_claims=True, context_fingerprint="", has_background=True):
         self.session = session
         self.session_uuid = session_uuid
         self.latest_question = latest_question
@@ -139,9 +140,11 @@ class _AnswerContext:
         self.stored_introduction = stored_introduction
         self.allow_first_person_claims = allow_first_person_claims
         self.context_fingerprint = context_fingerprint
+        self.has_background = has_background
 
     def system_prompt(self, output: str, headline: bool = False) -> str:
-        return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline)
+        return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline,
+                                   has_candidate_background=self.has_background)
 
 
 def _format_client_qa_history(qa_history) -> str:
@@ -335,6 +338,7 @@ async def _prepare_answer_context(
         stored_introduction=stored_introduction,
         allow_first_person_claims=bool(ans_meta.get("allow_first_person_claims", True)),
         context_fingerprint=context.get("context_fingerprint", ""),
+        has_background=has_candidate_background(context),
     )
 
 

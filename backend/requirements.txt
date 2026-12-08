@@ -21,6 +21,10 @@ PyJWT==2.15.1
 passlib[bcrypt]==1.9.6
 aiosqlite==0.22.1
 pypdf==7.2.0
+# pypdf needs Pillow to decode page images (scanned pages -> OCR, LLD #34)
+pillow==13.0.0
+# renders PDF pages whose diagrams are drawn as vector shapes, so the vision model can describe them
+pypdfium2==5.15.2
 python-docx==1.2.0
 anthropic==2.17.0
 httpx==0.29.0

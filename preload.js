@@ -37,11 +37,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startTranscription: (config) => ipcRenderer.send('start-transcription', config),
   sendAudioChunk: (buffer, captureTs) => ipcRenderer.send('send-audio-chunk', buffer, captureTs),
   stopTranscription: () => ipcRenderer.send('stop-transcription'),
+  // Mic on its own socket (issue #69): mic = "You", speaker socket = interviewer(s)
+  startMicTranscription: (config) => ipcRenderer.send('start-mic-transcription', config),
+  sendMicAudioChunk: (buffer, captureTs) => ipcRenderer.send('send-mic-audio-chunk', buffer, captureTs),
+  stopMicTranscription: () => ipcRenderer.send('stop-mic-transcription'),
+  onMicTranscriptionStatus: (cb) => ipcRenderer.on('mic-transcription-status', (_, data) => cb(data)),
   onTranscriptChunk: (cb) => ipcRenderer.on('transcription-chunk', (_, data) => cb(data)),
   onTranscriptionStatus: (cb) => ipcRenderer.on('transcription-status', (_, data) => cb(data)),
   removeTranscriptionListeners: () => {
     ipcRenderer.removeAllListeners('transcription-chunk');
     ipcRenderer.removeAllListeners('transcription-status');
+    ipcRenderer.removeAllListeners('mic-transcription-status');
   },
 
   // ── Offline mode (direct API calls — used when no backend URL set) ─

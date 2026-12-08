@@ -90,31 +90,11 @@ async def upload_knowledge_file(
     file_bytes = await file.read()
     file_name = file.filename or "document.txt"
     
-    parsed_content = ""
-    lower_name = file_name.lower()
-    
+    from app.services.document_text import read_upload_text
     try:
-        if lower_name.endswith(".pdf"):
-            from app.api.resumes import extract_text_from_pdf
-            parsed_content = extract_text_from_pdf(file_bytes)
-        elif lower_name.endswith((".docx", ".doc")):
-            from app.api.resumes import extract_text_from_docx
-            try:
-                parsed_content = extract_text_from_docx(file_bytes)
-            except Exception:
-                parsed_content = file_bytes.decode("utf-8", errors="ignore")
-        else:
-            parsed_content = file_bytes.decode("utf-8", errors="ignore")
-    except Exception as parse_err:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to parse document file: {str(parse_err)}"
-        )
+        parsed_content, extraction = await read_upload_text(file_bytes, file_name, "knowledge")
     finally:
         await file.close()
-        
-    if not parsed_content.strip():
-        parsed_content = f"Uploaded document file: {file_name}. Text extraction returned no content."
 
     repo = KnowledgeRepository(db)
     doc = await repo.create(
@@ -123,6 +103,8 @@ async def upload_knowledge_file(
         doc_type=document_type,
         content=parsed_content
     )
+    if doc is not None:
+        setattr(doc, "extraction", extraction)  # not a column: returned to the client with this response only
     if doc and doc.id:
         # LLD #52: keep the original file in object storage when a bucket is configured.
         from app.services.object_storage import store_original_upload

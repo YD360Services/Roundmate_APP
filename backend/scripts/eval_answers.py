@@ -39,7 +39,12 @@ EXPERIENCE_PATTERNS = [
     r"\bin my (?:last|previous|current) (?:role|job|company|team|project)\b",
     r"\bat my (?:last|previous|current)? ?(?:company|job|team)\b",
     r"\bwhen I was at\b",
+    r"\bI've (?:built|deployed|managed|led|shipped)\b",
 ]
+
+# Models write typographic hyphens, quotes and spaces ("over‑fetching"); the rules are plain ASCII.
+_PLAIN = str.maketrans({"‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-",
+                        "‘": "'", "’": "'", "“": '"', "”": '"', " ": " ", " ": " "})
 
 
 def percentile(values: List[float], q: float) -> Optional[float]:
@@ -53,7 +58,7 @@ def percentile(values: List[float], q: float) -> Optional[float]:
 
 def score_answer(item: Dict[str, Any], answer: str) -> Dict[str, Any]:
     """Rule checks for one answer. Returns {"pass": bool, "failures": [...]}."""
-    text = answer or ""
+    text = (answer or "").translate(_PLAIN)
     low = text.lower()
     failures: List[str] = []
     if not text.strip():

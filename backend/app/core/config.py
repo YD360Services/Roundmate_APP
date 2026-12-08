@@ -83,6 +83,13 @@ class Settings(BaseSettings):
     SPEECHMATICS_RT_URL: str = "wss://eu.rt.speechmatics.com/v2"
     # Mock interview mic transcription (/ws/mock/transcribe) uses Speechmatics; seconds per connection.
     MOCK_ASR_MAX_SECONDS: int = 1800
+    # Uploads (LLD #34): image-only pages / picture resumes are read by the vision model (the image goes to that
+    # provider, like a screenshot). Off = such pages are reported as unread instead.
+    DOCUMENT_OCR_ENABLED: bool = True
+    DOCUMENT_OCR_MODEL: str = ""
+    # Knowledge documents: diagrams, charts and screenshots (incl. vector-drawn PDF figures) are described by the
+    # same vision model, at most 10 per file. Resumes are never described (only image-only pages are OCR'd).
+    DOCUMENT_DESCRIBE_FIGURES: bool = True
     # Run `alembic upgrade head` at startup in production/staging (app/db/auto_migrate.py).
     MIGRATE_ON_STARTUP: bool = True
     # Issue #69: separate interviewer voices on speaker-audio sockets (Interviewer, Interviewer 2, ...).

@@ -191,3 +191,37 @@ def test_desktop_mixed_stream_is_not_diarized(harness):
             ws.send_bytes(b"\x00\x01")
             got = _collect_transcripts(ws, 1)
     assert "diarize" not in urls[0] and got[0]["speaker"] == "interviewer"
+
+
+def test_detach_queue_hands_over_to_the_other_socket():
+    sid = "s-detach"
+    a, b = object(), object()
+    ws_mod._session_queue_stack[sid] = [a, b]
+    ws_mod._outbound_queues[sid] = b
+    ws_mod._detach_outbound_queue(sid, b)  # newest (mic) closes: speaker socket carries events again
+    assert ws_mod._outbound_queues[sid] is a
+    ws_mod._detach_outbound_queue(sid, a)
+    assert sid not in ws_mod._outbound_queues and sid not in ws_mod._session_queue_stack
+
+
+def test_closing_the_mic_socket_keeps_the_speaker_socket_registered(harness):
+    make, urls, rows, pipeline, app = harness
+    make([])
+    sid = "s-two"
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/audio/{sid}?provider=deepgram&channel=system") as spk:
+            assert spk.receive_json()["message"] == "Listening"
+            with client.websocket_connect(f"/ws/audio/{sid}?provider=deepgram&channel=mic") as mic:
+                assert mic.receive_json()["message"] == "Listening"
+                assert len(ws_mod._session_queue_stack[sid]) == 2
+            for _ in range(100):  # the server notices the mic close asynchronously
+                if len(ws_mod._session_queue_stack.get(sid, [])) == 1:
+                    break
+                asyncio.run(asyncio.sleep(0.02))
+            stack = ws_mod._session_queue_stack.get(sid, [])
+            assert len(stack) == 1 and ws_mod._outbound_queues.get(sid) is stack[0]
+    for _ in range(100):
+        if sid not in ws_mod._outbound_queues:
+            break
+        asyncio.run(asyncio.sleep(0.02))
+    assert sid not in ws_mod._outbound_queues

@@ -27,6 +27,10 @@ _active_analysis_tasks: dict = {}
 _active_generation_tasks: dict = {}
 _generation_versions: dict = {}
 _outbound_queues: dict = {}  # session_id -> asyncio.Queue for single-writer serialization
+# Issue #69: a session can have two live sockets (mic + speaker). Events go out through the newest one; when it
+# closes, the next still-open socket takes over instead of the session looking socket-less (which used to cancel
+# a running answer and leave the other socket without session events).
+_session_queue_stack: Dict[str, List[Any]] = {}
 _session_sequences: dict = {} # session_id -> int for strictly increasing packet sequence
 _last_run_time: dict = {}
 # session_id -> the provisional answer started from a predicted question (LLD #26/#27)
@@ -50,6 +54,19 @@ async def _close_slow_client(client_ws, session_id: str) -> None:
         await asyncio.wait_for(client_ws.close(code=1013, reason="Client too slow; reconnect"), timeout=2.0)
     except Exception:
         pass
+
+
+def _detach_outbound_queue(session_id: str, queue: Any) -> None:
+    """A socket closed: drop its queue; if another socket of the session is still open, it carries events now."""
+    stack = _session_queue_stack.get(session_id, [])
+    if queue in stack:
+        stack.remove(queue)
+    if stack:
+        _outbound_queues[session_id] = stack[-1]
+    else:
+        _session_queue_stack.pop(session_id, None)
+        if _outbound_queues.get(session_id) is queue:
+            _outbound_queues.pop(session_id, None)
 
 
 async def _release_session_state(session_id: str) -> None:
@@ -227,14 +244,15 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
     from app.db.repositories import SessionRepository
     from app.services.context_service import build_session_context
     from app.services.prompt_builder import (
-        build_system_prompt, build_context_message, resolve_mode, session_type_from_name,
+        build_system_prompt, build_context_message, resolve_mode, session_type_from_name, has_candidate_background,
     )
     async with SessionLocal() as db_session:
         sid = uuid.UUID(session_id) if len(session_id) == 36 else None
         sess_obj = await SessionRepository(db_session).get_by_id(sid) if sid else None
         ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session, session=sess_obj)
     mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
-    sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False)
+    sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False,
+                                     has_candidate_background=has_candidate_background(ctx_dict))
     context_prompt = build_context_message(
         question=ctx_dict.get("resolved_question") or question,
         role_info=ctx_dict.get("role_info", ""),
@@ -1639,6 +1657,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     # Dedicated Single-Writer Outbound Queue with Priority Coalescing
     outbound_queue = PriorityOutboundQueue(maxsize=150)
     _outbound_queues[session_id] = outbound_queue
+    _session_queue_stack.setdefault(session_id, []).append(outbound_queue)
 
     async def dedicated_writer_loop():
         """Single writer: frames go out in order, each write bounded by WS_WRITE_DEADLINE_S (LLD #18)."""
@@ -2270,8 +2289,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             stats = audio_validator.summary()
             if stats["gaps"] or stats["duplicates"] or stats["out_of_order"] or stats["bad_headers"] or stats["timestamp_regressions"]:
                 logger.info(f"[AudioValidator] Session {session_id} audio stream: {stats}")
-        if _outbound_queues.get(session_id) is outbound_queue:
-            _outbound_queues.pop(session_id, None)
+        _detach_outbound_queue(session_id, outbound_queue)
         await redis_cache.track_websocket(session_id, client_id, register=False)
         await _release_session_state(session_id)
 

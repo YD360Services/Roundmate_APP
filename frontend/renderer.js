@@ -3213,8 +3213,12 @@ async function endSession() {
     renderActiveAnswer();
   }
 
-  // 9. Clear live transcript state
+  // 9. Clear live transcript state (pending blocks are saved first; the full transcript is kept for step 10)
+  flushTranscriptBuffer();
+  flushCandidateBuffer();
+  const fullSessionTranscript = buildLabeledTranscript();
   accumulatedTranscript = '';
+  resetLiveTranscriptView();
   lastAnswerOffset = 0;
   cancelPendingAutoAnswer();
   if (transcriptFlushTimer) {
@@ -3228,7 +3232,7 @@ async function endSession() {
     const tokenToReset = sessionToken;
     const sessionToReset = activeSessionId;
     const seconds = sessionSecondsElapsed;
-    const finalTranscript = accumulatedTranscript ? accumulatedTranscript.trim() : '';
+    const finalTranscript = fullSessionTranscript;
     sessionToken = '';      // clear immediately
     activeSessionId = '';   // clear immediately
 
@@ -3791,6 +3795,79 @@ function flushTranscriptBuffer() {
   console.log(`[Transcript Buffer] Flushed ${content.split(/\s+/).length} words to backend.`);
 }
 
+// The candidate's own words (mic socket, issue #69) are saved as "you" blocks, never fed to auto-answer.
+let candidateChunkBuffer = '';
+let candidateFlushTimer = null;
+
+function flushCandidateBuffer() {
+  if (candidateFlushTimer) {
+    clearTimeout(candidateFlushTimer);
+    candidateFlushTimer = null;
+  }
+  const content = candidateChunkBuffer.trim();
+  candidateChunkBuffer = '';
+  if (!content || !sessionToken || !shouldSaveTranscript) return;
+  window.electronAPI.saveTranscriptBlock(sessionToken, {
+    speaker: 'you',
+    content: content,
+    source: 'mic_audio'
+  }).catch(e => console.warn('[Save Transcript] Candidate block save failed:', e.message));
+}
+
+// Live transcript strip: who said what. Labels come from the server ("You", "Interviewer", "Interviewer 2", ...)
+// and are only shown once more than one speaker has been heard.
+const LIVE_ENTRIES_MAX = 300;
+const liveEntries = [];                       // finals: { label, you, text }, same speaker merged
+const liveInterims = { you: null, them: null }; // current interim per side: { label, text }
+
+function resetLiveTranscriptView() {
+  liveEntries.length = 0;
+  liveInterims.you = null;
+  liveInterims.them = null;
+  candidateChunkBuffer = '';
+  if (candidateFlushTimer) { clearTimeout(candidateFlushTimer); candidateFlushTimer = null; }
+}
+
+function buildLabeledTranscript() {
+  const labels = new Set(liveEntries.map(e => e.label));
+  if (labels.size <= 1) return accumulatedTranscript ? accumulatedTranscript.trim() : '';
+  return liveEntries.map(e => `${e.label}: ${e.text}`).join('\n');
+}
+
+function liveLabelColor(label, you) {
+  if (you) return '#4ade80';
+  return label === 'Interviewer' ? '#5eead4' : '#c4b5fd';
+}
+
+function renderLiveTranscript() {
+  const shown = liveEntries.slice();
+  const pending = [liveInterims.them, liveInterims.you].filter(Boolean);
+  const labels = new Set(shown.map(e => e.label).concat(pending.map(e => e.label)));
+  const withLabels = labels.size > 1;
+  let html = '';
+  let prev = null;
+  for (const e of shown) {
+    if (withLabels && e.label !== prev) {
+      html += `${html ? ' ' : ''}<span style="font-weight: 700; color: ${liveLabelColor(e.label, e.you)};">${escapeHtml(e.label)}:</span> `;
+    } else if (html) {
+      html += ' ';
+    }
+    html += escapeHtml(e.text);
+    prev = e.label;
+  }
+  for (const e of pending) {
+    if (withLabels && e.label !== prev) {
+      html += `${html ? ' ' : ''}<span style="font-weight: 700; color: ${liveLabelColor(e.label, e.you)};">${escapeHtml(e.label)}:</span> `;
+    } else if (html) {
+      html += ' ';
+    }
+    html += `<span style="color: var(--text-muted); font-style: italic;">${escapeHtml(e.text)}</span>`;
+    prev = e.label;
+  }
+  transcriptBlock.innerHTML = html;
+  transcriptBlock.dataset.liveRendered = 'true';
+}
+
 // New Mic Button elements
 const micBtnAi = document.getElementById('mic-btn-ai');
 const micText = document.getElementById('mic-text');
@@ -3875,6 +3952,58 @@ function ensureMediaRecorderRunning(forceRestart = false) {
   }
 }
 
+// ── Mic stream (issue #69) ── The mic has its own PCM processor and backend socket (channel=mic), so the server
+// can tell the candidate ("You") from the interviewer(s) on the speaker socket. With speaker capture on, the mic
+// is the candidate; with it off (in-person interview, interviewer on the mic) the mic is the interviewer.
+let micPcmNode = null;
+
+function micRole() {
+  return isRecordingSystem ? 'you' : 'interviewer';
+}
+
+function startMicPcm() {
+  stopMicPcm();
+  if (!audioCtx || audioCtx.state === 'closed' || !micSourceNode) return;
+  try {
+    micPcmNode = audioCtx.createScriptProcessor(4096, 1, 1);
+    micPcmNode.onaudioprocess = (event) => {
+      if (!isRecordingMic) return;
+      const inputData = event.inputBuffer.getChannelData(0);
+      if (inputData && inputData.length > 0 && window.electronAPI.sendMicAudioChunk) {
+        const bufferMs = (inputData.length / audioCtx.sampleRate) * 1000;
+        const captureTs = performance.timeOrigin + performance.now() - bufferMs;
+        window.electronAPI.sendMicAudioChunk(downsampleAndConvertToInt16(inputData, audioCtx.sampleRate, 16000), captureTs);
+      }
+    };
+    const silent = audioCtx.createGain();
+    silent.gain.value = 0;
+    micSourceNode.connect(micPcmNode);
+    micPcmNode.connect(silent);
+    silent.connect(audioCtx.destination);
+  } catch (e) {
+    console.error('[Audio Capture] Failed to start the mic PCM processor:', e);
+  }
+}
+
+function stopMicPcm() {
+  if (micPcmNode) {
+    try { micPcmNode.disconnect(); } catch (e) { }
+    micPcmNode.onaudioprocess = null;
+    micPcmNode = null;
+  }
+}
+
+function startMicSocket() {
+  if (!window.electronAPI.startMicTranscription) return;
+  const selectedLanguage = document.getElementById('setup-language-select')?.value || 'en';
+  window.electronAPI.startMicTranscription({
+    language: selectedLanguage,
+    sessionId: backendUrl ? activeSessionId : '',
+    token: getLoginToken(),
+    role: micRole(),
+  });
+}
+
 // Toggle recording state for system capture
 async function toggleRecording() {
   await toggleSource('system');
@@ -3942,6 +4071,21 @@ async function ensureAudioPipelineReady() {
       handleTranscriptChunk(text, is_final);
     });
 
+    if (window.electronAPI.onMicTranscriptionStatus) {
+      window.electronAPI.onMicTranscriptionStatus((data) => {
+        if (!data) return;
+        if (data.status === 'listening') {
+          console.log(`[Mic STT] Listening as ${data.role === 'you' ? 'You' : 'Interviewer'}`);
+        } else if (data.status === 'refused') {
+          showInlineError(data.code === 4402
+            ? 'Your session tokens are used up. Top up or upgrade in the RoundMate web app to continue.'
+            : 'The server refused the mic transcription. Toggle the mic off and on to retry.', transcriptBlock);
+        } else if (data.status === 'closed' && isRecordingMic) {
+          showInlineError('Mic transcription disconnected. Toggle the mic off and on to reconnect.', transcriptBlock);
+        }
+      });
+    }
+
     if (window.electronAPI.onUnifiedWSEvent) {
       window.electronAPI.onUnifiedWSEvent((msg) => {
         if (!msg) return;
@@ -3950,7 +4094,7 @@ async function ensureAudioPipelineReady() {
         if ((evt === 'question.preview' || evt === 'predictive_preview') && msg.predicted_question) {
           console.log(`[PredictivePreview] prediction ${msg.prediction_id || ''} (confidence ${msg.confidence || 0})`);
         } else if ((evt === 'transcript.final' || evt === 'transcript.partial') && msg.text) {
-          handleTranscriptChunk(msg.text, evt === 'transcript.final');
+          handleTranscriptChunk(msg.text, evt === 'transcript.final', msg.speaker, msg.speaker_label);
         } else if (evt === 'error' && (msg.code === 'TOKENS_EXHAUSTED' || msg.payload?.code === 'TOKENS_EXHAUSTED')) {
           // The server stopped live time: the session token balance ran out (close code 4402).
           showInlineError('Your session tokens are used up. Top up or upgrade in the RoundMate web app to continue.', transcriptBlock);
@@ -4040,9 +4184,11 @@ function scheduleAutoAnswer() {
   }, delayMs);
 }
 
-function handleTranscriptChunk(text, is_final) {
+function handleTranscriptChunk(text, is_final, speaker, speakerLabel) {
   if (!text || !text.trim()) return;
   const cleanTranscript = text.trim();
+  const you = speaker === 'you';
+  const label = speakerLabel || (you ? 'You' : 'Interviewer');
 
   const existingText = transcriptBlock.textContent.trim();
   if (!existingText || transcriptBlock.dataset.placeholder === 'true') {
@@ -4051,9 +4197,28 @@ function handleTranscriptChunk(text, is_final) {
   }
 
   if (is_final) {
-    accumulatedTranscript += (accumulatedTranscript ? ' ' : '') + cleanTranscript;
-    transcriptBlock.textContent = accumulatedTranscript;
+    const last = liveEntries[liveEntries.length - 1];
+    if (last && last.label === label) last.text += ' ' + cleanTranscript;
+    else liveEntries.push({ label, you, text: cleanTranscript });
+    if (liveEntries.length > LIVE_ENTRIES_MAX) liveEntries.splice(0, liveEntries.length - LIVE_ENTRIES_MAX);
+    liveInterims[you ? 'you' : 'them'] = null;
     transcriptBlock.dataset.placeholder = 'false';
+
+    if (you) {
+      // The candidate's own words: shown and saved, but never treated as the interviewer's question.
+      if (shouldSaveTranscript && sessionToken) {
+        candidateChunkBuffer += (candidateChunkBuffer ? ' ' : '') + cleanTranscript;
+        if (candidateFlushTimer) clearTimeout(candidateFlushTimer);
+        candidateFlushTimer = setTimeout(flushCandidateBuffer, TRANSCRIPT_FLUSH_SILENCE_MS);
+        if (candidateChunkBuffer.split(/\s+/).filter(Boolean).length >= TRANSCRIPT_FLUSH_WORD_THRESHOLD) flushCandidateBuffer();
+      }
+      renderLiveTranscript();
+      transcriptBlock.scrollLeft = transcriptBlock.scrollWidth;
+      return;
+    }
+
+    accumulatedTranscript += (accumulatedTranscript ? ' ' : '') + cleanTranscript;
+    renderLiveTranscript();
 
     if (shouldSaveTranscript) {
       const existingBuffer = safeGetItem('stealth_transcript_buffer') || '';
@@ -4071,9 +4236,10 @@ function handleTranscriptChunk(text, is_final) {
 
     scheduleAutoAnswer();
   } else {
-    // Speaker is still talking — don't fire mid-sentence.
-    cancelPendingAutoAnswer();
-    transcriptBlock.innerHTML = accumulatedTranscript + (accumulatedTranscript ? ' ' : '') + `<span style="color: var(--text-muted); font-style: italic;">${cleanTranscript}</span>`;
+    liveInterims[you ? 'you' : 'them'] = { label, you, text: cleanTranscript };
+    // The interviewer is still talking — don't fire mid-sentence.
+    if (!you) cancelPendingAutoAnswer();
+    renderLiveTranscript();
   }
   transcriptBlock.scrollLeft = transcriptBlock.scrollWidth;
 }
@@ -4257,10 +4423,11 @@ async function toggleSource(source) {
           mixedAudioGainNode.connect(audioDestNode);
         }
         micSourceNode = audioCtx.createMediaStreamSource(activeMicStream);
-        micSourceNode.connect(mixedAudioGainNode);
         if (audioCtx && audioCtx.state === 'suspended') { try { await audioCtx.resume(); } catch (e) { } }
 
-        ensureMediaRecorderRunning(true);
+        // Issue #69: the mic is not mixed into the speaker stream; it has its own processor and socket.
+        startMicPcm();
+        startMicSocket();
 
         if (micBtnAi) {
           micBtnAi.style.pointerEvents = 'auto';
@@ -4281,6 +4448,9 @@ async function toggleSource(source) {
       }
     } else {
       // Stop microphone
+      stopMicPcm();
+      try { window.electronAPI.stopMicTranscription && window.electronAPI.stopMicTranscription(); } catch (e) { }
+      flushCandidateBuffer();
       if (micSourceNode) {
         try { micSourceNode.disconnect(); } catch (e) { }
         micSourceNode = null;
@@ -4300,6 +4470,7 @@ async function toggleSource(source) {
   }
 
   isRecording = isRecordingSystem || isRecordingMic;
+  if (source === 'system' && isRecordingMic) startMicSocket();
 }
 
 function stopRecording() {
@@ -4316,7 +4487,10 @@ function stopRecording() {
 
   try {
     window.electronAPI.stopTranscription();
+    if (window.electronAPI.stopMicTranscription) window.electronAPI.stopMicTranscription();
   } catch (e) { }
+  stopMicPcm();
+  flushCandidateBuffer();
 
   if (systemSourceNode) {
     try { systemSourceNode.disconnect(); } catch (e) { }
@@ -4367,6 +4541,7 @@ function resetRecordButton() {
 
 // Sync user-typed/pasted text in the contenteditable transcript box → accumulatedTranscript
 transcriptBlock.addEventListener('input', () => {
+  transcriptBlock.dataset.liveRendered = 'false'; // the user edited it: their text is the transcript now
   const typed = transcriptBlock.textContent.trim();
   accumulatedTranscript = typed;
   transcriptBlock.dataset.placeholder = typed ? 'false' : 'true';
@@ -4796,7 +4971,7 @@ aiAnswerBtn.addEventListener('click', () => {
   // Only sync from the contenteditable DOM when NOT recording (i.e. manual paste/type mode).
   // When Deepgram is active, accumulatedTranscript is the authoritative confirmed-only source.
   // Reading textContent during live recording would mix in unconfirmed interim (gray) text.
-  if (!isRecording) {
+  if (!isRecording && transcriptBlock.dataset.liveRendered !== 'true') {
     const typedText = transcriptBlock.textContent.trim();
     if (typedText && transcriptBlock.dataset.placeholder !== 'true') {
       accumulatedTranscript = typedText;

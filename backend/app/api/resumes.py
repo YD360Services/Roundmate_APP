@@ -8,6 +8,7 @@ logger = logging.getLogger("roundmate.resumes")
 
 # Extraction lives in app/services/document_text.py (shared with the ingestion worker); the names stay importable here.
 from app.services.document_text import extract_text_from_docx, extract_text_from_pdf  # noqa: E402,F401
+from app.services.document_text import read_upload_text  # noqa: E402
 
 from app.db.database import get_db
 from app.db.models import Resume, User
@@ -73,29 +74,10 @@ async def upload_resume_file(
     file_bytes = await file.read()
     file_name = file.filename or "resume.pdf"
     
-    parsed_content = ""
-    lower_name = file_name.lower()
-    
     try:
-        if lower_name.endswith(".pdf"):
-            parsed_content = extract_text_from_pdf(file_bytes)
-        elif lower_name.endswith((".docx", ".doc")):
-            try:
-                parsed_content = extract_text_from_docx(file_bytes)
-            except Exception:
-                parsed_content = file_bytes.decode("utf-8", errors="ignore")
-        else:
-            parsed_content = file_bytes.decode("utf-8", errors="ignore")
-    except Exception as parse_err:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to parse resume file: {str(parse_err)}"
-        )
+        parsed_content, extraction = await read_upload_text(file_bytes, file_name, "resume")
     finally:
         await file.close()
-        
-    if not parsed_content.strip():
-        parsed_content = f"Uploaded resume file: {file_name}. Text extraction returned no content."
 
     repo = ResumeRepository(db)
     resume = await repo.create(
@@ -104,6 +86,8 @@ async def upload_resume_file(
         parsed_content=parsed_content,
         summaries=await _summarize(parsed_content),
     )
+    if resume is not None:
+        setattr(resume, "extraction", extraction)  # not a column: returned to the client with this response only
     if resume and resume.id:
         # LLD #52: keep the original file in object storage when a bucket is configured.
         from app.services.object_storage import store_original_upload

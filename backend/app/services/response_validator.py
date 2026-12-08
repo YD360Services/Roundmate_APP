@@ -32,7 +32,11 @@ def _content_terms(text: str) -> set:
 
 
 _FIRST_PERSON_CLAIM_RE = re.compile(
-    r"\b(i built|i implemented|i designed|i deployed|in my last project|at my previous company|my team and i)\b",
+    r"\b(i built|i implemented|i designed|i deployed|i led|i migrated|i shipped|i owned"
+    r"|i['’]ve (?:built|deployed|managed|led|shipped)"
+    r"|in my (?:last|previous|current) (?:role|job|company|team|project)"
+    r"|at my (?:last|previous|current) (?:company|job|role|team)"
+    r"|when i was at|my team and i)\b",
     re.IGNORECASE,
 )
 
