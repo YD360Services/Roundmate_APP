@@ -1,5 +1,6 @@
 """End-of-session summary generation. Moved out of app/api/sessions.py so the job queue no longer
 imports the HTTP layer (LLD #3 dependency direction: api -> services -> platform)."""
+from app.services.speaker_roles import display_label
 import uuid
 from typing import Optional
 
@@ -44,7 +45,7 @@ async def generate_session_summary_if_needed(session_id: uuid.UUID, db: AsyncSes
             combined_log_parts.append(f"Full Audio Stream Transcript:\n{transcript_text}")
         elif db_transcripts:
             for t in db_transcripts:
-                speaker_label = "Interviewer" if t.speaker == "interviewer" else ("Candidate" if t.speaker == "you" else ("Session Audio" if t.speaker == "full_session" else t.speaker))
+                speaker_label = ("Candidate" if t.speaker == "you" else ("Session Audio" if t.speaker == "full_session" else (display_label(t.speaker) if (t.speaker or "").startswith("interviewer") else t.speaker)))
                 combined_log_parts.append(f"[{speaker_label}]: {t.content}")
 
         if db_qas:

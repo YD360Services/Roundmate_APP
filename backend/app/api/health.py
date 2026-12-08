@@ -3,7 +3,7 @@ System Health, Readiness & Diagnostics Endpoint for RoundMate AI.
 Complies with modern API health standards (IETF Health Check Response Format).
 """
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, status
 from fastapi.responses import JSONResponse
 import time
 import os
@@ -16,6 +16,42 @@ from app.core.deps import get_current_user_optional
 
 router = APIRouter()
 START_TIME = time.time()
+_CODE_HEADS: "list[str] | None" = None
+
+
+def code_migration_heads() -> "list[str]":
+    """Alembic head revision(s) shipped with this build (read once from migrations/, no DB access)."""
+    global _CODE_HEADS
+    if _CODE_HEADS is None:
+        try:
+            from alembic.config import Config
+            from alembic.script import ScriptDirectory
+            base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            cfg = Config()
+            cfg.set_main_option("script_location", os.path.join(base, "migrations"))
+            _CODE_HEADS = sorted(ScriptDirectory.from_config(cfg).get_heads())
+        except Exception:
+            _CODE_HEADS = []
+    return _CODE_HEADS
+
+
+async def schema_status(session) -> Dict[str, Any]:
+    """LLD #9/#50: is the database at this build's Alembic head? "pending" means a deploy shipped code whose
+    migration has not been applied (e.g. the Render pre-deploy command is not set)."""
+    from sqlalchemy import text
+    heads = code_migration_heads()
+    try:
+        rows = (await session.execute(text("SELECT version_num FROM alembic_version"))).scalars().all()
+    except Exception:
+        return {"status": "unknown", "db": None, "code_head": heads}
+    db = sorted(str(r) for r in rows)
+    if not heads:
+        state = "unknown"
+    elif db == heads:
+        state = "current"
+    else:
+        state = "pending"
+    return {"status": state, "db": db, "code_head": heads}
 
 
 @router.get("/health", tags=["Health"])
@@ -122,12 +158,14 @@ async def readiness_check():
         from sqlalchemy import text
         async with db_module.SessionLocal() as session:
             await session.execute(text("SELECT 1"))
+            schema = await schema_status(session)
         from app.core.reliability import dependencies
         dependencies.mark_ok("postgres")
-        # Valkey degraded is reported but not fatal: the live path runs on the in-process fallback.
+        # Valkey degraded and pending migrations are reported but not fatal (a 503 here would take a running
+        # service out of rotation); smoke_prod.py fails the deploy check on "pending".
         return JSONResponse(status_code=status.HTTP_200_OK,
                             content={"status": "ready", "degraded": dependencies.degraded(),
-                                     "config_warnings": config_warnings})
+                                     "config_warnings": config_warnings, "schema": schema})
     except Exception as exc:
         from app.core.reliability import dependencies
         dependencies.mark_failure("postgres", exc, op="readiness probe")
@@ -203,3 +241,19 @@ async def redis_e2e_check(current_user=Depends(get_current_user_optional)):
             "session_epoch_fencing": (not old_valid and new_valid),
         },
     }
+
+
+@router.get("/metrics", tags=["Health"], include_in_schema=False)
+async def prometheus_metrics(authorization: str = Header(default="")):
+    """LLD #58: Prometheus text format for a scraper. Off (404) unless METRICS_SCRAPE_TOKEN is set; then it
+    needs `Authorization: Bearer <token>`. Counters are per worker process and reset on restart."""
+    import hmac
+    from fastapi.responses import PlainTextResponse
+    from app.core.telemetry import metrics_registry
+    expected = (getattr(settings, "METRICS_SCRAPE_TOKEN", "") or "").strip()
+    if not expected:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Not Found"})
+    supplied = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+    if not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Unauthorized"})
+    return PlainTextResponse(metrics_registry.prometheus_text(), media_type="text/plain; version=0.0.4")

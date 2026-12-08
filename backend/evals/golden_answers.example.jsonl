@@ -1,0 +1,6 @@
+# Example golden set: replace with real interview questions and the facts a good answer must contain.
+{"id": "sd-01", "question": "How would you design a rate limiter for a public API?", "must_include": ["token bucket|sliding window|fixed window|leaky bucket", "redis|in-memory|distributed"], "must_not_include": ["as an ai"], "max_words": 300, "experience_allowed": false}
+{"id": "db-01", "question": "How do you optimize a slow SQL query?", "must_include": ["index", "explain|query plan|execution plan"], "must_not_include": ["as an ai"], "max_words": 300, "experience_allowed": false}
+{"id": "java-01", "question": "What is the difference between an abstract class and an interface in Java?", "must_include": ["abstract", "interface", "multiple"], "must_not_include": ["as an ai"], "max_words": 250, "experience_allowed": false}
+{"id": "beh-01", "question": "Tell me about a time you handled a production incident.", "must_include": ["incident|outage|issue"], "must_not_include": ["as an ai"], "max_words": 300, "experience_allowed": false}
+{"id": "k8s-01", "question": "What happens when a Kubernetes pod keeps crashing?", "must_include": ["crashloopbackoff|restart", "logs"], "must_not_include": ["as an ai"], "max_words": 250, "experience_allowed": false}

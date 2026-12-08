@@ -37,6 +37,16 @@ def _is_uuid(value: Any) -> bool:
         return False
 
 
+def _request_trace_id() -> Optional[str]:
+    """Trace id of the request enqueuing a job, so the job's span joins that trace (LLD #57)."""
+    try:
+        from app.core.telemetry import span_tracer
+        from app.core.context import get_trace_id
+        return span_tracer.current_trace_id() or get_trace_id() or None
+    except Exception:
+        return None
+
+
 def _job_metric(name: str) -> None:
     try:
         from app.core.telemetry import metrics_registry
@@ -101,7 +111,7 @@ class JobQueueManager:
             job_type=job_type,
             payload=payload,
             idempotency_key=idempotency_key,
-            correlation_id=correlation_id or str(uuid.uuid4()),
+            correlation_id=correlation_id or _request_trace_id() or str(uuid.uuid4()),
             tenant_id=tenant_id,
             max_retries=max_retries,
         )
@@ -211,8 +221,13 @@ class JobQueueManager:
             return False
 
         job.status = "PROCESSING"
+        from app.core.telemetry import span_tracer
         try:
-            await handler(job.payload)
+            # LLD #57: one span per attempt, in the trace of the request that enqueued it (payload never recorded).
+            with span_tracer.start_span(f"job.{job.job_type}", trace_id=job.correlation_id or f"job-{job.id}",
+                                        kind=5, attributes={"job.type": job.job_type,
+                                                            "job.attempt": job.retry_count + 1}):
+                await handler(job.payload)
             job.status = "COMPLETED"
             _job_metric("jobs.completed")
             return True

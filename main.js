@@ -403,8 +403,8 @@ function makeGeminiRequest(key, prompt, base64Image = null, modelIndex = 0) {
             const parsed = JSON.parse(responseBody);
             if (parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts[0]) {
               const text = parsed.candidates[0].content.parts[0].text;
-              console.log(`[Gemini API] Success. Full text:\n${text}`);
-              console.log(`[Gemini API] Raw Candidate: ${JSON.stringify(parsed.candidates[0])}`);
+              // No answer text in logs (LLD #59).
+              console.log(`[Gemini API] Success (${(text || '').length} chars, finish: ${parsed.candidates[0].finishReason || 'n/a'})`);
               resolve(text);
             } else {
               reject(new Error(`Unexpected Gemini response format: ${responseBody}`));
@@ -491,7 +491,7 @@ function createWindow() {
         is_web_launch: !!config.is_web_launch
       };
       fs.writeFileSync(localPath, JSON.stringify(contextData, null, 2), 'utf8');
-      console.log('[Stealth Config] Successfully initialized active resume, JD, company, and role context:', contextData);
+      console.log('[Stealth Config] Successfully initialized active resume, JD, company, and role context (fields: ' + Object.keys(contextData || {}).join(', ') + ')');
     } catch (e) {
       console.error('[Stealth Config] Failed to write context data:', e.message);
     }
@@ -1502,6 +1502,14 @@ function createWindow() {
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString());
+          // The server refused this socket. Behind Render's proxy its close frame is lost (we would see
+          // 1006 ~20 s later), so it also sends this event: act on it now, as if the close had arrived.
+          if ((msg.event === 'error' || msg.type === 'error') && msg.code === 'WS_REJECTED') {
+            ws._rmRejected = { code: Number(msg.close_code) || 0, reason: msg.message || '' };
+            if (ws._rmRejected.code === 1012) unifiedWsDraining = true;
+            try { ws.close(); } catch {}
+            return;
+          }
           if (typeof msg.sequence === 'number') {
             if (msg.sequence <= unifiedLastSeq && msg.event !== 'heartbeat.pong') return;
             unifiedLastSeq = msg.sequence;
@@ -1530,9 +1538,13 @@ function createWindow() {
         console.error('[UnifiedWS] Socket error:', err && err.message ? err.message : err);
       });
 
-      ws.on('close', (code, reason) => {
+      ws.on('close', (closeCode, closeReason) => {
         // A socket we already replaced or closed on purpose: nothing to report or retry.
         if (unifiedSessionWS !== ws) return;
+        // Use the code announced by WS_REJECTED when the real close frame didn't arrive.
+        const announced = ws._rmRejected;
+        const code = (closeCode >= 4400 && closeCode < 4500) || !announced ? closeCode : announced.code;
+        const reason = announced && code === announced.code ? announced.reason : closeReason;
         if (unifiedWsHeartbeat) { clearInterval(unifiedWsHeartbeat); unifiedWsHeartbeat = null; }
         // 44xx = the server refused or ended this session on purpose (auth, quota, out of tokens).
         // Reconnecting would only be refused again, so stop and tell the renderer why.
@@ -2158,7 +2170,7 @@ const server = http.createServer((req, res) => {
             }
           }
 
-          console.log('[Stealth Server] Updated session context on port 48999:', contextData);
+          console.log('[Stealth Server] Updated session context on port 48999 (fields: ' + Object.keys(contextData || {}).join(', ') + ')');
 
           if (mainWindow) {
             // Forward the updated session parameters to the renderer UI

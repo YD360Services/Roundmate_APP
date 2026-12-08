@@ -3,7 +3,8 @@
 ## 1. Deployment & Rollback Runbook
 - **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web, also runs background jobs in-process; no separate worker service, for cost), `roundmate-kv` (Key Value), and `roundmate-db` (PostgreSQL 16).
 - **Deploy path:** push to `main` → GitHub Actions `backend-ci.yml` (ruff, mypy, Alembic on pgvector Postgres, pip-audit, pytest) → `deploy` job calls the Render deploy hook. `autoDeploy` is off; nothing deploys without green CI.
-- **Pre-deploy:** Render runs `alembic upgrade head` (`preDeployCommand`). In production/staging the app no longer runs `create_all`; Alembic owns the schema. Migrations `0005`–`0007` are guarded (no-ops where objects already exist).
+- **Migrations:** every web process runs `alembic upgrade head` at startup in production/staging (`app/db/auto_migrate.py`), under a Postgres advisory lock so workers take turns. Render's Pre-Deploy Command needs a paid instance, so it is not used. A failed migration stops startup and Render keeps the previous deploy live; check the deploy logs for `[Migrations]`. Turn off with `MIGRATE_ON_STARTUP=false` if a Pre-Deploy Command is set up later. In production/staging the app never runs `create_all`; Alembic owns the schema. Migrations `0005`–`0007` are guarded (no-ops where objects already exist).
+- **After every deploy:** `python backend/scripts/smoke_prod.py` (read-only; exit 0 = all checks pass). Its `ready` check fails when `/ready` reports `schema.status: pending` (the database is behind this build's Alembic head): run `alembic upgrade head`.
 - **Rollback Procedure:**
   1. Trigger Render Dashboard rollback to previous known-good commit SHA (code only; schema changes in `0005`–`0007` are additive and backward compatible).
   2. `0005` downgrade is **refused on Postgres** (it would drop tables that pre-date it). `0006`/`0007` downgrades drop only the new columns. Restore from backup rather than downgrading past `0005`.
@@ -29,9 +30,19 @@
 
 ## 6. Staged Render Cutover Checklist
 1. Provision `roundmate-db` (PostgreSQL 16 + `pgvector`) & `roundmate-kv` in same region (`oregon`).
-2. Configure secrets (`JWT_SECRET`, `DEEPGRAM_API_KEY`, LLM keys, `GOOGLE_ALLOWED_CLIENT_IDS`, `S3_BUCKET`). OTLP export is not implemented yet (`telemetry.py` is in-memory).
+2. Configure secrets (`JWT_SECRET`, `DEEPGRAM_API_KEY`, LLM keys, `GOOGLE_ALLOWED_CLIENT_IDS`, `S3_*`, optional `METRICS_SCRAPE_TOKEN` and `ALERT_WEBHOOK_URL`, `SPEECHMATICS_API_KEY` for mock-interview mic transcription) and `ENVIRONMENT=production`. Tracing (optional): `OTEL_EXPORTER_OTLP_ENDPOINT` (any OTLP/HTTP backend or collector; `/v1/traces` is appended), `OTEL_EXPORTER_OTLP_HEADERS` (`key=value,key2=value2`, e.g. the backend's API key header), `OTEL_SERVICE_NAME` (default `roundmate-backend`). Spans carry ids, timings, model names and counts only; export failures drop spans (counted in `trace.*` metrics), never slow requests.
 3. Deploy the Web Service (it runs background jobs in-process); verify `/health`, `/ready` and `/api/v1` OpenAPI schema.
-4. Execute WebSocket ticket handshake, ASR audio, provisional-to-final promotion, and reconnect smoke tests before shifting 100% traffic.
+4. Run `backend/scripts/smoke_prod.py` (health, readiness, `/api/v1` schema, socket refusal, legacy routes closed, admin-only diagnostics). Then a signed-in live session on the web app (ticket handshake, ASR audio, reconnect) and `backend/scripts/eval_answers.py` for answer quality and first-token P95 before shifting 100% traffic.
+5. Clients: web and desktop must already be on `/api/v1` + WS tickets (both are, since 2026-12-08); legacy fixed-id socket routes refuse with 4404.
 
 ## 7. Drill log
-No backup-restore, outage or cutover drill has been executed and recorded yet. Record each drill here with date, operator, duration and result; until then items 67/68 remain open.
+Record each drill with date, what was done, and the result.
+
+| Date | Drill | Result |
+|---|---|---|
+| 2026-12-07 | Backup restore (section 2): restored a copy of prod and ran the read-only `restore_check.sql` on both | Identical: Alembic `0009`, pgvector 0.8.7, row counts equal in all 27 tables. |
+| 2026-12-08 | Deploy gate (section 1): CI run #33 failed | Render did not deploy (no restart for 10+ min); runs #34/#35 passed and deployed. |
+| 2026-12-08 | Production mode cutover (section 6): `ENVIRONMENT=production` set after the web app moved to WS tickets | `smoke_prod.py` 8/8 pass; live transcription verified with a ticket before the switch. |
+| pending | Provider outage (section 4): block one LLM provider key on staging, confirm failover before first token | Not run. |
+| pending | Valkey loss (section 3): restart Key Value during a live session, confirm the session continues | Not run. |
+| pending | Deploy drain (section 1): deploy during a live session, confirm `SERVER_DRAINING` → reconnect → `session.resumed` | Not run. |

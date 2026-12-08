@@ -260,7 +260,28 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
     }
 
 
-async def stream_answer_over_websocket(
+async def stream_answer_over_websocket(session_id: str, question: str, model: Optional[str], client_ws: WebSocket,
+                                       prediction_id: str, version: int, source_type: str = "transcript",
+                                       answer_id: Optional[str] = None, question_id: Optional[str] = None,
+                                       is_provisional: bool = False, record: Optional[Dict[str, Any]] = None,
+                                       inputs: Optional[Dict[str, Any]] = None):
+    """One trace per live answer (LLD #57): context, retrieval and LLM spans nest under `ws.answer`.
+    Ids and flags only; the question is never recorded."""
+    from app.core.telemetry import span_tracer
+    answer_id = answer_id or str(uuid.uuid4())
+    with span_tracer.start_span("ws.answer", trace_id=f"ans-{answer_id}", kind=1, attributes={
+        "answer.provisional": bool(is_provisional), "answer.source": source_type or "",
+        "answer.generation_version": int(version or 0), "rm.session_id": session_id,
+    }) as span:
+        result = await _stream_answer_over_websocket(
+            session_id, question, model, client_ws, prediction_id, version, source_type, answer_id,
+            question_id, is_provisional, record, inputs)
+        if record is not None and record.get("status"):
+            span["attributes"]["answer.status"] = str(record["status"])
+        return result
+
+
+async def _stream_answer_over_websocket(
     session_id: str,
     question: str,
     model: Optional[str],
@@ -926,7 +947,9 @@ async def _mark_prediction_promoted(session_id: str, prediction_id: Optional[str
 # ── Provisional answers: predict → speculate → promote or discard (LLD #24/#26/#27) ─────────────────
 
 def _norm_question(text: Optional[str]) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    # Question part only (lead-in like "Okay, so" dropped), same rule the predictor uses (LLD #24/#27).
+    from app.services.predictive_engine import normalize_question
+    return normalize_question(text)
 
 
 def _final_in_flight(session_id: str) -> bool:
@@ -1198,6 +1221,16 @@ async def _mark_generation_promoted(generation_id: str, question_version: int) -
     _remember_generation_outcome(generation_id, "promoted", question_version=question_version)
     await _apply_generation_outcome(generation_id)
 
+
+
+async def _maybe_preview(client_ws: WebSocket, session_id: str, gate: Any, text: str) -> None:
+    """Send a question.preview if the gate says this interim is worth one (LLD #24). Never raises."""
+    try:
+        pred = gate.consider(text)
+        if pred is not None:
+            await _send_question_preview(client_ws, session_id, pred)
+    except Exception as pred_err:
+        logger.debug(f"[PredictivePreview] skipped ({type(pred_err).__name__})")
 
 
 async def _send_question_preview(client_ws: WebSocket, session_id: str, pred: dict) -> None:
@@ -1654,8 +1687,18 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     raw_audio = parse_raw_audio_format(
         client_ws.query_params.get('encoding'), client_ws.query_params.get('sample_rate')
     )
+    # Issue #69: who speaks on this socket. Mic = the candidate (unless switched to "Interviewer"), speaker
+    # audio = interviewers, whose voices the ASR separates (Interviewer, Interviewer 2, ...).
+    from app.services.speaker_roles import ROLE_YOU, display_label, labeler_for, socket_role
+    speaker_role = socket_role(client_ws.query_params.get('channel'), client_ws.query_params.get('role'))
+    # Not on the desktop channel: it mixes mic and speaker audio into one stream, so separating voices there
+    # would label the candidate as "Interviewer 2".
+    diarize = (speaker_role != ROLE_YOU and bool(settings.ASR_DIARIZE)
+               and (client_ws.query_params.get('channel') or '').lower() != 'desktop')
+    speaker_labeler = labeler_for(session_id)
+    principal["speaker_role"] = speaker_role
     dg_url = DeepgramService.get_websocket_url(
-        language=requested_lang, keyterms=keyterms(software), audio_format=raw_audio
+        language=requested_lang, keyterms=keyterms(software), audio_format=raw_audio, diarize=diarize
     )
     client_id = str(uuid.uuid4())
     # Track this active socket connection in Redis
@@ -1679,7 +1722,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
         pcm=raw_audio is not None,
     )
     if use_speechmatics:
-        sm_url = "wss://eu.rt.speechmatics.com/v2"
+        sm_url = settings.SPEECHMATICS_RT_URL
         headers = {
             "Authorization": f"Bearer {settings.SPEECHMATICS_API_KEY}"
         }
@@ -1703,7 +1746,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                     "transcription_config": {
                         "language": sm_lang,
                         "operating_point": "enhanced",
-                        "enable_partials": True
+                        "enable_partials": True,
+                        **({"diarization": "speaker"} if diarize else {}),
                     }
                 }
                 await sm_ws.send(json.dumps(start_msg))
@@ -1749,6 +1793,9 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         logger.debug(f"Browser connection closed or error: {e}")
                         
                 async def speechmatics_to_browser():
+                    from app.services.predictive_engine import PreviewGate
+                    sm_preview_gate = PreviewGate()
+                    sm_conn_id = uuid.uuid4().hex
                     async for raw in sm_ws:
                         try:
                             data = json.loads(raw)
@@ -1760,20 +1807,20 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                             transcript = correct_transcript(sm_norm.raw_text, software)
                             is_final = sm_norm.is_final
                             speech_final = sm_norm.speech_final
+                            seg_speaker = speaker_role if speaker_role == ROLE_YOU else speaker_labeler.label(
+                                sm_conn_id, sm_norm.speaker_index, final=is_final)
 
-                            # Predictive Question Engine: Live speculation on interim speech tokens
-                            if not is_final and len(transcript.split()) >= 3:
-                                try:
-                                    from app.services.predictive_engine import predictive_engine
-                                    pred = predictive_engine.predict_from_interim(transcript)
-                                    if pred.get("predicted") and pred.get("confidence", 0) >= 0.50:
-                                        await _send_question_preview(client_ws, session_id, pred)
-                                except Exception as pred_err:
-                                    logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
+                            # Predictive Question Engine (LLD #24): same gated previews as the Deepgram path.
+                            # The candidate's own speech is never treated as a question (issue #69).
+                            if speaker_role != ROLE_YOU:
+                                if not is_final:
+                                    await _maybe_preview(client_ws, session_id, sm_preview_gate, transcript)
+                                elif speech_final:
+                                    sm_preview_gate.reset()
 
                             logger.info(f"[Speechmatics] Session {session_id} - chars={len(transcript)}, is_final={is_final}")
 
-                            if is_final:
+                            if is_final and speaker_role != ROLE_YOU:
                                 current = await redis_cache.get_transcript(session_id) or ""
                                 updated = f"{current} {transcript}".strip()
                                 await redis_cache.set_transcript(session_id, updated)
@@ -1794,6 +1841,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                 "text": transcript,
                                 "is_final": is_final,
                                 "speech_final": speech_final,
+                                "speaker": seg_speaker,
+                                "speaker_label": display_label(seg_speaker),
                             })
 
                 await asyncio.gather(browser_to_speechmatics(), speechmatics_to_browser())
@@ -1953,8 +2002,9 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         current_utterance_parts: list = []
                         seq_counter = 0
                         persist_state: Dict[str, bool] = {}
-                        last_preview_ts = 0.0
-                        last_preview_q = ""
+                        from app.services.predictive_engine import PreviewGate
+                        preview_gate = PreviewGate()
+                        dg_conn_id = uuid.uuid4().hex  # provider voice numbers restart with each upstream connection
 
                         async for raw in dg_ws:
                             try:
@@ -2000,6 +2050,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                 dg_req_id = norm.request_id
                                 dg_start = (norm.start_ms / 1000.0) if norm.start_ms is not None else None
                                 dg_dur = (norm.duration_ms / 1000.0) if norm.duration_ms is not None else None
+                                seg_speaker = speaker_role if speaker_role == ROLE_YOU else speaker_labeler.label(
+                                    dg_conn_id, norm.speaker_index, final=norm.is_final)
 
                                 # Context-aware correction with confidence abstention (Item 22)
                                 corr_res = correct_transcript_with_confidence(
@@ -2025,6 +2077,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                         dur_s: Optional[float] = None,
                                         corr_reason: Optional[str] = None,
                                         corr_json: Optional[str] = None,
+                                        seg_speaker_at_write: str = "interviewer",
                                     ):
                                         from app.core.reliability import dependencies, segment_buffer, write_segment
                                         if not await _still_owner(session_id, principal):
@@ -2033,6 +2086,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                                     session_id=session_id,
                                                     tenant_id=str(principal.get("user_id")) if principal and principal.get("user_id") else None,
                                                     sequence=seq_num,
+                                                    speaker=seg_speaker_at_write,
                                                     raw_text=raw_t,
                                                     corrected_text=corr_t,
                                                     confidence=conf,
@@ -2048,6 +2102,19 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                         try:
                                             await write_segment(row)
                                             dependencies.mark_ok("postgres")
+                                            if persist_state.get("warned"):
+                                                # Saving works again: let the client clear its notice (the
+                                                # buffered rows are retried in the background). Warn again
+                                                # if it fails again.
+                                                persist_state["warned"] = False
+                                                try:
+                                                    await send_ws_event(session_id, {
+                                                        "type": "status", "event": "persistence.recovered",
+                                                        "code": "PERSISTENCE_RECOVERED",
+                                                        "message": "Transcript saving has recovered.",
+                                                    }, client_ws=client_ws)
+                                                except Exception:
+                                                    pass
                                         except Exception as seg_err:
                                             # LLD #61: don't claim persistence. Keep the row in a bounded retry
                                             # buffer and tell the client once per session.
@@ -2078,21 +2145,15 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                             "replacements": corr_res.get("replacements") or [],
                                             "asr_alternatives": norm.alternatives,
                                         }),
+                                        seg_speaker,
                                     ))
 
-                                # Predictive Question Engine: Debounced live speculation on interim speech tokens (Item 24)
-                                if not norm.is_final and len(transcript.split()) >= 3:
-                                    now_preview = time.time()
-                                    if (now_preview - last_preview_ts) >= 0.6:
-                                        try:
-                                            from app.services.predictive_engine import predictive_engine
-                                            pred = predictive_engine.predict_from_interim(transcript)
-                                            if pred.get("predicted") and pred.get("confidence", 0) >= 0.50 and pred["question"] != last_preview_q:
-                                                last_preview_ts = now_preview
-                                                last_preview_q = pred["question"]
-                                                await _send_question_preview(client_ws, session_id, pred)
-                                        except Exception as pred_err:
-                                            logger.debug(f"[PredictivePreview] Skipped interim speculation: {pred_err}")
+                                # Predictive Question Engine (LLD #24): predict from the whole utterance so far (its
+                                # finalized segments + this interim), so a question spoken across segments is seen whole.
+                                # The candidate's own speech is never treated as a question (issue #69).
+                                if not norm.is_final and speaker_role != ROLE_YOU:
+                                    await _maybe_preview(client_ws, session_id, preview_gate,
+                                                         " ".join(current_utterance_parts + [transcript]))
 
                                 # Properly distinguish the two Deepgram finality signals:
                                 # is_final: This segment/endpoint is finalized (can happen multiple times per sentence)
@@ -2115,13 +2176,18 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
 
                                 # Only commit to Redis when the speaker truly stops talking (speech_final)
                                 # This prevents the same sentence being appended 3-4 times
-                                if dg_speech_final and current_utterance_parts:
+                                if dg_speech_final and current_utterance_parts and speaker_role == ROLE_YOU:
+                                    # Candidate's own words: stored and shown, but they don't feed question detection.
+                                    current_utterance_parts.clear()
+                                    _last_transcript_time[session_id] = time.time()
+                                elif dg_speech_final and current_utterance_parts:
                                     # Join all finalized segments that formed this utterance
                                     complete_utterance = " ".join(current_utterance_parts).strip()
                                     current = await redis_cache.get_transcript(session_id) or ""
                                     updated = f"{current} {complete_utterance}".strip()
                                     await redis_cache.set_transcript(session_id, updated)
                                     current_utterance_parts.clear()
+                                    preview_gate.reset()
 
                                     # Compute real pause duration from inter-transcript gap
                                     now_ts = time.time()
@@ -2144,6 +2210,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                     "text": transcript,
                                     "is_final": is_final,
                                     "speech_final": speech_final,
+                                    "speaker": seg_speaker,
+                                    "speaker_label": display_label(seg_speaker),
                                 })
                             except Exception as frame_err:
                                 logger.warning(f"[Deepgram] Session {session_id} - error processing message: {frame_err}")

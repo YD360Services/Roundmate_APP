@@ -80,6 +80,13 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = ""
     SPEECHMATICS_API_KEY: str = ""
     USE_SPEECHMATICS: bool = False
+    SPEECHMATICS_RT_URL: str = "wss://eu.rt.speechmatics.com/v2"
+    # Mock interview mic transcription (/ws/mock/transcribe) uses Speechmatics; seconds per connection.
+    MOCK_ASR_MAX_SECONDS: int = 1800
+    # Run `alembic upgrade head` at startup in production/staging (app/db/auto_migrate.py).
+    MIGRATE_ON_STARTUP: bool = True
+    # Issue #69: separate interviewer voices on speaker-audio sockets (Interviewer, Interviewer 2, ...).
+    ASR_DIARIZE: bool = True
     
     # PayU Payment Gateway
     PAYU_KEY: str = ""
@@ -122,7 +129,11 @@ class Settings(BaseSettings):
     # Everything below used to be read with os.getenv() at import time in individual modules (LLD #4).
     ENABLE_PROMPT_LOGGING: bool = False
     REDIS_URL: str = ""
+    # LLD #57: OTLP/HTTP trace export, off when empty. e.g. https://otlp-gateway-<region>.grafana.net/otlp,
+    # https://api.honeycomb.io, or an OTel Collector at http://collector:4318. Headers: "k=v,k2=v2" (secret).
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+    OTEL_EXPORTER_OTLP_HEADERS: str = ""
+    OTEL_SERVICE_NAME: str = "roundmate-backend"
     S3_BUCKET: str = ""
     S3_ENDPOINT_URL: str = ""          # e.g. https://<account>.r2.cloudflarestorage.com; empty = AWS S3
     S3_REGION: str = "auto"            # "auto" for R2; the bucket's region for AWS
@@ -135,6 +146,10 @@ class Settings(BaseSettings):
     OAUTH_ALLOWED_ORIGINS: str = ""  # extra frontends allowed to receive the signed login token
 
     # Provider SDK limits for every LLM call (LLD #41): read timeout per request and retry cap.
+    # LLD #58. Both are secrets; empty = off. METRICS_SCRAPE_TOKEN enables GET /metrics (Bearer token, for a
+    # Prometheus-style scraper); ALERT_WEBHOOK_URL receives dependency degraded/recovered alerts.
+    METRICS_SCRAPE_TOKEN: str = ""
+    ALERT_WEBHOOK_URL: str = ""
     LLM_REQUEST_TIMEOUT_S: float = 30.0
     LLM_MAX_RETRIES: int = 1
 

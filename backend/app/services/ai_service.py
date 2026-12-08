@@ -8,6 +8,7 @@ try:
     import anthropic as anthropic_sdk
 except ImportError:
     anthropic_sdk = None  # type: ignore[assignment]
+import asyncio
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -358,30 +359,56 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
     """Like stream_llm, but if a model fails BEFORE its first token, the next healthy provider's model
     starts the answer instead. Once a token has been yielded the model is fixed for this generation;
     a later failure raises LLMStreamInterruptedError (never splices a second model into one answer)."""
-    from app.core.telemetry import metrics_registry
+    from app.core.telemetry import metrics_registry, span_tracer
     last_exc: Optional[BaseException] = None
     t0 = time.perf_counter()
-    for candidate in failover_model_chain(model, system_prompt) or [model or ""]:
-        stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
-        try:
-            first = await stream.__anext__()
-        except StopAsyncIteration:
+    # A span is recorded by hand: a ContextVar set inside an async generator would leak into the consumer.
+    start_ns = time.time_ns()
+    parent = span_tracer.current_span_id()
+    trace = span_tracer.current_trace_id()
+    attrs: Dict[str, Any] = {"llm.requested_model": model or "", "llm.failovers": 0, "llm.chunks": 0}
+    status = "error"
+    try:
+        for candidate in failover_model_chain(model, system_prompt) or [model or ""]:
+            stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
+            attrs["llm.model"] = candidate
+            attrs["llm.provider"] = provider_of(candidate) if candidate else ""
+            try:
+                first = await stream.__anext__()
+            except StopAsyncIteration:
+                record_model_outcome(candidate, ok=True)
+                status = "ok"
+                return
+            except (LLMUnavailableError, Exception) as exc:
+                last_exc = exc
+                record_model_outcome(candidate, ok=False, exc=exc)
+                logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
+                metrics_registry.incr("llm.failover_before_first_token")
+                attrs["llm.failovers"] += 1
+                continue
             record_model_outcome(candidate, ok=True)
+            first_ms = (time.perf_counter() - t0) * 1000.0
+            metrics_registry.observe("llm.first_token_ms", first_ms)
+            attrs["llm.first_token_ms"] = round(first_ms, 1)
+            attrs["llm.chunks"] += 1
+            yield first
+            async for chunk in stream:
+                attrs["llm.chunks"] += 1
+                yield chunk
+            status = "ok"
             return
-        except (LLMUnavailableError, Exception) as exc:
-            last_exc = exc
-            record_model_outcome(candidate, ok=False, exc=exc)
-            logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
-            metrics_registry.incr("llm.failover_before_first_token")
-            continue
-        record_model_outcome(candidate, ok=True)
-        metrics_registry.observe("llm.first_token_ms", (time.perf_counter() - t0) * 1000.0)
-        yield first
-        async for chunk in stream:
-            yield chunk
-        return
-    metrics_registry.incr("llm.unavailable")
-    raise LLMUnavailableError("All configured LLM providers are unavailable") from last_exc
+        metrics_registry.incr("llm.unavailable")
+        attrs["llm.error"] = "LLMUnavailableError"
+        raise LLMUnavailableError("All configured LLM providers are unavailable") from last_exc
+    except (asyncio.CancelledError, GeneratorExit):
+        status = "cancelled"
+        raise
+    except BaseException as exc:
+        attrs.setdefault("llm.error", type(exc).__name__)
+        raise
+    finally:
+        span_tracer.record_span("llm.stream", start_ns, time.time_ns(), status=status, attributes=attrs,
+                                parent_span_id=parent, trace_id=trace)
 
 
 @dataclass

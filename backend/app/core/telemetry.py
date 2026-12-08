@@ -2,12 +2,20 @@
 LLD v1.3 Items 57 & 58: OpenTelemetry-Compatible Span Tracing & Operational Metrics.
 Propagates trace/correlation IDs across WS, ASR, RAG, LLM, DB, and Workers without attaching PII/audio.
 """
+import asyncio
+import hashlib
+import logging
+import re
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
-from typing import Dict, Any, List, Optional
+from contextvars import ContextVar
+from typing import Deque, Dict, Any, List, Optional
 
 from app.core.config import settings
+
+_log = logging.getLogger("roundmate.telemetry")
 
 
 class MetricsRegistry:
@@ -88,37 +96,198 @@ class MetricsRegistry:
         return "\n".join(lines) + "\n"
 
 
+# Span attribute names that could carry content: never recorded or exported (LLD #57, privacy).
+_BLOCKED_ATTRS = {"raw_audio", "audio", "transcript", "prompt", "answer", "question", "text", "email", "resume"}
+_current_span: "ContextVar[Optional[str]]" = ContextVar("rm_current_span", default=None)
+_current_trace: "ContextVar[Optional[str]]" = ContextVar("rm_current_trace", default=None)
+_EXPORT_QUEUE_MAX = 2000
+_EXPORT_BATCH = 500
+_EXPORT_INTERVAL_S = 5.0
+
+
+def otlp_trace_id(trace_id: Optional[str]) -> str:
+    """32-hex OTLP trace id for a RoundMate trace id. W3C `traceparent` and 32-hex ids pass through; anything
+    else (e.g. `rm-<16 hex>`) is hashed, so every span of one request lands in the same trace."""
+    t = (trace_id or "").strip().lower()
+    m = re.fullmatch(r"00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}", t)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[0-9a-f]{32}", t):
+        return t
+    if not t:
+        return uuid.uuid4().hex
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()[:32]
+
+
+def _clean_attrs(attributes: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in (attributes or {}).items():
+        if k.lower() in _BLOCKED_ATTRS or any(b in k.lower() for b in ("transcript", "prompt", "answer_text")):
+            continue
+        if isinstance(v, (str, int, float, bool)):
+            out[k] = v[:200] if isinstance(v, str) else v
+    return out
+
+
+def _otlp_value(v: Any) -> Dict[str, Any]:
+    if isinstance(v, bool):
+        return {"boolValue": v}
+    if isinstance(v, int):
+        return {"intValue": str(v)}
+    if isinstance(v, float):
+        return {"doubleValue": v}
+    return {"stringValue": str(v)}
+
+
 class SpanTracer:
+    """Spans for the answer path (LLD #57). Kept in memory (last 200) and, when OTEL_EXPORTER_OTLP_ENDPOINT is
+    set, exported as OTLP/HTTP JSON to any OpenTelemetry backend (Grafana Tempo, Honeycomb, Jaeger, an OTel
+    Collector...). Spans carry ids, timings, model names and counts only: never transcript, prompt or answer
+    text. Export is batched in the background and bounded: it can't slow a request or grow memory."""
+
     def __init__(self):
-        self.otlp_endpoint = settings.OTEL_EXPORTER_OTLP_ENDPOINT
         self.recent_spans: List[Dict[str, Any]] = []
+        self._queue: Deque[Dict[str, Any]] = deque(maxlen=_EXPORT_QUEUE_MAX)
+        self._flush_task: Optional[asyncio.Task] = None
+
+    @property
+    def otlp_endpoint(self) -> str:
+        return (getattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "") or "").strip()
 
     @contextmanager
-    def start_span(self, name: str, trace_id: Optional[str] = None, attributes: Optional[Dict[str, Any]] = None):
+    def start_span(self, name: str, trace_id: Optional[str] = None, attributes: Optional[Dict[str, Any]] = None,
+                   kind: int = 1):
+        """Context manager. The yielded dict's "attributes" can be updated before the span ends."""
         span_id = uuid.uuid4().hex[:16]
-        t_start = time.perf_counter()
+        parent = _current_span.get()
+        trace = trace_id or _current_trace.get() or _ctx_trace_id()
+        token = _current_span.set(span_id)
+        trace_token = _current_trace.set(trace)
+        start_ns = time.time_ns()
+        span: Dict[str, Any] = {"trace_id": trace, "span_id": span_id, "name": name,
+                                "attributes": dict(attributes or {})}
         status = "ok"
         try:
-            yield {"trace_id": trace_id or uuid.uuid4().hex, "span_id": span_id, "name": name}
-        except Exception:
-            status = "error"
+            yield span
+        except BaseException as exc:
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             raise
         finally:
-            duration_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-            record = {
-                "name": name,
-                "trace_id": trace_id,
-                "span_id": span_id,
-                "duration_ms": duration_ms,
-                "status": status,
-                "attributes": {
-                    k: v for k, v in (attributes or {}).items()
-                    if k not in ("raw_audio", "transcript", "prompt", "answer")
-                },
+            try:
+                _current_span.reset(token)
+                _current_trace.reset(trace_token)
+            except ValueError:
+                pass  # ended in another context (e.g. a streaming response); the parent link is still right
+            self.record_span(name, start_ns, time.time_ns(), status=status, attributes=span["attributes"],
+                             trace_id=span["trace_id"], parent_span_id=parent, span_id=span_id, kind=kind)
+
+    def current_span_id(self) -> Optional[str]:
+        return _current_span.get()
+
+    def current_trace_id(self) -> Optional[str]:
+        return _current_trace.get()
+
+    def record_span(self, name: str, start_ns: int, end_ns: int, status: str = "ok",
+                    attributes: Optional[Dict[str, Any]] = None, trace_id: Optional[str] = None,
+                    parent_span_id: Optional[str] = None, span_id: Optional[str] = None, kind: int = 1) -> None:
+        record = {
+            "name": name,
+            "trace_id": trace_id or _current_trace.get() or _ctx_trace_id(),
+            "span_id": span_id or uuid.uuid4().hex[:16],
+            "parent_span_id": parent_span_id,
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "duration_ms": round((end_ns - start_ns) / 1e6, 2),
+            "status": status,
+            "kind": kind,
+            "attributes": _clean_attrs(attributes),
+        }
+        self.recent_spans.append(record)
+        if len(self.recent_spans) > 200:
+            del self.recent_spans[: len(self.recent_spans) - 200]
+        if self.otlp_endpoint:
+            if len(self._queue) == self._queue.maxlen:
+                metrics_registry.incr("trace.spans_dropped")
+            self._queue.append(record)
+            self._ensure_flusher()
+
+    def _ensure_flusher(self) -> None:
+        if self._flush_task is not None and not self._flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._flush_task = loop.create_task(self._flush_loop())
+
+    async def _flush_loop(self) -> None:
+        while self._queue:
+            await asyncio.sleep(_EXPORT_INTERVAL_S)
+            await self.flush()
+
+    def otlp_payload(self, spans: List[Dict[str, Any]]) -> Dict[str, Any]:
+        env = getattr(settings, "ENVIRONMENT", "") or "local"
+        service = getattr(settings, "OTEL_SERVICE_NAME", "") or "roundmate-backend"
+        out = []
+        for s in spans:
+            span = {
+                "traceId": otlp_trace_id(s["trace_id"]),
+                "spanId": s["span_id"],
+                "name": s["name"],
+                "kind": s.get("kind", 1),
+                "startTimeUnixNano": str(s["start_ns"]),
+                "endTimeUnixNano": str(s["end_ns"]),
+                "attributes": [{"key": k, "value": _otlp_value(v)} for k, v in s["attributes"].items()]
+                + [{"key": "rm.trace_id", "value": {"stringValue": str(s["trace_id"] or "")}}],
+                "status": {"code": 2 if s["status"] == "error" else 1},
             }
-            self.recent_spans.append(record)
-            if len(self.recent_spans) > 200:
-                del self.recent_spans[: len(self.recent_spans) - 200]
+            if s.get("parent_span_id"):
+                span["parentSpanId"] = s["parent_span_id"]
+            out.append(span)
+        return {"resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": service}},
+                {"key": "deployment.environment", "value": {"stringValue": env}},
+            ]},
+            "scopeSpans": [{"scope": {"name": "roundmate"}, "spans": out}],
+        }]}
+
+    async def flush(self) -> int:
+        """Send up to one batch of queued spans. Returns how many were exported (0 on failure: they are dropped,
+        counted, never retried in a loop that could pile up)."""
+        endpoint = self.otlp_endpoint
+        if not endpoint or not self._queue:
+            return 0
+        batch = [self._queue.popleft() for _ in range(min(_EXPORT_BATCH, len(self._queue)))]
+        url = endpoint.rstrip("/")
+        if not url.endswith("/v1/traces"):
+            url += "/v1/traces"
+        headers = {"Content-Type": "application/json"}
+        for pair in (getattr(settings, "OTEL_EXPORTER_OTLP_HEADERS", "") or "").split(","):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                headers[k.strip()] = v.strip()
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                res = await client.post(url, json=self.otlp_payload(batch), headers=headers)
+            if res.status_code >= 400:
+                raise RuntimeError(f"HTTP {res.status_code}")
+        except Exception as exc:
+            metrics_registry.incr("trace.export_failed")
+            metrics_registry.incr("trace.spans_dropped", len(batch))
+            _log.warning("[Trace] OTLP export failed (%s); %d spans dropped", type(exc).__name__, len(batch))
+            return 0
+        metrics_registry.incr("trace.spans_exported", len(batch))
+        return len(batch)
+
+
+def _ctx_trace_id() -> str:
+    try:
+        from app.core.context import get_trace_id
+        return get_trace_id() or ""
+    except Exception:
+        return ""
 
 
 metrics_registry = MetricsRegistry()

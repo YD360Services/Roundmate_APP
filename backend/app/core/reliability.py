@@ -32,6 +32,14 @@ def _metric(name: str, amount: int = 1) -> None:
         pass
 
 
+def _alert(key: str, text: str) -> None:
+    try:
+        from app.core.alerts import send_alert
+        send_alert(key, text)
+    except Exception:
+        pass
+
+
 class DependencyStates:
     def __init__(self) -> None:
         self._state: Dict[str, Dict[str, Any]] = {}
@@ -54,6 +62,7 @@ class DependencyStates:
             entry["since"] = time.time()
             _metric(f"dep.{dep}.degraded")
             logger.warning("[Reliability] %s degraded (%s%s)", dep, entry["last_error"], f" during {op}" if op else "")
+            _alert(f"dep.{dep}.degraded", f"{dep} DEGRADED ({entry['last_error']}{' during ' + op if op else ''})")
 
     def mark_ok(self, dep: str) -> None:
         entry = self._entry(dep)
@@ -63,6 +72,7 @@ class DependencyStates:
             entry["since"] = time.time()
             _metric(f"dep.{dep}.recovered")
             logger.info("[Reliability] %s recovered after %.1fs", dep, down_s)
+            _alert(f"dep.{dep}.recovered", f"{dep} recovered after {down_s}s")
 
     def is_degraded(self, dep: str) -> bool:
         return self._entry(dep)["status"] == "degraded"

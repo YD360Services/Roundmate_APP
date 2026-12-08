@@ -489,11 +489,21 @@ class ParallelRetrievalOrchestrator:
 
     @staticmethod
     async def gather_with_deadline(adapters: Dict[str, Any], timeout_s: float = 0.35) -> Dict[str, Any]:
+        from app.core.telemetry import span_tracer
+        if not adapters:
+            return {}
+        with span_tracer.start_span("retrieval.gather", attributes={"retrieval.sources": len(adapters),
+                                                                    "retrieval.deadline_ms": int(timeout_s * 1000)}) as span:
+            results = await ParallelRetrievalOrchestrator._gather(adapters, timeout_s)
+            span["attributes"]["retrieval.timeouts"] = sum(1 for r in results.values() if r["status"] == "timeout")
+            span["attributes"]["retrieval.failed"] = sum(1 for r in results.values() if r["status"] == "failed")
+            return results
+
+    @staticmethod
+    async def _gather(adapters: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
         import asyncio
         tasks = {name: asyncio.ensure_future(coro) for name, coro in adapters.items()}
         results: Dict[str, Any] = {}
-        if not tasks:
-            return results
 
         try:
             done, pending = await asyncio.wait(tasks.values(), timeout=timeout_s)

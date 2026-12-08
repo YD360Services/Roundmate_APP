@@ -3,6 +3,7 @@ Enterprise Gateway Middleware for RoundMate AI.
 Handles distributed trace correlation, latency instrumentation, tenant resolution, and structured audit logs.
 """
 
+import re
 import time
 import uuid
 import logging
@@ -13,6 +14,13 @@ from starlette.responses import Response
 from app.core.context import set_trace_id, set_tenant_id
 
 logger = logging.getLogger("roundmate.gateway")
+
+_ID_SEGMENT = re.compile(r"/(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d+)(?=/|$)")
+
+
+def route_template(path: str) -> str:
+    """Path with ids replaced by {id}: span names stay low-cardinality and carry no identifiers (LLD #57)."""
+    return _ID_SEGMENT.sub("/{id}", path)
 
 
 class EnterpriseGatewayMiddleware(BaseHTTPMiddleware):
@@ -40,13 +48,18 @@ class EnterpriseGatewayMiddleware(BaseHTTPMiddleware):
         # 3. High-resolution Request Latency Profiling
         start_time = time.perf_counter()
         
-        try:
-            response: Response = await call_next(request)
-        except Exception:
-            # Let global exception handlers deal with the error while guaranteeing context preservation
-            raise
-        finally:
-            latency_ms = (time.perf_counter() - start_time) * 1000
+        from app.core.telemetry import span_tracer
+        route = route_template(request.url.path)
+        with span_tracer.start_span(f"{request.method} {route}", trace_id=trace_id, kind=2,
+                                    attributes={"http.method": request.method, "http.route": route}) as span:
+            try:
+                response: Response = await call_next(request)
+            except Exception:
+                # Let global exception handlers deal with the error while guaranteeing context preservation
+                raise
+            finally:
+                latency_ms = (time.perf_counter() - start_time) * 1000
+            span["attributes"]["http.status_code"] = response.status_code
 
         # 4. Attach Observability Headers
         response.headers["X-Trace-ID"] = trace_id

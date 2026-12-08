@@ -19,6 +19,29 @@ async def build_session_context(
     session=None,
 ) -> Dict[str, Any]:
     """Gather the candidate context for one answer. Returns data only; prompt wording lives in prompt_builder."""
+    from app.core.telemetry import span_tracer
+    with span_tracer.start_span("context.build") as span:
+        context = await _build_session_context(session_id, latest_question, db, resume_content,
+                                               knowledge_content, session)
+        manifest = context.get("source_manifest") or {}
+        span["attributes"].update({
+            "context.has_resume": bool(manifest.get("has_resume")),
+            "context.has_jd": bool(manifest.get("has_jd")),
+            "context.has_knowledge": bool(manifest.get("has_knowledge")),
+            "context.answerability_mode": str(manifest.get("answerability_mode") or ""),
+            "context.primary_label": str(manifest.get("primary_label") or ""),
+        })
+        return context
+
+
+async def _build_session_context(
+    session_id: Optional[uuid.UUID],
+    latest_question: str,
+    db: AsyncSession,
+    resume_content: Optional[str] = None,
+    knowledge_content: Optional[str] = None,
+    session=None,
+) -> Dict[str, Any]:
     from app.services.transcript_intelligence import transcript_engine
     from app.services.context_orchestrator import context_orchestrator
 

@@ -176,3 +176,84 @@ def test_ready_fails_only_on_fatal_config_not_on_warnings(monkeypatch):
     res = TestClient(app).get("/ready")
     assert res.status_code == 503 and res.json()["reason"] == "invalid_config"
     assert not any("INITIAL_ADMIN_EMAILS" in e for e in res.json()["errors"])
+
+
+def test_metrics_endpoint_needs_its_scrape_token(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.config import settings
+    client = TestClient(app)
+    monkeypatch.setattr(settings, "METRICS_SCRAPE_TOKEN", "")
+    assert client.get("/metrics").status_code == 404  # off unless configured
+    monkeypatch.setattr(settings, "METRICS_SCRAPE_TOKEN", "scrape-secret-123")
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    res = client.get("/metrics", headers={"Authorization": "Bearer scrape-secret-123"})
+    assert res.status_code == 200 and res.headers["content-type"].startswith("text/plain")
+
+
+def test_dependency_transitions_post_rate_limited_alerts(monkeypatch):
+    import asyncio
+    from app.core import alerts, reliability
+    from app.core.config import settings
+    posted = []
+
+    async def fake_post(url, text):
+        posted.append(text)
+
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", "https://hooks.example.invalid/x")
+    monkeypatch.setattr(alerts, "_post", fake_post)
+    monkeypatch.setattr(alerts, "_last_sent", {})
+    deps = reliability.DependencyStates()
+
+    async def run():
+        deps.mark_failure("postgres", ConnectionError("db.internal password=x"), op="write")
+        deps.mark_failure("postgres", ConnectionError())  # already degraded: no second alert
+        deps.mark_ok("postgres")
+        deps.mark_failure("postgres", ConnectionError())  # flapping within 5 min: rate-limited
+        await asyncio.sleep(0)
+    asyncio.run(run())
+    assert len(posted) == 2
+    assert "postgres DEGRADED (ConnectionError during write)" in posted[0] and "recovered" in posted[1]
+    assert all("db.internal" not in p and "password" not in p for p in posted)  # no error text, only the type
+
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", "")
+    assert alerts.send_alert("k", "t") is False  # off unless configured
+
+
+def test_schema_status_flags_pending_migrations():
+    """LLD #9/#50: /ready says when the DB is behind this build's Alembic head (pre-deploy migration not run)."""
+    from app.api import health
+
+    class _Res:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class _Sess:
+        def __init__(self, rows=None, fail=False):
+            self.rows, self.fail = rows, fail
+
+        async def execute(self, _stmt):
+            if self.fail:
+                raise RuntimeError("no alembic_version table")
+            return _Res(self.rows)
+
+    head = health.code_migration_heads()
+    assert head and all(h for h in head)
+    assert asyncio.run(health.schema_status(_Sess(rows=list(head))))["status"] == "current"
+    pending = asyncio.run(health.schema_status(_Sess(rows=["0009"])))
+    assert pending["status"] == "pending" and pending["db"] == ["0009"] and pending["code_head"] == head
+    assert asyncio.run(health.schema_status(_Sess(fail=True)))["status"] == "unknown"
+
+
+def test_ready_reports_schema_status():
+    from app.main import app
+    res = TestClient(app).get("/ready")
+    if res.status_code == 200:
+        assert res.json()["schema"]["status"] in ("current", "pending", "unknown")

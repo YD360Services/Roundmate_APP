@@ -47,6 +47,11 @@ async def lifespan(app: FastAPI):
     _reliability_task = _asyncio.create_task(flush_loop())
     app.state.reliability_task = _reliability_task
     
+    # LLD #9/#50: bring the schema to this build's Alembic head before serving (no paid Pre-Deploy needed).
+    # A failure stops startup, so Render keeps the previous deploy live.
+    from app.db.auto_migrate import migrate_on_startup
+    await migrate_on_startup()
+
     # Initialize database tables with fallback support
     from app.db.database import verify_and_initialize_db, close_database_pool
     await verify_and_initialize_db()
@@ -160,6 +165,8 @@ def create_app() -> FastAPI:
 
     # Register legacy websockets directly at root for current frontend compatibility
     application.include_router(websockets_router)
+    from app.api.mock_transcription import router as mock_transcription_router
+    application.include_router(mock_transcription_router, tags=["Mock Interview"])
 
     # Register REST endpoints under both /api (legacy compatibility) and /api/v1 (LLD v1.3 contract)
     application.include_router(health_router, tags=["Health"])

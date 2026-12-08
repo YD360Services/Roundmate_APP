@@ -6,6 +6,7 @@ import time
 import re
 
 from app.core.config import settings
+from app.services.speaker_roles import majority_speaker
 
 _LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 _MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,40}$")
@@ -49,6 +50,8 @@ class NormalizedTranscriptEvent:
     gap_reason: Optional[str] = None
     # Lower-ranked ASR hypotheses, best first (LLD #22). Empty unless the provider sent them.
     alternatives: List[str] = field(default_factory=list)
+    # Provider voice number for this segment when diarization is on (majority of its words); issue #69.
+    speaker_index: Optional[int] = None
 
 
 class ASRReconnectManager:
@@ -97,7 +100,7 @@ class DeepgramService:
     @staticmethod
     def get_websocket_url(language: str = "en", model: Optional[str] = None,
                           keyterms: Optional[List[str]] = None,
-                          audio_format: Optional[Dict[str, Any]] = None) -> str:
+                          audio_format: Optional[Dict[str, Any]] = None, diarize: bool = False) -> str:
         """
         Deepgram streaming URL for the backend proxy (/ws/transcribe/...), used by the web app
         (webm/opus, no encoding params) and the desktop app (raw linear16 PCM via audio_format,
@@ -138,6 +141,7 @@ class DeepgramService:
             "&endpointing=300"
             "&utterance_end_ms=1500"
             "&vad_events=true"
+            f"{'&diarize=true' if diarize else ''}"
             f"{keyterm_params}"
             f"{raw_params}"
         )
@@ -182,9 +186,16 @@ class DeepgramService:
         request_id = metadata.get("request_id") if isinstance(metadata, dict) else None
         start_s = data.get("start")
         dur_s = data.get("duration")
+        raw_words = alt.get("words")
+        words: List[Any] = raw_words if isinstance(raw_words, list) else []
+        speaker_index = majority_speaker(
+            int(w["speaker"]) for w in words
+            if isinstance(w, dict) and isinstance(w.get("speaker"), (int, float)) and not isinstance(w.get("speaker"), bool)
+        )
 
         return NormalizedTranscriptEvent(
             provider="deepgram",
+            speaker_index=speaker_index,
             raw_text=transcript,
             confidence=confidence,
             is_final=bool(data.get("is_final")),
@@ -207,7 +218,8 @@ def normalize_speechmatics_event(data: Dict[str, Any]) -> Optional[NormalizedTra
     raw_meta = data.get("metadata")
     meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     text = str(meta.get("transcript", "") or "").strip()
-    results = data.get("results") if isinstance(data.get("results"), list) else []
+    raw_results = data.get("results")
+    results: List[Any] = raw_results if isinstance(raw_results, list) else []
     confs: List[float] = []
     if not text and results:
         words = []
@@ -223,8 +235,16 @@ def normalize_speechmatics_event(data: Dict[str, Any]) -> Optional[NormalizedTra
     start_s = meta.get("start_time")
     end_s = meta.get("end_time")
     is_final = msg_type == "AddTranscript"
+    sm_speakers: List[Optional[int]] = []
+    for item in results:
+        alts = item.get("alternatives") if isinstance(item, dict) else None
+        spk = alts[0].get("speaker") if isinstance(alts, list) and alts and isinstance(alts[0], dict) else None
+        # Speechmatics labels voices "S1", "S2", ... ("UU" = unknown)
+        if isinstance(spk, str) and spk[:1] == "S" and spk[1:].isdigit():
+            sm_speakers.append(int(spk[1:]) - 1)
     return NormalizedTranscriptEvent(
         provider="speechmatics",
+        speaker_index=majority_speaker(sm_speakers),
         raw_text=text,
         confidence=(sum(confs) / len(confs)) if confs else 1.0,
         is_final=is_final,

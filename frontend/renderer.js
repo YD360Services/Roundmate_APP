@@ -575,7 +575,7 @@ async function applySessionConfig(config) {
       if (setupJd) setupJd.value = '';
       liveSessionData = { company: '', role: '', jd: '', resumeId: '', docId: '' };
     }
-    console.log('[Stealth] Initialized setup form with config:', effectiveConfig || offlineUserContext);
+    console.log('[Stealth] Initialized setup form from', effectiveConfig ? 'saved config' : 'offline context');
   } catch (e) {
     console.error('[Stealth] Failed to load local L4 context:', e.message);
   }
@@ -3132,6 +3132,7 @@ startSessionBtn.addEventListener('click', async () => {
 // Unified End Session function
 async function endSession() {
   console.log('[Session] Ending session and resetting state...');
+  try { resetLiveDegraded(); } catch { /* notice helpers not ready */ }
 
   // 1. Immediately stop audio recording & native transcription if active
   try {
@@ -3689,6 +3690,63 @@ const recordBtn = document.getElementById('record-btn');
 const recordText = document.getElementById('record-text');
 const recordDot = recordBtn.querySelector('.record-dot');
 const transcriptBlock = document.getElementById('transcript-block');
+
+// ── Degraded live states (LLD #20 / #61) ──────────────────────────────────────
+// A transcript gap (speech-to-text reconnecting) or delayed saving must stay visible: never let a gappy or
+// unsaved transcript look complete. Shown above the transcript until the state clears.
+const liveDegraded = { gapOpen: false, gapCount: 0, lastGapAt: null, notSaving: false };
+
+function renderLiveDegradedNotice() {
+  if (!transcriptBlock || !transcriptBlock.parentElement) return;
+  let el = document.getElementById('live-degraded-notice');
+  const parts = [];
+  if (liveDegraded.gapOpen) {
+    parts.push('Transcription reconnecting: speech right now is not being captured.');
+  } else if (liveDegraded.gapCount > 0) {
+    const n = liveDegraded.gapCount;
+    const at = liveDegraded.lastGapAt ? ` (last at ${liveDegraded.lastGapAt.toLocaleTimeString()})` : '';
+    parts.push(`${n} transcript gap${n === 1 ? '' : 's'}${at}: some speech may be missing.`);
+  }
+  if (liveDegraded.notSaving) parts.push('Transcript saving is delayed; it will be retried.');
+  if (!parts.length) {
+    if (el) el.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'live-degraded-notice';
+    el.style.cssText = [
+      'background:rgba(245,158,11,0.12)', 'border:1px solid rgba(245,158,11,0.45)', 'color:#fcd34d',
+      'border-radius:8px', 'padding:6px 10px', 'font-size:11px', 'line-height:1.4', 'margin:4px 0',
+    ].join(';');
+    transcriptBlock.parentElement.insertBefore(el, transcriptBlock);
+  }
+  el.textContent = parts.join('  ·  ');
+}
+
+function noteLiveDegradedEvent(evt) {
+  if (evt === 'transcript.gap') {
+    if (!liveDegraded.gapOpen) liveDegraded.gapCount += 1;
+    liveDegraded.gapOpen = true;
+    liveDegraded.lastGapAt = new Date();
+  } else if (evt === 'transcript.final' || evt === 'transcript.partial') {
+    if (!liveDegraded.gapOpen) return; // speech arriving again closes the gap (it stays counted)
+    liveDegraded.gapOpen = false;
+  } else if (evt === 'persistence.degraded') {
+    liveDegraded.notSaving = true;
+  } else if (evt === 'persistence.recovered') {
+    liveDegraded.notSaving = false;
+  } else {
+    return;
+  }
+  renderLiveDegradedNotice();
+}
+
+function resetLiveDegraded() {
+  Object.assign(liveDegraded, { gapOpen: false, gapCount: 0, lastGapAt: null, notSaving: false });
+  renderLiveDegradedNotice();
+}
+
 const answerBlock = document.getElementById('answer-block');
 const aiAnswerBtn = document.getElementById('ai-answer-btn');
 const copyAnswerBtn = document.getElementById('copy-answer-btn');
@@ -3888,8 +3946,9 @@ async function ensureAudioPipelineReady() {
       window.electronAPI.onUnifiedWSEvent((msg) => {
         if (!msg) return;
         const evt = msg.event || msg.type || '';
+        noteLiveDegradedEvent(evt);
         if ((evt === 'question.preview' || evt === 'predictive_preview') && msg.predicted_question) {
-          console.log(`[PredictivePreview] ${msg.predicted_question} (${msg.confidence || 0})`);
+          console.log(`[PredictivePreview] prediction ${msg.prediction_id || ''} (confidence ${msg.confidence || 0})`);
         } else if ((evt === 'transcript.final' || evt === 'transcript.partial') && msg.text) {
           handleTranscriptChunk(msg.text, evt === 'transcript.final');
         } else if (evt === 'error' && (msg.code === 'TOKENS_EXHAUSTED' || msg.payload?.code === 'TOKENS_EXHAUSTED')) {
@@ -4043,7 +4102,7 @@ function startLocalSpeechRecognition() {
         const text = event.results[i][0].transcript;
         const isFinal = event.results[i].isFinal;
         if (text && text.trim()) {
-          console.log(`[WebSpeech STT Fallback] Live transcript: "${text.trim()}" (final: ${isFinal})`);
+          console.log(`[WebSpeech STT Fallback] Transcript chunk (${text.trim().length} chars, final: ${isFinal})`);
           handleTranscriptChunk(text.trim(), isFinal);
         }
       }
@@ -4551,7 +4610,7 @@ async function queryAssistant(manualQuestionText, isManual = false) {
       // Call local Gemini API
       answer = await window.electronAPI.queryGemini(prompt);
       const latencyMs = Date.now() - startTime;
-      console.log(`[Offline AI] Answered in ${latencyMs}ms — Q: "${latestQuestion.substring(0, 60)}..."`);
+      console.log(`[Offline AI] Answered in ${latencyMs}ms`);
 
       // Update transcript cursor
       if (!isManual) {
