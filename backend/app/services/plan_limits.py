@@ -118,13 +118,26 @@ async def consume_answer(user_id: Optional[str], limits: PlanLimits) -> bool:
     return True
 
 
+async def audio_seconds_used(user_id: Optional[str]) -> int:
+    """Seconds of live audio already used today (no plan needed, so it can be read alongside the plan)."""
+    if not user_id:
+        return 0
+    from app.cache.redis import redis_cache
+    return int(await redis_cache._get(_audio_key(str(user_id))) or 0)
+
+
+def audio_seconds_left(limits: PlanLimits, used: int) -> Optional[int]:
+    """Seconds of live audio left today, or None when the plan has no daily audio cap."""
+    if not limits.daily_audio_minutes:
+        return None
+    return max(0, int(limits.daily_audio_minutes) * 60 - used)
+
+
 async def audio_seconds_remaining(user_id: Optional[str], limits: PlanLimits) -> Optional[int]:
     """Seconds of live audio left today, or None when the plan has no daily audio cap."""
     if not user_id or not limits.daily_audio_minutes:
         return None
-    from app.cache.redis import redis_cache
-    used = int(await redis_cache._get(_audio_key(str(user_id))) or 0)
-    return max(0, int(limits.daily_audio_minutes) * 60 - used)
+    return audio_seconds_left(limits, await audio_seconds_used(user_id))
 
 
 async def record_audio_seconds(user_id: Optional[str], seconds: float) -> None:

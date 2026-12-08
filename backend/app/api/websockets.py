@@ -31,6 +31,11 @@ _outbound_queues: dict = {}  # session_id -> asyncio.Queue for single-writer ser
 # closes, the next still-open socket takes over instead of the session looking socket-less (which used to cancel
 # a running answer and leave the other socket without session events).
 _session_queue_stack: Dict[str, List[Any]] = {}
+# Each socket's own queue, by id(websocket). An event sent with a client_ws (its transcripts, status, gap notices,
+# the answers its speech triggered) goes back on that socket. Session-wide sends (no client_ws) use the newest
+# socket. Before this, the mic socket's transcripts went out on the speaker socket when that one was newer, and
+# the web app labelled the candidate's own words as "Interviewer".
+_socket_queues: Dict[int, Any] = {}
 _session_sequences: dict = {} # session_id -> int for strictly increasing packet sequence
 _last_run_time: dict = {}
 # session_id -> the provisional answer started from a predicted question (LLD #26/#27)
@@ -213,7 +218,9 @@ async def send_ws_event(session_id: str, payload: dict, client_ws: Optional[WebS
         payload["trace_id"] = get_trace_id() or f"ws-{session_id}"
     _validate_envelope(payload)
 
-    queue = _outbound_queues.get(session_id)
+    queue = _socket_queues.get(id(client_ws)) if client_ws is not None else None
+    if queue is None:
+        queue = _outbound_queues.get(session_id)
     if queue:
         if isinstance(queue, PriorityOutboundQueue):
             await queue.enqueue(payload)
@@ -1361,14 +1368,26 @@ class LiveSessionMeter:
             self.paid += 1
         return False
 
-    async def open(self) -> bool:
-        """Charge whatever is due at connect (block 0 for a new session). False = not entitled."""
+    async def load(self) -> int:
+        """Reads only, nothing charged: blocks already paid for this session (DB) and its metered
+        seconds (Valkey), fetched together. Safe to start before the other connect checks."""
         from app.db import database
         from app.services import entitlements as ent
-        try:
+
+        async def _paid() -> int:
             async with database.SessionLocal() as db:
-                self.paid = await ent.paid_blocks(db, self.session_id)
-            used = int(await redis_cache._get(self.key) or 0)
+                return await ent.paid_blocks(db, self.session_id)
+
+        paid, used = await asyncio.gather(_paid(), redis_cache._get(self.key))
+        self.paid = paid
+        return int(used or 0)
+
+    async def open(self, loaded: "Optional[asyncio.Task[int]]" = None) -> bool:
+        """Charge whatever is due at connect (block 0 for a new session). False = not entitled.
+        `loaded` is a load() already started by the caller, so its lookups overlap other checks."""
+        from app.services import entitlements as ent
+        try:
+            used = await (loaded if loaded is not None else self.load())
             if used >= ent.block_due_at(self.paid):
                 return await self._charge_next()
             return True
@@ -1553,30 +1572,50 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
         await reject_ws(client_ws, 1012, "Server restarting")
         return
     # Auth runs on the handshake before accept(); no audio is read from an unauthenticated socket.
+    t0 = time.monotonic()
+    marks: Dict[str, float] = {}  # connect step durations in ms, for the timing log line (no content)
+
+    def _mark(name: str, since: float) -> float:
+        now = time.monotonic()
+        marks[name] = round((now - since) * 1000)
+        return now
+
     principal = await validate_ws_handshake(client_ws, session_id)
     if principal is None:
         await reject_ws(client_ws, 4401, "Unauthorized WebSocket handshake")
         return
+    t = _mark("auth", t0)
 
     # LLD #60 quotas, per plan (plan_limits table; NULL falls back to the global settings):
     # concurrent live sockets, one socket's lifetime, daily live-audio minutes, daily answers.
     from app.services import plan_limits as plan_quota
+    from app.services import entitlements as ent
     user_id = principal.get("user_id")
-    limits = await plan_quota.limits_for_user(user_id)
+    # The plan, today's audio use and the session's meter state are independent reads, so they run
+    # together (each is a network round trip). Nothing is charged or reserved until all checks pass.
+    # Entitlement (option A): the server decides whether this user may run live time, and meters it.
+    meter: Optional[LiveSessionMeter] = None
+    meter_load: Optional["asyncio.Task[int]"] = None
+    if user_id and ent.mode() != "off":
+        meter = LiveSessionMeter(str(user_id), session_id)
+        meter_load = asyncio.create_task(meter.load())
+    limits, audio_used = await asyncio.gather(
+        plan_quota.limits_for_user(user_id), plan_quota.audio_seconds_used(user_id)
+    )
     principal["limits"] = limits
-    audio_left = await plan_quota.audio_seconds_remaining(user_id, limits)
+    t = _mark("plan", t)
+    audio_left = plan_quota.audio_seconds_left(limits, audio_used) if user_id else None
     if audio_left is not None and audio_left <= 0:
+        if meter_load is not None:
+            meter_load.cancel()
         await reject_ws(client_ws, 4430, "Daily live-audio limit reached for this plan")
         return
 
-    # Entitlement (option A): the server decides whether this user may run live time, and meters it.
-    from app.services import entitlements as ent
-    meter: Optional[LiveSessionMeter] = None
-    if user_id and ent.mode() != "off":
-        meter = LiveSessionMeter(str(user_id), session_id)
-        if not await meter.open() and ent.mode() == "enforce":
+    if meter is not None:
+        if not await meter.open(meter_load) and ent.mode() == "enforce":
             await reject_ws(client_ws, 4402, "Not enough session tokens. Top up or upgrade to continue.")
             return
+    t = _mark("meter", t)
     if user_id and not await redis_cache.acquire_user_ws_slot(
         str(user_id), limits.concurrent_sockets, ttl_seconds=limits.session_seconds + 600
     ):
@@ -1606,7 +1645,12 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
     # stops writing and is closed with 4409, so two workers never both write the same live stream.
     from app.cache.redis import SessionFenceManager
     channel = SessionFenceManager.channel_from(client_ws.query_params.get("channel"))
+    t = _mark("slot", t)
     principal["fence"] = (channel, await SessionFenceManager.acquire_epoch(session_id, channel))
+    _mark("fence", t)
+    marks["accept_total"] = round((time.monotonic() - t0) * 1000)
+    principal["_connect_t0"] = t0
+    principal["_connect_marks"] = marks
     conn_state: Dict[str, Any] = principal  # same dict; non-optional so the closure below type-checks
 
     async def _fence_watch():
@@ -1658,6 +1702,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     outbound_queue = PriorityOutboundQueue(maxsize=150)
     _outbound_queues[session_id] = outbound_queue
     _session_queue_stack.setdefault(session_id, []).append(outbound_queue)
+    _socket_queues[id(client_ws)] = outbound_queue
 
     async def dedicated_writer_loop():
         """Single writer: frames go out in order, each write bounded by WS_WRITE_DEADLINE_S (LLD #18)."""
@@ -1690,8 +1735,17 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             pass
 
     writer_task = asyncio.create_task(dedicated_writer_loop())
-    await _restore_session_sequence(session_id)
-    await resume_from_drain_checkpoint(session_id)
+    client_id = str(uuid.uuid4())
+    # Independent setup lookups, run together (each is a DB or Valkey round trip). The sequence restore
+    # and the drain resume only ever raise the session's sequence, so their order does not matter.
+    t_setup = time.monotonic()
+    _, _, software, _, session_status = await asyncio.gather(
+        _restore_session_sequence(session_id),
+        resume_from_drain_checkpoint(session_id),
+        _session_is_software(session_id),
+        redis_cache.track_websocket(session_id, client_id, register=True),  # track this active socket
+        _session_status(session_id),
+    )
 
     # Extract language from query params (e.g. ?language=hi or ?lang=te)
     requested_lang = (
@@ -1700,7 +1754,6 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
         'en'
     ).strip()
 
-    software = await _session_is_software(session_id)
     # Audio format: the web app sends webm/opus (no params); the desktop sends raw PCM and says so
     # with ?encoding=linear16&sample_rate=16000. Values outside the allow-list fall back to containerized.
     raw_audio = parse_raw_audio_format(
@@ -1719,9 +1772,6 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     dg_url = DeepgramService.get_websocket_url(
         language=requested_lang, keyterms=keyterms(software), audio_format=raw_audio, diarize=diarize
     )
-    client_id = str(uuid.uuid4())
-    # Track this active socket connection in Redis
-    await redis_cache.track_websocket(session_id, client_id, register=True)
 
     # Client can force provider via query parameter ?provider=deepgram or ?provider=speechmatics
     requested_provider = (client_ws.query_params.get('provider') or client_ws.query_params.get('engine') or '').lower()
@@ -1733,7 +1783,11 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
         use_speechmatics = settings.USE_SPEECHMATICS
     
     principal["asr_provider"] = "speechmatics" if use_speechmatics else "deepgram"
-    live_state = {"paused": await _session_status(session_id) == "paused"}  # shared by both providers
+    live_state = {"paused": session_status == "paused"}  # shared by both providers
+    connect_marks: Dict[str, float] = principal.get("_connect_marks") or {}
+    connect_marks["setup"] = round((time.monotonic() - t_setup) * 1000)
+    t_asr = time.monotonic()
+    timing_logged = False
     # LLD #17: one validator per client socket (it outlives ASR reconnects, so sequence continuity
     # is tracked across them). ?framing=rm1 = every frame carries sequence + capture timestamp.
     audio_validator = AudioFrameValidator(
@@ -1886,6 +1940,14 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                         await _close_gap(gap_id, gap_started)
                         open_gap = None
                     logger.info(f"Connected to Deepgram WebSocket for session {session_id} successfully.")
+                    if not timing_logged:
+                        timing_logged = True
+                        connect_marks["deepgram"] = round((time.monotonic() - t_asr) * 1000)
+                        t0c = principal.get("_connect_t0")
+                        if t0c is not None:
+                            connect_marks["total"] = round((time.monotonic() - t0c) * 1000)
+                        logger.info("[WS:Timing] session=%s %s", session_id,
+                                    " ".join(f"{k}={v}ms" for k, v in connect_marks.items()))
                     await _send_ws_event(client_ws, session_id, {"type": "status", "message": "Listening"})
 
                     async def browser_to_deepgram():
@@ -2289,6 +2351,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             stats = audio_validator.summary()
             if stats["gaps"] or stats["duplicates"] or stats["out_of_order"] or stats["bad_headers"] or stats["timestamp_regressions"]:
                 logger.info(f"[AudioValidator] Session {session_id} audio stream: {stats}")
+        if _socket_queues.get(id(client_ws)) is outbound_queue:
+            _socket_queues.pop(id(client_ws), None)
         _detach_outbound_queue(session_id, outbound_queue)
         await redis_cache.track_websocket(session_id, client_id, register=False)
         await _release_session_state(session_id)

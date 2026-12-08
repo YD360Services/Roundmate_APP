@@ -225,3 +225,54 @@ def test_closing_the_mic_socket_keeps_the_speaker_socket_registered(harness):
             break
         asyncio.run(asyncio.sleep(0.02))
     assert sid not in ws_mod._outbound_queues
+
+
+def test_mic_transcripts_go_back_on_the_mic_socket_not_the_newer_speaker_socket(harness, monkeypatch):
+    """Two sockets on one session (web app: mic opened first, then speaker). The mic's own transcripts must come
+    back on the mic socket; they used to go out on the newest socket (the speaker), where the web app labels
+    everything "Interviewer"."""
+    make, urls, rows, pipeline, app = harness
+    mic_dg, spk_dg = _ScriptedDG([_dg_final("i would use a token bucket", 0)]), _ScriptedDG([])
+    fakes = [mic_dg, spk_dg]
+
+    class _Connect:
+        def __init__(self, url, *a, **kw):
+            urls.append(url)
+            self.fake = fakes.pop(0)
+
+        async def __aenter__(self):
+            return self.fake
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(ws_mod.websockets, "connect", _Connect)
+    sid = "s-route"
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/audio/{sid}?provider=deepgram&channel=mic&role=you") as mic:
+            assert mic.receive_json()["message"] == "Listening"
+            with client.websocket_connect(f"/ws/audio/{sid}?provider=deepgram&channel=system") as spk:
+                assert spk.receive_json()["message"] == "Listening"
+                assert ws_mod._outbound_queues[sid] is ws_mod._session_queue_stack[sid][-1]  # speaker is newest
+                mic.send_bytes(b"\x00\x01")
+                got = _collect_transcripts(mic, 1)
+    assert got[0]["speaker"] == "you" and got[0]["speaker_label"] == "You"
+    assert not ws_mod._socket_queues or all(q not in ws_mod._session_queue_stack.get(sid, []) for q in ws_mod._socket_queues.values())
+
+
+def test_session_wide_send_still_uses_the_newest_socket():
+    sid = "s-wide"
+    sent = []
+
+    class _Q:
+        def put_nowait(self, p):
+            sent.append(p)
+
+    q = _Q()
+    ws_mod._outbound_queues[sid] = q
+    try:
+        asyncio.run(ws_mod.send_ws_event(sid, {"type": "status", "message": "x"}))
+        asyncio.run(ws_mod.send_ws_event(sid, {"type": "status", "message": "y"}, client_ws=object()))  # unknown socket
+    finally:
+        ws_mod._outbound_queues.pop(sid, None)
+    assert [p["message"] for p in sent] == ["x", "y"]
