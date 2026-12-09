@@ -257,3 +257,13 @@ def test_ready_reports_schema_status():
     res = TestClient(app).get("/ready")
     if res.status_code == 200:
         assert res.json()["schema"]["status"] in ("current", "pending", "unknown")
+
+
+def test_passing_health_probe_clears_an_earlier_postgres_failure():
+    # One failed DB call used to leave /health reporting postgres "degraded" until some other path marked it ok.
+    from app.main import app
+    dependencies.mark_failure("postgres", ConnectionError("blip"), op="earlier call")
+    body = TestClient(app).get("/health").json()
+    assert body["checks"]["database"]["status"] == "connected"
+    assert body["checks"]["dependencies"]["postgres"]["status"] == "ok"
+    assert not dependencies.is_degraded("postgres")

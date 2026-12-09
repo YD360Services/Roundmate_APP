@@ -75,6 +75,8 @@ async def health_check():
             await session.execute(text("SELECT 1"))
         db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         db_status = "connected"
+        from app.core.reliability import dependencies
+        dependencies.mark_ok("postgres")  # a passing probe clears an earlier failure, like /ready does
     except Exception as e:
         db_status = f"error: {type(e).__name__}"
         from app.core.reliability import dependencies
