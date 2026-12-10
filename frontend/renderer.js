@@ -5826,7 +5826,17 @@ function renderAnswerToDOM(container, text, questionText = '') {
       const lines = segment.content.split('\n');
       lines.forEach(line => {
         const trimmed = line.trim();
-        if (trimmed.startsWith('- ') || trimmed.startsWith('• ') || trimmed.startsWith('* ')) {
+        const headingMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+        if (headingMatch) {
+          // Markdown subheading ("### Memory") — answers group bullets under short headings
+          const heading = document.createElement('div');
+          heading.textContent = headingMatch[1].replace(/\*\*/g, '');
+          heading.style.color = '#5eead4';
+          heading.style.fontWeight = '700';
+          heading.style.fontSize = '1em';
+          heading.style.margin = '10px 0 4px';
+          textDiv.appendChild(heading);
+        } else if (trimmed.startsWith('- ') || trimmed.startsWith('• ') || trimmed.startsWith('* ')) {
           // Bullet line — render as a styled bullet row
           const bulletRow = document.createElement('div');
           bulletRow.style.display = 'flex';

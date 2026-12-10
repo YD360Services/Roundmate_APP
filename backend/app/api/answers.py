@@ -31,6 +31,9 @@ from app.services.prompt_builder import (
     split_headline,
     build_context_message,
     build_introduction_message,
+    candidate_name_from_resume,
+    followup_cache_key,
+    FollowupSplitter,
     resolve_mode,
     session_type_from_name,
 )
@@ -142,9 +145,10 @@ class _AnswerContext:
         self.context_fingerprint = context_fingerprint
         self.has_background = has_background
 
-    def system_prompt(self, output: str, headline: bool = False) -> str:
+    def system_prompt(self, output: str, headline: bool = False, prepare_followups: bool = False) -> str:
         return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline,
-                                   has_candidate_background=self.has_background)
+                                   has_candidate_background=self.has_background,
+                                   prepare_followups=prepare_followups)
 
 
 def _format_client_qa_history(qa_history) -> str:
@@ -300,7 +304,10 @@ async def _prepare_answer_context(
     # 7. User message: data only, no instructions
     if stored_introduction:
         mode = "introduction"
-        context_message = build_introduction_message(stored_introduction)
+        context_message = build_introduction_message(
+            stored_introduction,
+            candidate_name=candidate_name_from_resume(getattr(resume_obj, "parsed_content", "") or ""),
+        )
     else:
         q_class = context.get("question_classification") or {}
         if mode == "general" and q_class.get("primary_label") in ("behavioral", "system_design", "coding"):
@@ -317,6 +324,13 @@ async def _prepare_answer_context(
             except Exception:
                 pass
         history = _format_client_qa_history(getattr(payload, "qa_history", None)) or context.get("previous_context", "")
+        # Notes the previous answer prepared for likely follow-ups (context only, never the answer itself).
+        followup_prep = ""
+        if payload.session_id:
+            try:
+                followup_prep = await redis_cache.get_cached_item(followup_cache_key(str(payload.session_id))) or ""
+            except Exception:
+                followup_prep = ""
         context_message = build_context_message(
             question=resolved_q,
             role_info=context.get("role_info", ""),
@@ -325,6 +339,7 @@ async def _prepare_answer_context(
             knowledge_context=context.get("knowledge_context", ""),
             history=history,
             transcript=bounded_transcript,
+            followup_prep=followup_prep,
         )
 
     ans_meta = context.get("answerability") or {}
@@ -404,7 +419,7 @@ async def generate_answer(
             cleaned = cleaned[start_idx:end_idx + 1]
         data = json.loads(cleaned, strict=False)
         ai_question = (data.get("question") or "").strip()
-        # The model's version is the cleaned-up question (fragments rebuilt, misheard words fixed);
+        # The model's version is the cleaned-up question (fragments rebuilt, clearly misheard words fixed, same topic);
         # the raw transcript slice is only a fallback.
         question = ai_question or ctx.latest_question or "Interview Question"
         answer   = data.get("answer",   raw_response).strip()
@@ -503,6 +518,17 @@ async def generate_answer(
         }
 
 
+_background_saves: set = set()
+
+
+def _spawn_background(coro) -> None:
+    """Run a post-response save without blocking the response; keep a reference so it is not GC'd mid-run."""
+    import asyncio
+    task = asyncio.create_task(coro)
+    _background_saves.add(task)
+    task.add_done_callback(_background_saves.discard)
+
+
 @router.post("/answer/stream", dependencies=[Depends(rate_limit(max_requests=120, window_seconds=60, key_prefix="stream"))])
 async def generate_answer_stream(
     payload: AnswerRequest,
@@ -513,7 +539,10 @@ async def generate_answer_stream(
     ctx = await _prepare_answer_context(payload, db, current_user=current_user)
     # Screenshots keep the JSON contract (the client parses it); everything else streams plain text.
     use_headline = bool(payload.headline) and ctx.mode != "screenshot"
-    sys_prompt = ctx.system_prompt(output="json" if ctx.mode == "screenshot" else "text", headline=use_headline)
+    # Notes for likely follow-ups come after a marker; the client only ever gets the text before it.
+    prepare_followups = bool(payload.session_id) and ctx.mode not in ("screenshot", "introduction")
+    sys_prompt = ctx.system_prompt(output="json" if ctx.mode == "screenshot" else "text", headline=use_headline,
+                                   prepare_followups=prepare_followups)
     # Same resolution stream_llm does internally — used for the token-cost ledger below.
     resolved_model = resolve_model_by_task(payload.model, sys_prompt)
 
@@ -547,22 +576,60 @@ async def generate_answer_stream(
 
     async def stream_generator():
         gen_id = getattr(payload, "generation_id", None) or f"gen-{uuid.uuid4().hex[:12]}"
+        splitter = FollowupSplitter() if prepare_followups else None
         accumulated_chunks = []
+        rest_pending = False  # the follow-up notes are still streaming after the client's answer ended
         if first_chunk:
             accumulated_chunks.append(first_chunk)
-            yield first_chunk
+            out = splitter.feed(first_chunk) if splitter else first_chunk
+            if out:
+                yield out
         try:
-            async for chunk in llm_stream:
-                accumulated_chunks.append(chunk)
-                yield chunk
+            if splitter and splitter.found:
+                rest_pending = True
+            else:
+                async for chunk in llm_stream:
+                    accumulated_chunks.append(chunk)
+                    out = splitter.feed(chunk) if splitter else chunk
+                    if out:
+                        yield out
+                    if splitter and splitter.found:
+                        # The answer is complete: end the client's stream now, collect the notes in the background.
+                        rest_pending = True
+                        break
         except (LLMUnavailableError, LLMStreamInterruptedError) as stream_err:
             # Provider failed after visible output: end the stream and persist nothing, so a
             # partial/spliced answer is never stored as complete. The client retries as a new generation.
             logger.warning(f"[AnswerStream] Stream interrupted ({type(stream_err).__name__}); answer not persisted.")
             return
+        if splitter and not splitter.found:
+            tail = splitter.flush()
+            if tail:
+                yield tail
 
-        # Once stream finishes, parse and save to DB
-        full_response = "".join(accumulated_chunks)
+        async def _finish() -> None:
+            if splitter is not None:
+                if rest_pending:
+                    try:
+                        async for chunk in llm_stream:
+                            splitter.feed(chunk)
+                    except Exception as notes_err:  # the notes are optional; the answer is already complete
+                        logger.info(f"[AnswerStream] Follow-up notes cut short ({type(notes_err).__name__})")
+                key = followup_cache_key(str(payload.session_id))
+                try:
+                    notes = splitter.followups[:1500]
+                    if notes:
+                        await redis_cache.set_cached_item(key, notes, expire_seconds=1800)
+                    else:
+                        await redis_cache.delete_cached_item(key)  # don't carry an older answer's notes forward
+                except Exception as cache_err:
+                    logger.warning(f"[AnswerStream] Could not cache follow-up notes: {type(cache_err).__name__}")
+            await _after_stream(splitter.answer if splitter is not None else "".join(accumulated_chunks), gen_id)
+
+        _spawn_background(_finish())
+
+    async def _after_stream(full_response: str, gen_id: str) -> None:
+        # Parse the question line off and save to DB
         question = ctx.latest_question
         answer = full_response
 
@@ -593,121 +660,130 @@ async def generate_answer_stream(
             except Exception as e:
                 logger.warning(f"Failed to parse stream response as JSON: {e}. Raw: {full_response}")
 
-        if ctx.session and ctx.session_uuid:
-            try:
-                from app.db.database import SessionLocal
-                async with SessionLocal() as db_session:
-                    qa_repo = QARepository(db_session)
-                    await qa_repo.create(
-                        session_id=ctx.session_uuid,
-                        question=question,
-                        answer=answer,
-                        source_type=payload.source_type,
-                    )
-                    await db_session.commit()
-
-                    # Record AI token usage & estimated cost ledger
-                    try:
-                        p_len = len(sys_prompt) + len(ctx.context_message)
-                        p_tok = max(1, p_len // 4)
-                        c_tok = max(1, len(answer) // 4)
-                        from app.core.model_registry import model_registry
-                        reg_cost = model_registry.estimate_cost(resolved_model or "", p_tok, c_tok)
-                        cost = 0.0
-                        m_low = (resolved_model or "gemini").lower()
-                        if "flash" in m_low: cost = (p_tok * 0.075 + c_tok * 0.30) / 1_000_000
-                        elif "4o-mini" in m_low or "luna" in m_low or "sol" in m_low: cost = (p_tok * 0.15 + c_tok * 0.60) / 1_000_000
-                        elif "opus" in m_low or "haiku" in m_low: cost = (p_tok * 0.25 + c_tok * 1.25) / 1_000_000
-                        elif "fable" in m_low or "sonnet" in m_low: cost = (p_tok * 3.00 + c_tok * 15.00) / 1_000_000
-                        elif "astra" in m_low or "terra" in m_low or "gpt-4o" in m_low: cost = (p_tok * 2.50 + c_tok * 10.00) / 1_000_000
-                        else: cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
-                        if reg_cost is not None:
-                            cost = reg_cost  # DB-backed registry pricing wins over the legacy heuristics
-
-                        from app.db.models import AITokenUsage
-                        from app.core.context import get_trace_id, get_user_id
-                        from sqlalchemy import select
-                        existing_usage = (
-                            await db_session.execute(select(AITokenUsage).where(AITokenUsage.generation_id == gen_id))
-                        ).scalar_one_or_none()
-                        if existing_usage is None:
-                            u_id = get_user_id()
-                            t_id = get_trace_id()
-                            elapsed_ms = max(1, int((_time.perf_counter() - stream_t0) * 1000))
-                            from app.services.response_validator import ResponseValidator, AnswerProvenanceService
-                            from app.core.telemetry import metrics_registry
-
-                            val_res = ResponseValidator.validate_completed_answer(ctx.latest_question or "", answer, ctx.allow_first_person_claims)
-                            if not val_res["claim"]["valid"]:
-                                metrics_registry.incr("answers.claim_guard_flagged")
-                            if not val_res["relevance"]["relevant"]:
-                                metrics_registry.incr("answers.relevance_flagged")
-                            metrics_registry.incr("answers.stream_completed")
-                            metrics_registry.observe("answers.stream_latency_ms", float(elapsed_ms))
-
-                            provider_name = "gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai")
-                            token_record = AITokenUsage(
-                                user_id=str(u_id) if u_id else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
-                                session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
-                                endpoint="/api/answer/stream",
-                                model=resolved_model or "unknown",
-                                provider=provider_name,
-                                prompt_tokens=p_tok,
-                                completion_tokens=c_tok,
-                                total_tokens=p_tok + c_tok,
-                                estimated_cost_usd=round(cost, 6),
-                                duration_ms=elapsed_ms,
-                                trace_id=t_id,
-                                generation_id=gen_id,
-                            )
-                            db_session.add(token_record)
-                            await AnswerProvenanceService.persist_generation(
-                                db=db_session,
-                                generation_id=gen_id,
-                                session_id=str(ctx.session_uuid),
-                                question_id="default",
-                                question_version=1,
-                                generation_version=1,
-                                is_provisional=False,
-                                status="completed",
-                                provider=provider_name,
-                                model_id=resolved_model or "unknown",
-                                context_fingerprint=ctx.context_fingerprint,
-                                answer_text=answer,
-                                validation_status="passed" if val_res["valid"] else "flagged",
-                            )
-                            await db_session.commit()
-                    except Exception as t_err:
-                        logger.debug(f"Failed to record token usage in stream: {t_err}")
-                    try:
-                        cached_session = await redis_cache.get_session_state(
-                            str(payload.session_id)
+        # Save after the stream has closed, so the client gets its end-of-answer at once instead of
+        # waiting for the QA row, token ledger, provenance and cache writes (several DB round trips).
+        async def _save_after_stream() -> None:
+            if ctx.session and ctx.session_uuid:
+                try:
+                    from app.db.database import SessionLocal
+                    async with SessionLocal() as db_session:
+                        qa_repo = QARepository(db_session)
+                        await qa_repo.create(
+                            session_id=ctx.session_uuid,
+                            question=question,
+                            answer=answer,
+                            source_type=payload.source_type,
                         )
-                        if cached_session:
-                            prev_ctx = cached_session.get("previous_context", "")
-                            answer_snippet = answer[:150] + "..." if len(answer) > 150 else answer
-                            new_entry = f"Q: {question}\nA: {answer_snippet}"
-                            if prev_ctx and prev_ctx != "None.":
-                                parts = [
-                                    p.strip() for p in prev_ctx.split("Q: ") if p.strip()
-                                ]
-                                parts.append(f"{question}\nA: {answer_snippet}")
-                                cached_session["previous_context"] = "\n".join(
-                                    [f"Q: {p}" for p in parts[-2:]]
+                        await db_session.commit()
+
+                        # Record AI token usage & estimated cost ledger
+                        try:
+                            p_len = len(sys_prompt) + len(ctx.context_message)
+                            p_tok = max(1, p_len // 4)
+                            c_tok = max(1, len(answer) // 4)
+                            from app.core.model_registry import model_registry
+                            reg_cost = model_registry.estimate_cost(resolved_model or "", p_tok, c_tok)
+                            cost = 0.0
+                            m_low = (resolved_model or "gemini").lower()
+                            if "flash" in m_low: cost = (p_tok * 0.075 + c_tok * 0.30) / 1_000_000
+                            elif "4o-mini" in m_low or "luna" in m_low or "sol" in m_low: cost = (p_tok * 0.15 + c_tok * 0.60) / 1_000_000
+                            elif "opus" in m_low or "haiku" in m_low: cost = (p_tok * 0.25 + c_tok * 1.25) / 1_000_000
+                            elif "fable" in m_low or "sonnet" in m_low: cost = (p_tok * 3.00 + c_tok * 15.00) / 1_000_000
+                            elif "astra" in m_low or "terra" in m_low or "gpt-4o" in m_low: cost = (p_tok * 2.50 + c_tok * 10.00) / 1_000_000
+                            else: cost = (p_tok * 0.10 + c_tok * 0.30) / 1_000_000
+                            if reg_cost is not None:
+                                cost = reg_cost  # DB-backed registry pricing wins over the legacy heuristics
+
+                            from app.db.models import AITokenUsage
+                            from app.core.context import get_trace_id, get_user_id
+                            from sqlalchemy import select
+                            existing_usage = (
+                                await db_session.execute(select(AITokenUsage).where(AITokenUsage.generation_id == gen_id))
+                            ).scalar_one_or_none()
+                            if existing_usage is None:
+                                u_id = get_user_id()
+                                t_id = get_trace_id()
+                                elapsed_ms = max(1, int((_time.perf_counter() - stream_t0) * 1000))
+                                from app.services.response_validator import ResponseValidator, AnswerProvenanceService
+                                from app.core.telemetry import metrics_registry
+
+                                val_res = ResponseValidator.validate_completed_answer(ctx.latest_question or "", answer, ctx.allow_first_person_claims)
+                                if not val_res["claim"]["valid"]:
+                                    metrics_registry.incr("answers.claim_guard_flagged")
+                                if not val_res["relevance"]["relevant"]:
+                                    metrics_registry.incr("answers.relevance_flagged")
+                                metrics_registry.incr("answers.stream_completed")
+                                metrics_registry.observe("answers.stream_latency_ms", float(elapsed_ms))
+
+                                provider_name = "gemini" if "gemini" in m_low else ("anthropic" if "claude" in m_low or "fable" in m_low else "openai")
+                                token_record = AITokenUsage(
+                                    user_id=str(u_id) if u_id else (str(ctx.session.user_id) if ctx.session and ctx.session.user_id else None),
+                                    session_id=str(ctx.session_uuid) if ctx.session_uuid else None,
+                                    endpoint="/api/answer/stream",
+                                    model=resolved_model or "unknown",
+                                    provider=provider_name,
+                                    prompt_tokens=p_tok,
+                                    completion_tokens=c_tok,
+                                    total_tokens=p_tok + c_tok,
+                                    estimated_cost_usd=round(cost, 6),
+                                    duration_ms=elapsed_ms,
+                                    trace_id=t_id,
+                                    generation_id=gen_id,
                                 )
-                            else:
-                                cached_session["previous_context"] = new_entry
-                            await redis_cache.set_session_state(
-                                str(payload.session_id), cached_session
+                                db_session.add(token_record)
+                                await AnswerProvenanceService.persist_generation(
+                                    db=db_session,
+                                    generation_id=gen_id,
+                                    session_id=str(ctx.session_uuid),
+                                    question_id="default",
+                                    question_version=1,
+                                    generation_version=1,
+                                    is_provisional=False,
+                                    status="completed",
+                                    provider=provider_name,
+                                    model_id=resolved_model or "unknown",
+                                    context_fingerprint=ctx.context_fingerprint,
+                                    answer_text=answer,
+                                    validation_status="passed" if val_res["valid"] else "flagged",
+                                )
+                                await db_session.commit()
+                        except Exception as t_err:
+                            logger.debug(f"Failed to record token usage in stream: {t_err}")
+                        try:
+                            cached_session = await redis_cache.get_session_state(
+                                str(payload.session_id)
                             )
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to update previous_context in Redis cache inside "
-                            f"stream generator: {e}"
-                        )
-            except Exception as db_err:
-                logger.error(f"Failed to save QA record in streaming endpoint: {db_err}")
+                            if cached_session:
+                                prev_ctx = cached_session.get("previous_context", "")
+                                answer_snippet = answer[:150] + "..." if len(answer) > 150 else answer
+                                new_entry = f"Q: {question}\nA: {answer_snippet}"
+                                if prev_ctx and prev_ctx != "None.":
+                                    parts = [
+                                        p.strip() for p in prev_ctx.split("Q: ") if p.strip()
+                                    ]
+                                    parts.append(f"{question}\nA: {answer_snippet}")
+                                    cached_session["previous_context"] = "\n".join(
+                                        [f"Q: {p}" for p in parts[-2:]]
+                                    )
+                                else:
+                                    cached_session["previous_context"] = new_entry
+                                await redis_cache.set_session_state(
+                                    str(payload.session_id), cached_session
+                                )
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to update previous_context in Redis cache inside "
+                                f"stream generator: {e}"
+                            )
+                except Exception as db_err:
+                    logger.error(f"Failed to save QA record in streaming endpoint: {db_err}")
 
+        await _save_after_stream()
+
+    # The request session is done (the generator saves with its own session). Commit now so its connection
+    # goes back to the pool instead of sitting idle in a transaction for the whole stream: the server drops
+    # such connections, and get_db's commit after the stream then failed with PendingRollbackError.
+    await db.commit()
     return StreamingResponse(
         stream_generator(),
         media_type="text/event-stream",
@@ -785,26 +861,36 @@ Score:
 
     system_prompt = "You are an expert technical recruiter. You rate resume match strength precisely."
 
-    try:
-        raw_score = await call_llm(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            model="gpt-4.1-mini",
-            throw_on_error=True,
-            temperature=0.0
-        )
-        score_str = "".join([char for char in raw_score if char.isdigit()])
-        if not score_str:
-            raise ValueError("LLM returned non-numeric response: " + raw_score)
-        score = int(score_str)
-        score = max(0, min(100, score))
-        return {"answer": str(score)}
-    except Exception as e:
-        logger.error(f"Error scoring resume via API: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to calculate match score using API key: {str(e)}"
-        )
+    # A score is one number and nothing is shown until it returns, so any configured provider may produce it:
+    # try the rules-based failover chain (it used to be pinned to one OpenAI model, which failed whenever
+    # that provider was rate-limited).
+    import re
+    from app.services.ai_service import failover_model_chain
+    last_error = "no model available"
+    for model_name in failover_model_chain(None, system_prompt):
+        try:
+            raw_score = await call_llm(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                model=model_name or None,
+                throw_on_error=True,
+                temperature=0.0,
+            )
+        except Exception as e:
+            last_error = type(e).__name__
+            logger.warning(f"[ResumeScore] model {model_name or 'default'} failed ({last_error}); trying next")
+            continue
+        match = re.search(r"\d{1,3}", raw_score or "")  # first number: "85/100" is 85, not 85100
+        if not match:
+            last_error = "non-numeric response"
+            logger.warning(f"[ResumeScore] model {model_name or 'default'} returned no number; trying next")
+            continue
+        return {"answer": str(max(0, min(100, int(match.group(0)))))}
+    logger.error(f"[ResumeScore] all models failed (last: {last_error})")
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The AI scoring service is unavailable right now. Try again in a moment.",
+    )
 
 class WarmupRequest(BaseModel):
     resume_id: Optional[str] = None

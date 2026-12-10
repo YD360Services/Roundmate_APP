@@ -498,13 +498,53 @@ def _request(prompt: str, system_prompt: str, att: _Attempt):
     )
 
 
-def _runnable(att: _Attempt, primary_error: Optional[BaseException]):
-    """The attempt's adapter, or None if this attempt is skipped (not configured / gated on an error)."""
+def _runnable(att: _Attempt, primary_error: Optional[BaseException], skip_cooling: bool = False):
+    """The attempt's adapter, or None if this attempt is skipped (not configured / gated on an error /
+    cooling down after a rate limit, when the plan still has a healthy attempt)."""
     from app.services.llm_adapter import get_llm_adapter
     if att.after_primary_error and primary_error is None:
         return None
+    if skip_cooling and not _attempt_healthy(att):
+        logger.info(f"[LLM] skipping {att.provider} {att.model}: cooling down after recent failures")
+        return None
     adapter = get_llm_adapter(att.provider)
     return adapter if adapter.is_configured() else None
+
+
+def _attempt_healthy(att: _Attempt) -> bool:
+    from app.core.model_registry import model_registry
+    return model_registry.is_model_healthy(att.provider, att.model)
+
+
+def _plan_has_healthy(plan: "_AttemptPlan") -> bool:
+    """Skip cooling attempts only while another attempt in the plan is healthy; if all are cooling, try them."""
+    return any(_attempt_healthy(a) for a in plan.attempts)
+
+
+def _http_status(exc: BaseException) -> Optional[int]:
+    code = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    try:
+        return int(code) if code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _note_attempt_failure(att: _Attempt, exc: BaseException) -> None:
+    """Record a rate limit (429) against the exact model that hit it, so the next answer skips it instead
+    of paying the round trip again. Other errors are left to the caller's outcome accounting."""
+    if _http_status(exc) != 429 and "RateLimit" not in type(exc).__name__:
+        return
+    from app.core.model_registry import model_registry
+    retry_after: Optional[float] = None
+    try:
+        headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+        ra = headers.get("retry-after") if hasattr(headers, "get") else None
+        retry_after = float(ra) if ra else None
+    except (TypeError, ValueError):
+        retry_after = None
+    quota = "insufficient_quota" in str(getattr(exc, "code", "") or "")
+    model_registry.record_failure(att.provider, att.model, error_code=429,
+                                  retry_after=retry_after, quota_exhausted=quota)
 
 
 async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:
@@ -519,8 +559,9 @@ async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None,
     plan = _attempt_plan(model, response_json, temperature, streaming=False)
     primary_error: Optional[BaseException] = None
     log_file = None
+    skip_cooling = _plan_has_healthy(plan)
     for att in plan.attempts:
-        adapter = _runnable(att, primary_error)
+        adapter = _runnable(att, primary_error, skip_cooling)
         if adapter is None:
             continue
         if att.primary:
@@ -531,6 +572,7 @@ async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None,
         except Exception as exc:
             if att.primary:
                 primary_error = exc
+            _note_attempt_failure(att, exc)
             logger.error(f"[LLM] {att.provider} {att.model} failed ({type(exc).__name__}); trying next attempt")
             if log_file:
                 log_response(log_file, error=str(exc))
@@ -560,8 +602,9 @@ async def stream_llm(prompt: str, system_prompt: str, model: Optional[str] = Non
     plan = _attempt_plan(model, response_json, 0.3, streaming=True)
     primary_error: Optional[BaseException] = None
     emitted = False
+    skip_cooling = _plan_has_healthy(plan)
     for att in plan.attempts:
-        adapter = _runnable(att, primary_error)
+        adapter = _runnable(att, primary_error, skip_cooling)
         if adapter is None:
             continue
         if att.primary:
@@ -583,6 +626,7 @@ async def stream_llm(prompt: str, system_prompt: str, model: Optional[str] = Non
                 raise LLMStreamInterruptedError("LLM stream failed after visible output") from exc
             if att.primary:
                 primary_error = exc
+            _note_attempt_failure(att, exc)
             logger.error(f"[LLM] {att.provider} {att.model} stream failed ({type(exc).__name__}); trying next attempt")
 
     yield fallback_answer(prompt)

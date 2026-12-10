@@ -44,6 +44,10 @@ class ModelRegistry:
         }
         self._failure_threshold = 3
         self._default_cooldown_seconds = 30.0
+        # Repeated 429s on one model back off further each time (30 s, 60 s, 2 min ... up to 15 min), so a
+        # model that stays rate-limited is not tried first on every answer; a success resets the streak.
+        self._rate_limit_streak: Dict[str, int] = {}
+        self._max_rate_limit_cooldown_seconds = 900.0
         self._disabled: set = set()  # real_api_model ids switched off in llm_model_registry (is_active=false)
         self._init_default_models()
 
@@ -212,13 +216,15 @@ class ModelRegistry:
         self._model_failures[model_key] = 0
         self._provider_failures[provider] = 0
         self._model_cooldowns.pop(model_key, None)
+        self._rate_limit_streak.pop(model_key, None)
 
     def record_failure(
         self,
         provider: str,
         model_id: str,
         error_code: int = 500,
-        retry_after: Optional[float] = None
+        retry_after: Optional[float] = None,
+        quota_exhausted: bool = False,
     ):
         """
         Categorized failure handler:
@@ -229,8 +235,17 @@ class ModelRegistry:
         model_key = f"{provider}:{model_id}"
         cooldown_duration = retry_after if retry_after else self._default_cooldown_seconds
 
-        if error_code == 429:
-            # Model-specific quota or rate-limit: cool down ONLY this model
+        if error_code == 429 and quota_exhausted:
+            # The account is out of quota: every model on this key fails the same way until it is topped up.
+            self._provider_cooldowns[provider] = time.time() + max(cooldown_duration, self._max_rate_limit_cooldown_seconds)
+            logger.warning(f"[CircuitBreaker] Quota exhausted for provider '{provider}'. All its models cooling down.")
+        elif error_code == 429:
+            # Model-specific quota or rate-limit: cool down ONLY this model, longer each time in a row
+            streak = self._rate_limit_streak.get(model_key, 0) + 1
+            self._rate_limit_streak[model_key] = streak
+            if not retry_after:
+                cooldown_duration = min(self._default_cooldown_seconds * (2 ** (streak - 1)),
+                                        self._max_rate_limit_cooldown_seconds)
             self._model_cooldowns[model_key] = time.time() + cooldown_duration
             logger.warning(
                 f"[CircuitBreaker] Model-level 429 rate limit on '{model_key}'. "
