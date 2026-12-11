@@ -13,9 +13,12 @@ from app.services.ai_service import call_llm, failover_model_chain, record_model
 from app.core.errors import APIException
 from app.core.config import settings
 from app.core.deps import get_current_user
+from app.core.rate_limiter import rate_limit
 
-# Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user.
-router = APIRouter(dependencies=[Depends(get_current_user)])
+# Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user
+# and share a per-user rate limit (TTS is called once per spoken interviewer line, hence the headroom).
+router = APIRouter(dependencies=[Depends(get_current_user),
+                                 Depends(rate_limit(max_requests=60, window_seconds=60, key_prefix="mock"))])
 logger = logging.getLogger("roundmate.mock_interviews")
 
 _TTS_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
