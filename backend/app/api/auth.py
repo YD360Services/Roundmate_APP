@@ -18,6 +18,13 @@ from app.core.session_tokens import (
 )
 from app.core.deps import get_current_user, get_current_user_optional, _is_admin_email
 from app.core.security import decode_token_claims, revoke_token_jti
+from app.core.rate_limiter import rate_limit
+
+# Auth endpoints are unauthenticated by nature, so each has its own rate limit per client IP (per user once
+# signed in). Generous enough for several people signing in behind one office IP, and for the apps' own
+# polling: check-session every 4-6 s per tab, sync-session every 2 s.
+def _limit(prefix: str, per_minute: int):
+    return [Depends(rate_limit(max_requests=per_minute, window_seconds=60, key_prefix=f"auth-{prefix}"))]
 
 router = APIRouter()
 logger = logging.getLogger("roundmate.auth")
@@ -53,7 +60,7 @@ class GoogleAuthResponse(BaseModel):
     class Config:
         from_attributes = True
 
-@router.post("/auth/google")
+@router.post("/auth/google", dependencies=_limit("google", 30))
 async def google_auth(
     payload: GoogleAuthRequest,
     db: AsyncSession = Depends(get_db)
@@ -129,7 +136,7 @@ async def google_auth(
     # Generate a deterministic UUID from the Firebase UID
     user_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"firebase:{payload.firebase_uid}")
     
-    logger.info(f"Authenticating user {payload.email} with Firebase UID {payload.firebase_uid} -> Mapped UUID {user_id}")
+    logger.info(f"Authenticating Google user -> mapped id {user_id}")
     
     # Check if user exists
     user = await user_repo.get_by_id(user_id)
@@ -138,10 +145,10 @@ async def google_auth(
         user_by_email = await user_repo.get_by_email(payload.email)
         if user_by_email:
             user = user_by_email
-            logger.info(f"User found by email {payload.email}, but ID does not match. Linking to ID: {user.id}")
+            logger.info(f"User found by email with a different id; linking to id {user.id}")
         else:
             # Create user
-            logger.info(f"User {payload.email} not found. Creating new user record in DB with ID: {user_id}")
+            logger.info(f"Creating new user record with id {user_id}")
             user = await user_repo.create(
                 id=user_id,
                 email=payload.email,
@@ -193,7 +200,7 @@ class CheckExistingSessionRequest(BaseModel):
     current_token: Optional[str] = None
     device_type: Optional[str] = None
 
-@router.post("/auth/check-existing-session")
+@router.post("/auth/check-existing-session", dependencies=_limit("check-existing", 120))
 async def check_existing_session(
     payload: CheckExistingSessionRequest,
     db: AsyncSession = Depends(get_db)
@@ -272,7 +279,7 @@ async def _find_user_by_identifiers(user_repo: UserRepository, user_id=None, fir
     return user
 
 
-@router.post("/auth/logout")
+@router.post("/auth/logout", dependencies=_limit("logout", 60))
 async def logout(
     payload: LogoutRequest,
     authorization: Optional[str] = Header(None),
@@ -315,7 +322,7 @@ class ForceLogoutRequest(BaseModel):
     firebase_uid: Optional[str] = None
     email: Optional[str] = None
 
-@router.post("/auth/force-logout")
+@router.post("/auth/force-logout", dependencies=_limit("force-logout", 60))
 async def force_logout(
     payload: ForceLogoutRequest,
     current_user=Depends(get_current_user),
@@ -336,11 +343,17 @@ class CheckSessionRequest(BaseModel):
     firebase_uid: Optional[str] = None
     login_token: Optional[str] = None
 
-@router.post("/auth/check-session")
+@router.post("/auth/check-session", dependencies=_limit("check-session", 120))
 async def check_session(
     payload: CheckSessionRequest,
     db: AsyncSession = Depends(get_db)
 ):
+    # Without a token there is nothing to check. Answer without looking anyone up, so the endpoint can't
+    # be used to learn whether an email has an active session or on which device (the apps only act on
+    # valid=false, and always send their token).
+    if not payload.login_token:
+        return {"valid": True, "has_session": False}
+
     user_repo = UserRepository(db)
     user = None
     if payload.user_id:
@@ -385,121 +398,6 @@ async def check_session(
     }
 
 
-from fastapi.responses import HTMLResponse
-
-@router.get("/auth/sync", response_class=HTMLResponse)
-async def sync_page(port: int = 48999):
-    html_content = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Stealth AI - Sync Account</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <style>
-            body {
-                background: #09090e;
-                color: #fff;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                height: 100vh;
-                margin: 0;
-                overflow: hidden;
-            }
-            .card {
-                background: rgba(15, 15, 22, 0.96);
-                backdrop-filter: blur(12px);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 16px;
-                padding: 40px;
-                text-align: center;
-                max-width: 400px;
-                box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5), inset 0 1px 1px rgba(255, 255, 255, 0.05);
-                position: relative;
-            }
-            .logo {
-                width: 48px;
-                height: 48px;
-                background: linear-gradient(135deg, #a78bfa, #7c3aed);
-                border-radius: 12px;
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-                margin-bottom: 20px;
-                box-shadow: 0 8px 24px rgba(124, 58, 237, 0.4);
-            }
-            h1 { font-size: 20px; font-weight: 700; margin: 0 0 10px 0; color: #fff; }
-            p { font-size: 13.5px; color: #9ca3af; line-height: 1.6; margin: 0 0 30px 0; }
-            .btn {
-                background: linear-gradient(135deg, #8b5cf6, #6d28d9);
-                border: none;
-                color: #fff;
-                padding: 12px 28px;
-                border-radius: 8px;
-                font-size: 14px;
-                font-weight: 600;
-                cursor: pointer;
-                box-shadow: 0 4px 15px rgba(139, 92, 246, 0.4);
-                transition: all 0.2s ease;
-                outline: none;
-                width: 100%;
-                box-sizing: border-box;
-            }
-            .btn:hover {
-                transform: translateY(-1px);
-                box-shadow: 0 6px 20px rgba(139, 92, 246, 0.5);
-            }
-            .btn:active {
-                transform: translateY(1px);
-            }
-        </style>
-    </head>
-    <body>
-        <div class="card">
-            <div class="logo">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5">
-                    <path d="M23 12a11 11 0 1 1-2.07-6.56L23 8"></path>
-                    <path d="M17 8h6V2"></path>
-                </svg>
-            </div>
-            <h1>Link Desktop Application</h1>
-            <p>Would you like to sync the Stealth Desktop application with your web account session?</p>
-            <button class="btn" onclick="syncApp()">Authorize Desktop App</button>
-        </div>
-        <script>
-            function syncApp() {
-                const port = """ + str(port) + """;
-                // Standard default user details for auth mock
-                const email = 'premium@stealth.ai';
-                const token = 'mock-secure-token-12345';
-                
-                fetch(`http://127.0.0.1:${port}/auth-callback?email=${email}&token=${token}`)
-                    .then(res => res.json())
-                    .then(data => {
-                        if (data.success) {
-                            document.querySelector('.card').innerHTML = `
-                                <div class="logo" style="background: linear-gradient(135deg, #10b981, #059669); box-shadow: 0 8px 24px rgba(16, 185, 129, 0.4);">
-                                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3">
-                                        <polyline points="20 6 9 17 4 12"></polyline>
-                                    </svg>
-                                </div>
-                                <h1>Successfully Synced!</h1>
-                                <p style="margin-bottom: 0;">You can now close this browser window and return to the Stealth Desktop Application.</p>
-                            `;
-                        }
-                    })
-                    .catch(err => {
-                        alert('Error: Could not link app. Please make sure the Stealth desktop application is running on your machine.');
-                    });
-            }
-        </script>
-    </body>
-    </html>
-    """
-    return html_content
-
-
 # ── Desktop Cloud Sync Relay Endpoints ─────────────────────────────────────────
 # The web Sync page (signed in) hands its session to the desktop app, which polls with a one-time
 # code it generated. Security rules:
@@ -536,7 +434,7 @@ class SyncSessionPayload(BaseModel):
     expires_at: Optional[str] = None
 
 
-@router.post("/auth/sync-session")
+@router.post("/auth/sync-session", dependencies=_limit("sync-post", 60))
 async def post_sync_session(
     payload: SyncSessionPayload,
     authorization: Optional[str] = Header(None),
@@ -560,7 +458,7 @@ async def post_sync_session(
     return {"success": True, "code": code}
 
 
-@router.get("/auth/sync-session")
+@router.get("/auth/sync-session", dependencies=_limit("sync-get", 120))
 async def get_sync_session(code: Optional[str] = None):
     norm = _normalize_sync_code(code)
     if not norm:
@@ -649,7 +547,7 @@ def _verify_token(token: str) -> dict | None:
         return None
 
 
-@router.get("/auth/google/login")
+@router.get("/auth/google/login", dependencies=_limit("oauth-login", 30))
 async def google_oauth_login(
     redirect_after: str = "/",
     frontend_origin: str = "",
@@ -688,7 +586,7 @@ async def google_oauth_login(
     return RedirectResponse(url=google_url, status_code=302)
 
 
-@router.get("/auth/google/callback")
+@router.get("/auth/google/callback", dependencies=_limit("oauth-callback", 30))
 async def google_oauth_callback(
     code: str | None = None,
     error: str | None = None,
@@ -811,6 +709,7 @@ async def google_oauth_callback(
             "photoURL":    photo_url,
             "loginToken":  session_id,
             "exp":         int(time.time()) + 300,
+            "jti":         uuid.uuid4().hex,  # single use: redeemed once by /auth/google/verify-token
         }
         signed = _sign_payload(payload)
 
@@ -825,7 +724,7 @@ async def google_oauth_callback(
         return RedirectResponse(url=f"{frontend_url}/?auth_error=server_error")
 
 
-@router.get("/auth/google/verify-token")
+@router.get("/auth/google/verify-token", dependencies=_limit("oauth-verify", 30))
 async def verify_oauth_token(token: str):
     """
     Frontend calls this to verify a roundmate_auth_token received in the URL.
@@ -836,4 +735,12 @@ async def verify_oauth_token(token: str):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     if payload.get("exp", 0) < time.time():
         raise HTTPException(status_code=401, detail="Token expired")
+    # The token carries a live session token and travels in a URL (history, logs), so it is redeemable
+    # once. The web app strips it from the URL and exchanges it a single time.
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    if not await redis_cache._set_nx(f"rm:oauth_handoff_used:{jti}", "1", ttl=600):
+        raise HTTPException(status_code=401, detail="This sign-in link was already used. Please sign in again.")
+    payload.pop("jti", None)
     return payload
