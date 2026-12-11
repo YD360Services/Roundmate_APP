@@ -9,6 +9,8 @@ from app.db.models import KnowledgeDocument, User
 from app.db.repositories import KnowledgeRepository
 from app.schemas.knowledge import KnowledgeCreate, KnowledgeResponse
 from app.core.deps import get_current_user, _is_admin_email
+from app.core.uploads import read_upload_limited
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter()
 
@@ -31,7 +33,12 @@ async def create_knowledge(
         from app.cache.redis import redis_cache
         from app.core.job_queue import job_queue
         if doc and doc.id:
-            await redis_cache.set_cached_item(f"knowledge:{doc.id}", payload.content)
+            await redis_cache.set_cached_item(f"knowledge:{doc.id}", json.dumps({
+                "name": payload.document_name,
+                "type": payload.document_type,
+                "content": payload.content,
+                "owner_id": str(current_user.id),
+            }))
             if payload.document_type != "prompt":
                 await db.commit()  # the ingestion job reads the row by id (LLD #34); it must be visible first
                 from app.core.job_queue import ingestion_payload
@@ -80,14 +87,15 @@ async def delete_knowledge(
         )
     return {"status": "success", "message": "Document deleted"}
 
-@router.post("/knowledge/upload", response_model=KnowledgeResponse)
+@router.post("/knowledge/upload", response_model=KnowledgeResponse,
+             dependencies=[Depends(rate_limit(max_requests=10, window_seconds=60, key_prefix="upload"))])
 async def upload_knowledge_file(
     file: UploadFile = File(...),
     document_type: str = Form("document"),  # "document" or "prompt"
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
     file_name = file.filename or "document.txt"
     
     from app.services.document_text import read_upload_text
@@ -117,7 +125,8 @@ async def upload_knowledge_file(
             doc_json = json.dumps({
                 "name": file_name,
                 "type": document_type,
-                "content": parsed_content
+                "content": parsed_content,
+                "owner_id": str(current_user.id),
             })
             await redis_cache.set_cached_item(f"knowledge:{doc.id}", doc_json)
             if document_type != "prompt":

@@ -17,12 +17,13 @@ async def build_session_context(
     resume_content: Optional[str] = None,
     knowledge_content: Optional[str] = None,
     session=None,
+    user_id: Optional[uuid.UUID] = None,
 ) -> Dict[str, Any]:
     """Gather the candidate context for one answer. Returns data only; prompt wording lives in prompt_builder."""
     from app.core.telemetry import span_tracer
     with span_tracer.start_span("context.build") as span:
         context = await _build_session_context(session_id, latest_question, db, resume_content,
-                                               knowledge_content, session)
+                                               knowledge_content, session, user_id)
         manifest = context.get("source_manifest") or {}
         span["attributes"].update({
             "context.has_resume": bool(manifest.get("has_resume")),
@@ -41,6 +42,7 @@ async def _build_session_context(
     resume_content: Optional[str] = None,
     knowledge_content: Optional[str] = None,
     session=None,
+    caller_id: Optional[uuid.UUID] = None,
 ) -> Dict[str, Any]:
     from app.services.transcript_intelligence import transcript_engine
     from app.services.context_orchestrator import context_orchestrator
@@ -48,12 +50,16 @@ async def _build_session_context(
     if session is None and session_id:
         session = await SessionRepository(db).get_by_id(session_id)
     user_id = session.user_id if session else None
+    # Whose resume/doc ids from the request may be loaded: the session's owner, else the authenticated caller
+    # (ids that user doesn't own are ignored by the orchestrator). Without a session the caller's id is used
+    # only when the request names ids, so it doesn't switch on the "load all my documents" fallbacks.
+    context_owner = user_id or (caller_id if (resume_content or knowledge_content) else None)
     session_jd_id = session.job_description_id if session else None
 
     analysis = transcript_engine.analyze(latest_question)
     context = await context_orchestrator.prepare_context(
         session_id=session_id,
-        user_id=user_id,
+        user_id=context_owner,
         db=db,
         keywords=analysis.get("keywords", []),
         technologies=analysis.get("technologies", []),
