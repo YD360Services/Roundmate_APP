@@ -69,6 +69,12 @@ VECTOR_FIGURE_MIN_SHAPES = 12    # curves + diagonal lines that make a page wort
 MAX_RENDERED_PAGES = 5
 RENDER_MAX_SIDE = 1600
 MAX_DESCRIPTION_CHARS = 4000
+# Parser guards (security review #50). Uploads are capped at MAX_UPLOAD_BYTES, but a small file can still
+# expand (zip bomb) or hold a huge page count, so the parsers get their own limits and an overall deadline.
+MAX_PDF_PAGES = 1000
+MAX_DOCX_ENTRIES = 5000
+MAX_DOCX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # declared sizes; zipfile never reads past them
+PARSE_TIMEOUT_S = 120.0
 _PDFIUM_LOCK = threading.Lock()  # pdfium is not thread-safe
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -310,6 +316,10 @@ def _extract_pdf(file_bytes: bytes, report: ExtractionReport, want_images: bool,
             report.complete = False
             return Extraction("", report)
     report.pages = len(reader.pages)
+    if report.pages > MAX_PDF_PAGES:
+        report.warnings.append(f"PDF has {report.pages} pages; the limit is {MAX_PDF_PAGES}")
+        report.complete = False
+        return Extraction("", report)
     parts: List[str] = []
     images: List[OcrImage] = []
     figures: List[OcrImage] = []                       # describe candidates (pages that have text)
@@ -551,8 +561,22 @@ def _docx_media(zf: zipfile.ZipFile) -> List[Tuple[str, bytes]]:
     return out
 
 
+def _docx_too_large(zf: zipfile.ZipFile) -> Optional[str]:
+    infos = zf.infolist()
+    if len(infos) > MAX_DOCX_ENTRIES:
+        return f"DOCX has {len(infos)} parts; the limit is {MAX_DOCX_ENTRIES}"
+    if sum(i.file_size for i in infos) > MAX_DOCX_UNCOMPRESSED_BYTES:
+        return f"DOCX expands past {MAX_DOCX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
+    return None
+
+
 def _extract_docx(file_bytes: bytes, report: ExtractionReport, want_images: bool, describe: bool = False) -> Extraction:
     zf = zipfile.ZipFile(io.BytesIO(file_bytes))
+    too_large = _docx_too_large(zf)
+    if too_large:
+        report.warnings.append(too_large)
+        report.complete = False
+        return Extraction("", report)
     try:
         marked = _docx_ordered_text(file_bytes)
     except Exception as e:
@@ -843,7 +867,10 @@ async def extract_document_verified(data: bytes, filename: Optional[str] = None,
                                     ocr_model: Optional[str] = None, describe: bool = False) -> Extraction:
     """Extract, verify against the file, re-extract what was missed, OCR image-only content and (describe=True)
     describe the diagrams, charts and screenshots in it."""
-    ex = await asyncio.to_thread(extract_document, data, filename, ocr, describe and ocr)
+    # Deadline for the CPU-bound parse. On timeout the request is answered (read_upload_text reports the file as
+    # unreadable); the worker thread can't be killed and finishes on its own.
+    ex = await asyncio.wait_for(asyncio.to_thread(extract_document, data, filename, ocr, describe and ocr),
+                                PARSE_TIMEOUT_S)
     rep = ex.report
     parts = list(ex.parts) or [ex.text]
     if ex.ocr_images and ocr:
