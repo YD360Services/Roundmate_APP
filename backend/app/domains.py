@@ -32,6 +32,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.logging": "platform",
     "app.core.metric_catalog": "platform",
     "app.core.middleware": "platform",
+    "app.core.process_stats": "platform",
     "app.core.rate_limiter": "platform",
     "app.core.reliability": "platform",
     "app.core.alerts": "platform",

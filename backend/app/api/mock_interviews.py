@@ -14,6 +14,7 @@ from app.core.errors import APIException
 from app.core.config import settings
 from app.core.deps import get_current_user
 from app.core.rate_limiter import rate_limit
+from app.db.models import User
 
 # Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user
 # and share a per-user rate limit (TTS is called once per spoken interviewer line, hence the headroom).
