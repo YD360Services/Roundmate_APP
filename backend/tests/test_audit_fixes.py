@@ -287,3 +287,14 @@ class TestAuditFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ws_auth_is_forced_on_in_production_and_staging_even_if_env_says_off(monkeypatch):
+    from app.core.config import Settings
+    monkeypatch.setenv("WS_REQUIRE_AUTH", "false")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-for-config-only")
+    for env in ("production", "staging"):
+        monkeypatch.setenv("ENVIRONMENT", env)
+        assert Settings().WS_REQUIRE_AUTH is True
+    monkeypatch.setenv("ENVIRONMENT", "local")
+    assert Settings().WS_REQUIRE_AUTH is False

@@ -256,6 +256,9 @@ class Settings(BaseSettings):
         # Production/staging: platform env vars (Render) are the only source. Never read stray .env files
         # from the server's filesystem (LLD #4: typed config, no hidden sources).
         if (self.ENVIRONMENT or "local").lower() in ("production", "staging"):
+            # Sockets always need a login here, whatever the env says (websockets._anonymous_ws_allowed already
+            # refuses anonymous sockets outside local/test; this keeps the setting and the startup log truthful).
+            self.WS_REQUIRE_AUTH = True
             return
 
         # Candidate .env search paths (prioritize Round-Mate-AI.env when present)
