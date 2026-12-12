@@ -122,6 +122,8 @@ class Settings(BaseSettings):
     MOCK_ASR_MAX_SECONDS: int = 1800
     # Uploads (LLD #34): image-only pages / picture resumes are read by the vision model (the image goes to that
     # provider, like a screenshot). Off = such pages are reported as unread instead.
+    # Largest resume / knowledge upload accepted (bytes); bigger files get 413.
+    MAX_UPLOAD_BYTES: int = 15 * 1024 * 1024
     DOCUMENT_OCR_ENABLED: bool = True
     DOCUMENT_OCR_MODEL: str = ""
     # Knowledge documents: diagrams, charts and screenshots (incl. vector-drawn PDF figures) are described by the

@@ -54,19 +54,26 @@ class ContextOrchestrator:
         pass
 
     async def get_session_active_resume(self, user_id: Optional[uuid.UUID], resume_content: Optional[str], resume_repo: ResumeRepository) -> str:
-        # Check cache / ID first
+        # A short value is a resume id. It loads only if that resume belongs to user_id: the cache entry
+        # carries no owner, so ownership is checked on the row (a primary-key lookup) before anything is used.
         if resume_content and len(resume_content) < 100:
-            cached_resume = await redis_cache.get_resume(resume_content)
-            if cached_resume:
-                return cached_resume
             try:
                 res_uuid = uuid.UUID(resume_content)
-                db_resume = await resume_repo.db.get(Resume, res_uuid)
-                if db_resume:
-                    await redis_cache.set_resume(resume_content, db_resume.parsed_content)
+            except ValueError:
+                res_uuid = None
+            if res_uuid is not None and user_id is not None:
+                try:
+                    db_resume = await resume_repo.db.get(Resume, res_uuid)
+                except Exception:
+                    db_resume = None
+                if db_resume is not None and db_resume.user_id == user_id:
+                    cached_resume = await redis_cache.get_resume(str(res_uuid))
+                    if cached_resume:
+                        return cached_resume
+                    await redis_cache.set_resume(str(res_uuid), db_resume.parsed_content)
                     return db_resume.parsed_content
-            except Exception:
-                pass
+                if db_resume is not None:
+                    logger.warning("Resume id in request is not owned by the session's user; ignored")
         elif resume_content:
             return resume_content
 
@@ -102,7 +109,12 @@ class ContextOrchestrator:
                 return active_jd.description
         return ""
 
-    async def _load_knowledge_doc(self, doc_id: str, knowledge_repo) -> Optional[Dict[str, str]]:
+    async def _load_knowledge_doc(self, doc_id: str, knowledge_repo, user_id: Optional[uuid.UUID]) -> Optional[Dict[str, str]]:
+        """A knowledge doc or custom prompt by id, only if it belongs to user_id (ACL before the prompt, LLD §8).
+        The cache is used only when the entry records the same owner; older owner-less entries are re-read
+        from the database, so a cached copy can never hand one user's document to another."""
+        if user_id is None:
+            return None
         try:
             doc_uuid = uuid.UUID(doc_id)
         except ValueError:
@@ -113,28 +125,33 @@ class ContextOrchestrator:
             if cached_doc:
                 try:
                     data = json.loads(cached_doc)
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and data.get("owner_id") == str(user_id):
                     return {
                         "name": data.get("name", "Document"),
                         "type": data.get("type", "document"),
                         "content": data.get("content", ""),
                     }
-                except Exception:
-                    return {"name": "Document", "type": "document", "content": cached_doc}
             db_doc = await knowledge_repo.db.get(KnowledgeDocument, doc_uuid)
             if not db_doc:
                 return None
+            if db_doc.user_id != user_id:
+                logger.warning("Knowledge doc id in request is not owned by the session's user; ignored")
+                return None
             doc = {"name": db_doc.document_name, "type": db_doc.document_type, "content": db_doc.content}
-            await redis_cache.set_cached_item(cache_key, json.dumps(doc))
+            await redis_cache.set_cached_item(cache_key, json.dumps({**doc, "owner_id": str(user_id)}))
             return doc
         except Exception as e:
             logger.warning(f"Error fetching knowledge doc {doc_id}: {e}")
             return None
 
-    async def get_custom_prompts(self, knowledge_content: Optional[str], db: AsyncSession) -> List[Dict[str, str]]:
-        """Only the custom prompts the user explicitly selected (document_type == "prompt")."""
+    async def get_custom_prompts(self, knowledge_content: Optional[str], db: AsyncSession,
+                                 user_id: Optional[uuid.UUID] = None) -> List[Dict[str, str]]:
+        """Only the custom prompts the user explicitly selected (document_type == "prompt") that user_id owns."""
         if not knowledge_content or ("doc_id:" not in knowledge_content and "prompt_id:" not in knowledge_content):
             return []
-        docs = await self.get_session_knowledge_docs(None, knowledge_content, JDRepository(db))
+        docs = await self.get_session_knowledge_docs(user_id, knowledge_content, JDRepository(db))
         return [{"name": d["name"], "content": d["content"]} for d in docs if d.get("type") == "prompt" and d.get("content")]
 
     async def get_session_knowledge_docs(self, user_id: Optional[uuid.UUID], knowledge_content: Optional[str], knowledge_repo: JDRepository) -> List[Dict[str, str]]:
@@ -149,7 +166,7 @@ class ContextOrchestrator:
                 if len(key_val) == 2:
                     ids.extend(v.strip() for v in key_val[1].split(",") if v.strip())
             for val in dict.fromkeys(ids):  # de-duplicate, keep selection order
-                doc = await self._load_knowledge_doc(val, knowledge_repo)
+                doc = await self._load_knowledge_doc(val, knowledge_repo, user_id)
                 if doc:
                     docs.append(doc)
         elif knowledge_content:

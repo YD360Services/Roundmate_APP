@@ -108,6 +108,17 @@ async def get_current_user(
         )
     return current_user
 
+async def user_is_admin(user: Optional[User], db: AsyncSession) -> bool:
+    """True when the authenticated user is an admin: a row in admin_emails, or the INITIAL_ADMIN_EMAILS seed."""
+    email = ((user.email if user else "") or "").strip().lower()
+    if not email:
+        return False
+    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(email)))
+    if result.scalar_one_or_none() is not None:
+        return True
+    return _is_admin_email(email)
+
+
 async def require_admin_user(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
@@ -123,19 +134,7 @@ async def require_admin_user(
             detail="Access forbidden: Admin authorization required."
         )
 
-    # 1. Check in database admin_emails table
-    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(email)))
-    admin_record = result.scalar_one_or_none()
-    if admin_record:
-        return current_user
-
-    # 2. Check in INITIAL_ADMIN_EMAILS settings
-    initial_admins = [
-        e.strip().lower() 
-        for e in getattr(settings, "INITIAL_ADMIN_EMAILS", "").split(",") 
-        if e.strip()
-    ]
-    if email in initial_admins:
+    if await user_is_admin(current_user, db):
         return current_user
 
     raise HTTPException(

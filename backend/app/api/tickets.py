@@ -1,53 +1,87 @@
 import json
 from datetime import datetime
-from typing import List, Optional, Any
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
-from sqlalchemy import select, update, delete
+from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.deps import get_current_user, user_is_admin
 from app.db.database import get_db
-from app.db.models import SupportTicket
+from app.db.models import SupportTicket, User
 
-router = APIRouter(prefix="/tickets", tags=["Support Tickets"])
+# Every ticket route needs a signed-in user. Users see and change only their own tickets (matched on the
+# authenticated email, never on an email from the request); admins see and answer all of them.
+router = APIRouter(prefix="/tickets", tags=["Support Tickets"], dependencies=[Depends(get_current_user)])
+
+# Attachments are inline data URLs, so they get a generous but finite cap.
+MAX_ATTACHMENT_CHARS = 8_000_000
+STAFF_SENDERS = {"admin", "support"}
+
 
 class TicketMessage(BaseModel):
-    id: str
-    sender: str  # 'user' | 'admin' | 'support'
-    senderName: Optional[str] = "User"
-    text: str
-    attachment: Optional[str] = None
-    time: str
+    id: str = Field(..., max_length=255)
+    sender: str = Field(..., max_length=20)  # 'user' | 'admin' | 'support'
+    senderName: Optional[str] = Field("User", max_length=255)
+    text: str = Field(..., max_length=20_000)
+    attachment: Optional[str] = Field(None, max_length=MAX_ATTACHMENT_CHARS)
+    time: str = Field(..., max_length=100)
 
 class TicketCreate(BaseModel):
-    id: str
-    userEmail: str
-    userName: str = "Anonymous"
-    userPhoto: Optional[str] = None
-    subject: str
-    category: str = "General"
-    status: str = "Open"
-    priority: str = "Medium"
-    createdTime: str = "Recently"
-    messages: List[TicketMessage] = []
+    id: str = Field(..., min_length=1, max_length=255)
+    userEmail: str = Field(..., max_length=255)
+    userName: str = Field("Anonymous", max_length=255)
+    userPhoto: Optional[str] = Field(None, max_length=2048)
+    subject: str = Field(..., max_length=500)
+    category: str = Field("General", max_length=100)
+    status: str = Field("Open", max_length=50)
+    priority: str = Field("Medium", max_length=50)
+    createdTime: str = Field("Recently", max_length=100)
+    messages: List[TicketMessage] = Field(default_factory=list, max_length=500)
 
 class TicketReply(BaseModel):
     message: TicketMessage
-    status: Optional[str] = None
+    status: Optional[str] = Field(None, max_length=50)
 
 class TicketStatusUpdate(BaseModel):
-    status: str
+    status: str = Field(..., max_length=50)
+
+
+def _email(user: User) -> str:
+    return (user.email or "").strip().lower()
+
+
+def _as_user_message(msg: TicketMessage, user: User) -> dict:
+    """A non-admin can't post as staff: their messages are always recorded as the user's own."""
+    data = msg.model_dump()
+    if data.get("sender") in STAFF_SENDERS:
+        data["sender"] = "user"
+    return data
+
+
+async def _get_owned_ticket(ticket_id: str, user: User, is_admin: bool, db: AsyncSession) -> SupportTicket:
+    ticket = (await db.execute(select(SupportTicket).where(SupportTicket.id == ticket_id))).scalar_one_or_none()
+    # 404 for someone else's ticket too, so ticket ids can't be probed.
+    if not ticket or (not is_admin and (ticket.user_email or "").lower() != _email(user)):
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    return ticket
+
 
 @router.get("")
 async def list_tickets(
     user_email: Optional[str] = Query(None),
     is_admin: bool = Query(False),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     stmt = select(SupportTicket)
-    if not is_admin and user_email:
-        stmt = stmt.where(SupportTicket.user_email == user_email.lower())
-    
+    # The admin view is decided by the server. A non-admin asking for it gets their own tickets.
+    if is_admin and await user_is_admin(current_user, db):
+        if user_email:
+            stmt = stmt.where(SupportTicket.user_email == user_email.lower())
+    else:
+        stmt = stmt.where(SupportTicket.user_email == _email(current_user))
+
     stmt = stmt.order_by(SupportTicket.updated_at.desc())
     result = await db.execute(stmt)
     tickets = result.scalars().all()
@@ -78,16 +112,28 @@ async def list_tickets(
 @router.post("")
 async def create_or_upsert_ticket(
     payload: TicketCreate,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    admin = await user_is_admin(current_user, db)
     stmt = select(SupportTicket).where(SupportTicket.id == payload.id)
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
 
-    msgs_json = json.dumps([m.dict() for m in payload.messages])
+    if existing and not admin and (existing.user_email or "").lower() != _email(current_user):
+        # The id belongs to another user's ticket: don't reveal or overwrite it.
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if admin:
+        owner_email = (existing.user_email if existing else payload.userEmail).lower()
+        msgs = [m.model_dump() for m in payload.messages]
+    else:
+        owner_email = _email(current_user)
+        msgs = [_as_user_message(m, current_user) for m in payload.messages]
+    msgs_json = json.dumps(msgs)
 
     if existing:
-        existing.user_email = payload.userEmail.lower()
+        existing.user_email = owner_email
         existing.user_name = payload.userName
         existing.user_photo = payload.userPhoto
         existing.subject = payload.subject
@@ -102,7 +148,7 @@ async def create_or_upsert_ticket(
     else:
         ticket = SupportTicket(
             id=payload.id,
-            user_email=payload.userEmail.lower(),
+            user_email=owner_email,
             user_name=payload.userName,
             user_photo=payload.userPhoto,
             subject=payload.subject,
@@ -123,14 +169,11 @@ async def create_or_upsert_ticket(
 async def add_reply(
     ticket_id: str,
     payload: TicketReply,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(SupportTicket).where(SupportTicket.id == ticket_id)
-    result = await db.execute(stmt)
-    ticket = result.scalar_one_or_none()
-
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Ticket not found")
+    admin = await user_is_admin(current_user, db)
+    ticket = await _get_owned_ticket(ticket_id, current_user, admin, db)
 
     msgs = []
     try:
@@ -138,11 +181,12 @@ async def add_reply(
     except Exception:
         msgs = []
 
-    msgs.append(payload.message.dict())
+    message = payload.message.model_dump() if admin else _as_user_message(payload.message, current_user)
+    msgs.append(message)
     ticket.messages_json = json.dumps(msgs)
     if payload.status:
         ticket.status = payload.status
-    elif payload.message.sender == "user":
+    elif message.get("sender") == "user":
         ticket.status = "Open"
 
     ticket.updated_at = datetime.utcnow()
@@ -153,14 +197,11 @@ async def add_reply(
 async def update_status(
     ticket_id: str,
     payload: TicketStatusUpdate,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(SupportTicket).where(SupportTicket.id == ticket_id)
-    result = await db.execute(stmt)
-    ticket = result.scalar_one_or_none()
-
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Ticket not found")
+    admin = await user_is_admin(current_user, db)
+    ticket = await _get_owned_ticket(ticket_id, current_user, admin, db)
 
     ticket.status = payload.status
     ticket.updated_at = datetime.utcnow()

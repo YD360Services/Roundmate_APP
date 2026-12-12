@@ -15,6 +15,8 @@ from app.db.models import Resume, User
 from app.db.repositories import ResumeRepository
 from app.schemas.resume import ResumeCreate, ResumeResponse
 from app.core.deps import get_current_user, _is_admin_email
+from app.core.uploads import read_upload_limited
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter()
 
@@ -65,13 +67,14 @@ async def upload_resume(
     await _enqueue_profile_refresh(current_user.id)
     return resume
 
-@router.post("/resumes/upload", response_model=ResumeResponse)
+@router.post("/resumes/upload", response_model=ResumeResponse,
+             dependencies=[Depends(rate_limit(max_requests=10, window_seconds=60, key_prefix="upload"))])
 async def upload_resume_file(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
     file_name = file.filename or "resume.pdf"
     
     try:

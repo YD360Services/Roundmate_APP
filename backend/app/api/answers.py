@@ -8,7 +8,7 @@ import os
 from datetime import datetime
 from typing import List, Optional
 from app.core.config import settings
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.db.database import get_db
 from app.db.models import User
@@ -237,13 +237,17 @@ async def _prepare_answer_context(
             resume_content=payload.resume_content,
             knowledge_content=payload.knowledge_content,
             session=session,
+            user_id=current_user.id if current_user else None,
         )
 
     # 5. Custom prompts the user selected — these override the default answer style
     if "custom_prompts" in context:
         custom_prompts = context["custom_prompts"]
     else:
-        custom_prompts = await context_orchestrator.get_custom_prompts(payload.knowledge_content, db)
+        custom_prompts = await context_orchestrator.get_custom_prompts(
+            payload.knowledge_content, db,
+            user_id=(session.user_id if session is not None and session.user_id else (current_user.id if current_user else None)),
+        )
 
     # 6. Stored self-introduction (+ non-blocking self-heal of missing resume summaries)
     stored_introduction = None
@@ -914,23 +918,28 @@ class WarmupRequest(BaseModel):
     prompt_id: Optional[str] = None
     prompt_content: Optional[str] = None
 
-@router.post("/answers/warmup")
-async def warmup_cache(payload: WarmupRequest):
-    from app.cache.redis import redis_cache
-    if payload.resume_id and payload.resume_content:
-        await redis_cache.set_resume(payload.resume_id, payload.resume_content)
-    if payload.doc_id and payload.doc_content:
-        await redis_cache.set_cached_item(f"knowledge:{payload.doc_id}", json.dumps({
-            "name": "Reference Document",
-            "type": "document",
-            "content": payload.doc_content
-        }))
-    if payload.prompt_id and payload.prompt_content:
-        await redis_cache.set_cached_item(f"knowledge:{payload.prompt_id}", json.dumps({
-            "name": "AI Instruction Prompt",
-            "type": "prompt",
-            "content": payload.prompt_content
-        }))
+@router.post("/answers/warmup", dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60, key_prefix="warmup"))])
+async def warmup_cache(
+    payload: WarmupRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Load the caller's own resume / knowledge doc / prompt into the cache from the database.
+    The *_content fields are ignored: cached text always comes from rows the caller owns, so this endpoint
+    can't be used to plant text under another user's ids (it used to write client text under any id)."""
+    from app.db.repositories import JDRepository
+    from app.db.models import Resume
+    if payload.resume_id:
+        try:
+            resume = await db.get(Resume, uuid.UUID(payload.resume_id))
+        except (ValueError, TypeError):
+            resume = None
+        if resume is not None and resume.user_id == current_user.id and resume.parsed_content:
+            await redis_cache.set_resume(str(resume.id), resume.parsed_content)
+    for doc_id in (payload.doc_id, payload.prompt_id):
+        if doc_id:
+            # Loads from the DB with the ownership check and caches the doc with its owner.
+            await context_orchestrator._load_knowledge_doc(doc_id, JDRepository(db), current_user.id)
     return {"status": "success"}
 
 
@@ -940,9 +949,11 @@ class PrewarmQuestionRequest(BaseModel):
     resume_content: Optional[str] = None
     knowledge_content: Optional[str] = None
 
-@router.post("/answers/prewarm-question")
+@router.post("/answers/prewarm-question", dependencies=[Depends(rate_limit(max_requests=60, window_seconds=60, key_prefix="prewarm"))])
 async def prewarm_question_context(
-    payload: PrewarmQuestionRequest
+    payload: PrewarmQuestionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Pre-warms the full prompt context into Redis as soon as the interviewer starts
@@ -955,9 +966,17 @@ async def prewarm_question_context(
     from app.services.context_orchestrator import context_orchestrator
     from app.db.database import SessionLocal
 
+    # The prepared context is cached under the session id and later used for that session's answers, so
+    # only the session's owner may prepare it. Without a session there is nothing to cache it under.
     try:
         session_id_parsed = uuid.UUID(payload.session_id) if payload.session_id else None
+    except (ValueError, TypeError):
+        session_id_parsed = None
+    if session_id_parsed is None:
+        return {"status": "skipped"}
+    await verify_session_ownership(session_id_parsed, current_user, db, allow_anonymous_legacy=False)
 
+    try:
         # Detect intent + technologies from partial question text (Synchronous call)
         analysis = transcript_engine.analyze(payload.partial_question)
         keywords = list(analysis.get("detected_technologies", set())) + list(analysis.get("keywords", []))
@@ -967,7 +986,7 @@ async def prewarm_question_context(
             try:
                 # Open a safe, independent DB session specifically for the background thread
                 async with SessionLocal() as db:
-                    user_id = None
+                    user_id = current_user.id
                     session_jd_id = None
                     db_session = None
                     resume_content = payload.resume_content
@@ -997,14 +1016,14 @@ async def prewarm_question_context(
 
                     # Update prompt builder with context
                     await prompt_builder.update_session_prompt(
-                        str(session_id_parsed) if session_id_parsed else "temp-session",
+                        str(session_id_parsed),
                         analysis,
                         context,
                         payload.partial_question
                     )
 
                     # Update cached session state with metadata and prewarmed_context packet
-                    cached_session = await redis_cache.get_session_state(payload.session_id)
+                    cached_session = await redis_cache.get_session_state(str(session_id_parsed))
                     if not cached_session:
                         cached_session = {}
                     
@@ -1025,7 +1044,7 @@ async def prewarm_question_context(
                             "keywords": keywords
                         }
                     })
-                    await redis_cache.set_session_state(payload.session_id, cached_session)
+                    await redis_cache.set_session_state(str(session_id_parsed), cached_session)
 
                 logger.info(f"Pre-warm complete for session {payload.session_id}: chars={len(payload.partial_question)}")
             except Exception as e:
@@ -1039,11 +1058,14 @@ async def prewarm_question_context(
 
 class SessionOverviewRequest(BaseModel):
     session_id: Optional[str] = None
-    transcript: str
-    qa_history: Optional[str] = None
+    transcript: str = Field(..., max_length=200_000)
+    qa_history: Optional[str] = Field(None, max_length=100_000)
 
-@router.post("/sessions/overview")
-async def generate_session_overview(payload: SessionOverviewRequest):
+@router.post("/sessions/overview", dependencies=[Depends(rate_limit(max_requests=10, window_seconds=60, key_prefix="overview"))])
+async def generate_session_overview(
+    payload: SessionOverviewRequest,
+    current_user: User = Depends(get_current_user),
+):
     system_prompt = (
         "You are an expert interviewer. You review the candidate's live interview transcripts "
         "and Q&A answers, and provide a concise overview of their performance: key strengths, "
