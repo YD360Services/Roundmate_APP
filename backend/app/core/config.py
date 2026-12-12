@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # Live-session quotas (LLD #60): concurrent sockets per user, hard cap on one socket's duration.
     WS_MAX_CONNECTIONS_PER_USER: int = 3
     WS_MAX_SESSION_SECONDS: int = 4 * 3600
+    # A live session left open with no socket, transcript or answer for this long is ended (services/session_cleanup).
+    SESSION_ABANDON_AFTER_HOURS: float = 2.0
     # Slow-client policy (LLD #18): one socket write may take at most this long before the client is
     # disconnected with 1013 (reconnect and resync) instead of silently losing answer frames.
     WS_WRITE_DEADLINE_S: float = 5.0

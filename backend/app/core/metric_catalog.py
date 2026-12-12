@@ -25,6 +25,7 @@ _C, _H, _G = "counter", "histogram", "gauge"
 
 _BASE: Dict[str, MetricDef] = {
     # ── live WebSocket transport ─────────────────────────────────────────────────────────────
+    "sessions.auto_ended": MetricDef(_C, "count", "Abandoned live sessions ended by the cleanup"),
     "ws.connections_opened": MetricDef(_C, "count", "Live sockets accepted after auth"),
     "ws.connections_closed": MetricDef(_C, "count", "Live sockets closed (any reason)"),
     "ws.slow_client_disconnects": MetricDef(_C, "count", "Sockets closed 1013 because the client could not keep up",

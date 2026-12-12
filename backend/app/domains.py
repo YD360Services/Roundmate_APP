@@ -69,6 +69,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.schemas.session": "interviews",
     "app.services.scoped_deletion": "interviews",
     "app.services.session_lifecycle": "interviews",
+    "app.services.session_cleanup": "interviews",
     "app.services.session_summary": "interviews",
     # audio_gateway: WS endpoint, framing, ASR adapters
     "app.api.websockets": "audio_gateway",

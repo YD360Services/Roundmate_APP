@@ -85,9 +85,15 @@ async def lifespan(app: FastAPI):
     _proc.record_startup()
     _proc_task = _asyncio.create_task(_proc.sample_loop())
 
+    # End live sessions left open (tab closed, crash, sign-out) once unused for SESSION_ABANDON_AFTER_HOURS.
+    from app.api import websockets as _ws
+    from app.services.session_cleanup import cleanup_loop as _session_cleanup
+    _session_cleanup_task = _asyncio.create_task(_session_cleanup(lambda sid: bool(_ws._session_queue_stack.get(sid))))
+
     yield
 
     _proc_task.cancel()
+    _session_cleanup_task.cancel()
     
     # Shutdown actions
     logger.info("Cleaning up backend resources...")
