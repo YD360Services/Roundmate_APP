@@ -20,8 +20,11 @@ def test_seed_then_db_overrides_prices_and_disables_models():
             first = await reg.sync_with_db(db)
             assert first["seeded"] > 0
             rows = (await db.execute(select(LLMModelRegistryRecord))).scalars().all()
-            target = rows[0]
-            other = rows[1]
+            # Rows are real API model ids. A display id can equal another entry's real id ("gemini-3.8-flash"),
+            # so price a row whose id names one model only, and switch off a different one.
+            plain = [r for r in rows if r.model_id not in reg._registry]
+            target = plain[0]
+            other = next(r for r in rows if r.id != target.id)
             await db.execute(update(LLMModelRegistryRecord).where(LLMModelRegistryRecord.id == target.id)
                              .values(input_cost_per_1m=1.0, output_cost_per_1m=2.0))
             await db.execute(update(LLMModelRegistryRecord).where(LLMModelRegistryRecord.id == other.id).values(is_active=False))
