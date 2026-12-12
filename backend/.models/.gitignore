@@ -1,0 +1,7 @@
+# Local model files stay out of git (cross-encoder weights etc.), except the small fastText language-id model,
+# which is committed so CI and Render have it without a download (about 1 MB, CC-BY-SA 3.0, see fasttext/NOTICE.md).
+*
+!.gitignore
+!fasttext/
+!fasttext/lid.176.ftz
+!fasttext/NOTICE.md
