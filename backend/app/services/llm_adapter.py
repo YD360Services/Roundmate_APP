@@ -346,9 +346,9 @@ def get_llm_adapter(provider: str) -> BaseLLMAdapter:
     if p in ("google", "gemini"):
         return GeminiAdapter("gemini-3.8-flash")
     if p == "openai":
-        return OpenAICompatibleAdapter("openai", "get_openai_client", "OPENAI_API_KEY", "gpt-6-astra")
+        return OpenAICompatibleAdapter("openai", "get_openai_client", "OPENAI_API_KEY", "gpt-6.3-astra")
     if p in ("anthropic", "claude"):
-        return AnthropicAdapter("claude-fable-5.1")
+        return AnthropicAdapter("claude-fable-5.2")
     if p == "groq":
         return OpenAICompatibleAdapter("groq", "get_groq_client", "GROQ_API_KEY", "openai/gpt-oss-20b")
     if p in ("xai", "grok"):

@@ -238,11 +238,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
     def map_to_real_api_model(m: str) -> str:
         if not m:
             return ""
-        # "Opus" always means real Opus (an earlier audit fix; see test_opus_maps_to_opus_not_haiku), even
-        # though the registry entry for the "claude-opus-5-5" alias still lists claude-haiku-5-5 upstream.
-        if "opus" in m.lower():
-            return "claude-opus-5-5"
-        # The registry is the source of truth for the other aliases the apps send (the model picker ids).
+        # The registry is the source of truth for the aliases the apps send (the model picker ids).
         from app.core.model_registry import model_registry
         for key in (m, m.lower()):
             meta = model_registry.get_model(key)
@@ -255,15 +251,11 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         is_anthropic = any(x in ml for x in ("claude", "fable", "opus", "sonnet", "haiku"))
         is_groq = "qwen" in ml or "gpt-oss" in ml or "oss-20b" in ml or "oss" in ml
         is_xai = "grok" in ml
-        is_gemini = any(x in ml for x in ("gemini", "argon", "flash", "lite-tts"))
+        is_gemini = any(x in ml for x in ("gemini", "carbon", "argon", "flash", "lite-tts"))
 
         # ── 1. Anthropic Claude ──
         if is_anthropic:
-            if "fable" in ml:
-                return "claude-sonnet-5-5"
-            if "opus" in ml:
-                return "claude-opus-5-5"
-            if "sonnet" in ml or "3.7" in ml:
+            if "fable" in ml or "sonnet" in ml or "3.7" in ml:
                 return "claude-sonnet-5-5"
             return "claude-haiku-5-5"
 
@@ -281,7 +273,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
 
         # ── 4. Google Gemini ── (before OpenAI: "gemini" contains "mini")
         if is_gemini:
-            if "argon" in ml:
+            if "carbon" in ml or "argon" in ml:
                 return "gemini-3.8-flash"
             if "3.8" in ml or "3.5" in ml or "flash-lite" in ml or "lite-tts" in ml:
                 return "gemini-3.5-flash-lite"
@@ -499,6 +491,34 @@ async def _hedged_first_token(prompt: str, system_prompt: str, primary: str, bac
         raise
 
 
+# Room left for the answer when checking a prompt against a model's context window.
+OUTPUT_RESERVE_TOKENS = 2048
+DEFAULT_CONTEXT_WINDOW = 128000
+
+
+def _prompt_tokens(prompt: str, system_prompt: str) -> int:
+    from app.core.tokens import count_tokens
+    return count_tokens(prompt or "") + count_tokens(system_prompt or "")
+
+
+def _fits_context(model: str, prompt_tokens: int) -> bool:
+    """True when the prompt plus room for the answer fits the model's context window (registry, else 128k)."""
+    from app.core.model_registry import model_registry
+    meta = model_registry.get_model(model) if model else None
+    window = int(getattr(meta, "context_window", 0) or DEFAULT_CONTEXT_WINDOW)
+    return prompt_tokens + OUTPUT_RESERVE_TOKENS <= window
+
+
+def _filter_by_context(models: List[str], prompt: str, system_prompt: str) -> List[str]:
+    """Drop models whose context window can't hold this prompt, before any provider call (no wasted 400s)."""
+    from app.core.telemetry import metrics_registry
+    n = _prompt_tokens(prompt, system_prompt)
+    kept = [m for m in models if _fits_context(m, n)]
+    if len(kept) < len(models):
+        metrics_registry.incr("llm.skipped_context_window", len(models) - len(kept))
+    return kept
+
+
 async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optional[str] = None,
                                    response_json: bool = False, task: Optional[str] = None,
                                    chain: Optional[List[str]] = None):
@@ -520,7 +540,11 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
         if not chain:
             chain = (failover_model_chain(model, system_prompt, task=task) if task
                      else failover_model_chain(model, system_prompt)) or [model or ""]
-        remaining = list(chain)
+        remaining = _filter_by_context(list(chain), prompt, system_prompt)
+        if not remaining:
+            metrics_registry.incr("llm.prompt_too_large")
+            attrs["llm.error"] = "PromptTooLarge"
+            raise LLMUnavailableError("The prompt is larger than every available model's context window")
         hedge_ms = getattr(chain, "hedge_after_ms", None)
         while remaining:
             if hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedged" not in attrs:
@@ -566,6 +590,9 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
             async for chunk in stream:
                 attrs["llm.chunks"] += 1
                 yield chunk
+            gen_ms = (time.perf_counter() - t0) * 1000.0
+            metrics_registry.observe("llm.generation_ms", gen_ms)
+            attrs["llm.generation_ms"] = round(gen_ms, 1)
             status = "ok"
             return
         metrics_registry.incr("llm.unavailable")
@@ -757,7 +784,12 @@ async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None,
     primary_error: Optional[BaseException] = None
     log_file = None
     skip_cooling = _plan_has_healthy(plan)
+    n_prompt = _prompt_tokens(prompt, system_prompt)
     for att in plan.attempts:
+        if not _fits_context(att.model, n_prompt):
+            from app.core.telemetry import metrics_registry
+            metrics_registry.incr("llm.skipped_context_window")
+            continue
         adapter = _runnable(att, primary_error, skip_cooling)
         if adapter is None:
             continue

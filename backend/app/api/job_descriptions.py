@@ -8,6 +8,7 @@ from app.db.models import JobDescription, User
 from app.db.repositories import JDRepository
 from app.schemas.job_description import JDCreate, JDResponse
 from app.core.deps import get_current_user, _is_admin_email
+from app.services.context_orchestrator import invalidate_user_context
 
 router = APIRouter()
 
@@ -24,6 +25,7 @@ async def create_job_description(
         role_name=payload.role_name,
         description=payload.description
     )
+    await invalidate_user_context(current_user.id)
     return jd
 
 @router.get("/job-descriptions", response_model=List[JDResponse])
@@ -50,6 +52,7 @@ async def activate_job_description(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this job description.")
     repo = JDRepository(db)
     jd = await repo.activate(user_id=existing.user_id, jd_id=jd_id)
+    await invalidate_user_context(existing.user_id, jd_id)
     if not jd:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -70,6 +73,7 @@ async def delete_job_description(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this job description.")
     repo = JDRepository(db)
     deleted = await repo.delete(jd_id)
+    await invalidate_user_context(existing.user_id, jd_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

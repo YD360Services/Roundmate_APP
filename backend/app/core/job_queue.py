@@ -607,17 +607,18 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return {"status": "skipped", "reason": "source_missing"}
             text = payload.get("content", "")  # public seed sources (interview_bank) still pass text
         text_source = "db"
+        pages: List[str] = []
         if source_type in ("resume", "knowledge"):
             # LLD #34: the stored original is the source of truth. Re-extract from it when it exists and
             # passes its checksum; otherwise (no S3, missing, unreadable, empty) keep the Postgres text.
-            from app.services.document_text import extract_text_from_bytes
+            from app.services.document_text import extract_pages_from_bytes
             from app.services.object_storage import load_original
             original = await load_original(db, source_id, payload.get("user_id"))
             if original:
                 from app.services.cpu_pool import run_cpu_bound
-                extracted = await run_cpu_bound(extract_text_from_bytes, original)
+                extracted, extracted_pages = await run_cpu_bound(extract_pages_from_bytes, original)
                 if extracted.strip():
-                    text, text_source = extracted, "original"
+                    text, text_source, pages = extracted, "original", extracted_pages
         _job_metric(f"jobs.ingest_from_{text_source}")
         checksum = content_checksum(text)
         prior = (await db.execute(
@@ -634,7 +635,11 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {"status": "unchanged", "checksum": checksum}
         # R6: type, language, companies, roles, skills per document (rules only, CPU-light).
         from app.services.document_profile import profile as _profile
-        doc_profile = _profile(text).as_metadata()
+        doc_prof = _profile(text)
+        if getattr(_settings, "DOC_PROFILE_LLM_FALLBACK", False):
+            from app.services.document_profile import refine_with_llm
+            doc_prof = await refine_with_llm(text, doc_prof)
+        doc_profile = doc_prof.as_metadata()
         count = await rag_service.index_document(
             db=db,
             user_id=payload.get("user_id"),
@@ -642,6 +647,7 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             source_id=source_id,
             text=text,
             metadata={"checksum": checksum, "text_source": text_source, "chunker": chunker, "profile": doc_profile},
+            pages=pages,
         )
         await db.commit()
     return {"status": "indexed", "chunks": count, "checksum": checksum, "text_source": text_source}
@@ -756,7 +762,7 @@ async def execute_public_source_fetch(payload: Dict[str, Any]) -> Dict[str, Any]
     from app.schemas.ingestion import PublicSourceFetchJob
     from app.services import public_fetcher
     from app.services.document_profile import profile as _profile
-    from app.core.pii import redact
+    from app.services.shared_redaction import redact_shared
     from app.services.rag_service import rag_service
     from app.core.config import settings as _settings
     from app.services.chunking import chunker_version
@@ -769,8 +775,14 @@ async def execute_public_source_fetch(payload: Dict[str, Any]) -> Dict[str, Any]
     except public_fetcher.FetchRefused as refused:
         _job_metric("jobs.public_fetch_refused")
         return {"status": "refused", "reason": refused.reason}
-    text, pii_counts = redact(page.text)
+    text, pii_counts = await redact_shared(page.text, keep=_profile(page.text).companies)
+    if pii_counts.pop("NER_UNAVAILABLE", None):
+        _job_metric("jobs.pii_names_unchecked")
     doc_profile = _profile(text)
+    from app.core.config import settings as _cfg
+    if getattr(_cfg, "DOC_PROFILE_LLM_FALLBACK", False):
+        from app.services.document_profile import refine_with_llm
+        doc_profile = await refine_with_llm(text, doc_profile)
     doc_profile.pii_redacted = pii_counts
     if doc_profile.language not in ("en", "und"):
         # Prompts and evals are English-only today; index other languages once they are supported.
@@ -800,6 +812,60 @@ async def execute_public_source_fetch(payload: Dict[str, Any]) -> Dict[str, Any]
 
 
 job_queue.register_handler("public_source_fetch", execute_public_source_fetch)
+
+
+REEMBED_BATCH_ROWS = 256
+
+
+async def execute_embedding_reembed(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """R8: re-embed chunks stored under an older embedding model with the current primary model, one batch of
+    rows per run (queues itself until none are left). Search only compares vectors from the same model, so
+    without this, documents embedded before a model change stop matching queries. Idempotent: it only picks
+    rows whose model differs from the target. A provider failure raises, so the job retries with backoff."""
+    from sqlalchemy import and_, or_, select
+    from app.core.telemetry import metrics_registry
+    from app.db import database
+    from app.db.models import SemanticEmbedding
+    from app.services.embedding_service import EMBED_BATCH_SIZE, LOCAL_HASH_MODEL, EmbeddingService
+    from app.services.rag_service import _bump_corpus, _store_pgvector
+
+    target = EmbeddingService.primary_model()
+    if target == LOCAL_HASH_MODEL:
+        return {"status": "skipped", "reason": "no_embedding_provider"}
+    limit = max(1, min(int(payload.get("batch_rows") or REEMBED_BATCH_ROWS), 2000))
+    stale = and_(
+        SemanticEmbedding.embedding_model.isnot(None),
+        SemanticEmbedding.embedding_model != target,
+        or_(SemanticEmbedding.chunk_level.is_(None), SemanticEmbedding.chunk_level != "parent"),
+    )
+    async with database.SessionLocal() as db:
+        rows = (await db.execute(select(SemanticEmbedding).where(stale).limit(limit))).scalars().all()
+        if not rows:
+            return {"status": "done", "model": target, "reembedded": 0}
+        owners = set()
+        mirror = []
+        for k in range(0, len(rows), EMBED_BATCH_SIZE):
+            batch = rows[k:k + EMBED_BATCH_SIZE]
+            vectors = await EmbeddingService.embed_many_with_model([r.chunk_text for r in batch], target)
+            for r, vec in zip(batch, vectors):
+                r.embedding_json = json.dumps(vec)
+                r.embedding_model = target
+                mirror.append((r.id, vec))
+                owners.add(r.user_id)
+        await db.flush()
+        await _store_pgvector(db, mirror)
+        await db.commit()
+        more = (await db.execute(select(SemanticEmbedding.id).where(stale).limit(1))).first() is not None
+    for owner in owners:   # cached evidence ranked with the old vectors is stale now
+        await _bump_corpus(owner)
+    metrics_registry.incr("jobs.reembedded_chunks", len(rows))
+    if more:
+        await job_queue.enqueue("embedding_reembed", {"batch_rows": limit},
+                                idempotency_key=f"reembed:{target}:{uuid.uuid4().hex[:8]}")
+    return {"status": "partial" if more else "done", "model": target, "reembedded": len(rows)}
+
+
+job_queue.register_handler("embedding_reembed", execute_embedding_reembed)
 
 
 async def execute_interview_experience_process(payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -35,12 +35,16 @@ def fill(st, model, ttft_ms, n=MIN_SAMPLES, errors=0):
 # ── Mapping fix ──────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("alias,expected", [
+    ("gpt-6.3-astra", "gpt-6.1-terra"),
     ("gpt-6-astra", "gpt-6.1-terra"),
+    ("gemini-4-carbon", "gemini-3.8-flash"),
     ("gemini-4-argon", "gemini-3.8-flash"),
     ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+    ("claude-fable-5.2", "claude-sonnet-5-5"),
     ("claude-fable-5.1", "claude-sonnet-5-5"),
+    ("gpt-6.2-sol", "gpt-6-luna"),
     ("gpt-6.1-sol", "gpt-6-luna"),
-    ("claude-opus-5-5", "claude-opus-5-5"),
+    ("claude-opus-5-5", "claude-haiku-5-5"),
     ("openai/gpt-oss-20b", "openai/gpt-oss-120b"),
     ("claude-3.5-sonnet", "claude-sonnet-5-5"),     # was sent to Gemini by the bare "3.5" check
     ("claude-3.5-haiku", "claude-haiku-5-5"),

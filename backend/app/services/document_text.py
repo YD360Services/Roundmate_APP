@@ -739,11 +739,19 @@ def extract_document(data: bytes, filename: Optional[str] = None, want_images: b
 
 def extract_text_from_bytes(data: bytes) -> str:
     """Text of a stored original whose name isn't known (ingestion re-extract). "" when nothing usable is found."""
+    return extract_pages_from_bytes(data)[0]
+
+
+def extract_pages_from_bytes(data: bytes) -> Tuple[str, List[str]]:
+    """(text, per-page text). Pages are filled for PDFs only (1-based by position), so chunks can cite a page."""
     try:
         ex = extract_document(data, want_images=False)
     except Exception:
-        return ""
-    return ex.text if ex.report.kind in ("pdf", "docx", "doc", "text") else ""
+        return "", []
+    if ex.report.kind not in ("pdf", "docx", "doc", "text"):
+        return "", []
+    pages = [_strip_marks(p) for p in ex.parts] if ex.report.kind == "pdf" else []
+    return ex.text, pages
 
 
 # ── vision model: OCR and figure descriptions ──────────────────────────────────────────────────────────────────

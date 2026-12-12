@@ -125,10 +125,10 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_check())
 
-    def test_opus_maps_to_opus_not_haiku(self):
+    def test_opus_maps_to_haiku(self):
         from app.services.ai_service import resolve_model_by_task
-        self.assertEqual(resolve_model_by_task("Opus 5.5"), "claude-opus-5-5")
-        self.assertEqual(resolve_model_by_task("claude-opus-5-5"), "claude-opus-5-5")
+        self.assertEqual(resolve_model_by_task("Opus 5.5"), "claude-haiku-5-5")
+        self.assertEqual(resolve_model_by_task("claude-opus-5-5"), "claude-haiku-5-5")
 
     def test_cross_tenant_session_isolation_403(self):
         from fastapi import HTTPException

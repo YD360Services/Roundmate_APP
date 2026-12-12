@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     RAG_CONTEXT_MIN_PRIORITY: float = 0.6     # drop retrieved chunks below this x the best one's priority
     # R6 public sources: comma-separated hosts an admin approved (subdomains included). Empty = fetching disabled.
     PUBLIC_SOURCE_ALLOWLIST: str = ""
+    # R8: when the rules can't tell a document's type, ask the LLM once in the ingestion job (never live).
+    DOC_PROFILE_LLM_FALLBACK: bool = True
+    # R9: fastText language-id model (relative paths are from backend/). Missing file -> rules detector.
+    LANGID_MODEL_PATH: str = ".models/fasttext/lid.176.ftz"
+    # R9: Presidio person-name redaction for text entering the shared pool (CPU child process, never live).
+    PII_NAME_DETECTION: bool = True
+    # Free container memory needed before the name check runs: cold = the CPU child must load spaCy first.
+    PII_NER_COLD_FREE_MB: int = 250
+    PII_NER_WARM_FREE_MB: int = 80
     PUBLIC_FETCH_MIN_INTERVAL_S: float = 5.0  # at most one request per host per this many seconds
     DOCUMENT_PARSE_ISOLATION: str = "process"
     # Background jobs in the web service (default; no extra Render cost). Set false on the web service when a

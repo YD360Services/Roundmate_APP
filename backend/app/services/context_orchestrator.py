@@ -13,6 +13,30 @@ from app.services.candidate_memory import CandidateMemoryStore, CandidateMemoryI
 
 logger = logging.getLogger("roundmate.context_orchestrator")
 
+# Per-user pointers to the active resume / JD, so a live question doesn't query Postgres for them each time.
+# Cleared by invalidate_user_context() whenever a resume or JD is uploaded, activated or deleted.
+ACTIVE_POINTER_TTL_S = 600
+
+
+def _active_resume_key(user_id) -> str:
+    return f"ctx:active_resume:{user_id}"
+
+
+def _active_jd_key(user_id) -> str:
+    return f"jd:active:{user_id}"
+
+
+async def invalidate_user_context(user_id, jd_id=None) -> None:
+    """Forget the cached active resume/JD for this user (and one JD's text). Never raises."""
+    keys = [_active_resume_key(user_id), _active_jd_key(user_id)]
+    if jd_id:
+        keys.append(f"jd:{jd_id}")
+    for k in keys:
+        try:
+            await redis_cache.delete_cached_item(k)
+        except Exception as exc:
+            logger.debug(f"[context] cache invalidation skipped ({type(exc).__name__})")
+
 def rank_and_truncate_text(text: str, keywords: List[str], max_items: int) -> List[str]:
     if not text or text == "None loaded.":
         return []
@@ -77,9 +101,23 @@ class ContextOrchestrator:
         elif resume_content:
             return resume_content
 
-        # Standard fetch active resume
+        # Standard fetch active resume: the cached pointer first, so the live path skips the query.
         if user_id:
+            try:
+                active_id = await redis_cache.get_cached_item(_active_resume_key(user_id))
+            except Exception:
+                active_id = None
+            if active_id:
+                cached_resume = await redis_cache.get_resume(str(active_id))
+                if cached_resume:
+                    return cached_resume
             active_resume = await resume_repo.get_active(user_id)
+            if active_resume:
+                try:
+                    await redis_cache.set_cached_item(_active_resume_key(user_id), str(active_resume.id),
+                                                      ACTIVE_POINTER_TTL_S)
+                except Exception:
+                    pass
             if active_resume:
                 cached_resume = await redis_cache.get_resume(str(active_resume.id))
                 if cached_resume:
@@ -99,13 +137,13 @@ class ContextOrchestrator:
                 await redis_cache.set_cached_item(cache_key, db_jd.description)
                 return db_jd.description
         if user_id:
-            cache_key = f"jd:active:{user_id}"
+            cache_key = _active_jd_key(user_id)
             cached_jd = await redis_cache.get_cached_item(cache_key)
             if cached_jd:
                 return cached_jd
             active_jd = await jd_repo.get_active(user_id)
             if active_jd:
-                await redis_cache.set_cached_item(cache_key, active_jd.description)
+                await redis_cache.set_cached_item(cache_key, active_jd.description, ACTIVE_POINTER_TTL_S)
                 return active_jd.description
         return ""
 
@@ -264,20 +302,18 @@ class ContextOrchestrator:
 
         optimized_resume = "Skipped for coding question."
         if not is_coding:
-            raw_resume = ""
+            # resume_text is already owner-checked and cached (get_session_active_resume); reuse it instead of
+            # loading the row again. (The old second load fetched a request-supplied id without an owner check.)
+            raw_resume = resume_text or ""
             resume_obj = None
-            if resume_content and len(resume_content) < 100:
-                try:
-                    res_uuid = uuid.UUID(resume_content)
-                    resume_obj = await resume_repo.db.get(Resume, res_uuid)
-                except Exception:
-                    pass
-            if not resume_obj and user_id:
+            if not raw_resume and user_id:
                 resume_obj = await resume_repo.get_active(user_id)
 
             # Use the candidate's real resume text. The AI-generated summaries are only a fallback:
             # feeding the model AI-written text about the candidate makes answers sound AI-written.
-            if resume_obj and resume_obj.parsed_content:
+            if raw_resume:
+                pass
+            elif resume_obj and resume_obj.parsed_content:
                 raw_resume = resume_obj.parsed_content
             elif resume_obj:
                 parts = []

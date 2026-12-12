@@ -109,8 +109,11 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.pii": "platform",            # used by the log filter and by ingestion
     "app.services.embedding_service": "knowledge",
     "app.services.interview_intelligence": "knowledge",
+    "app.services.shared_redaction": "knowledge",
     "app.services.object_storage": "knowledge",
     "app.services.rag_service": "knowledge",
+    "app.services.query_normalization": "knowledge",
+    "app.services.near_duplicates": "knowledge",
     # llm: providers, registry, prompt policy, context assembly
     "app.core.model_registry": "llm",
     "app.services.ai_service": "llm",

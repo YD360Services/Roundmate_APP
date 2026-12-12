@@ -21,7 +21,10 @@ from app.core.rate_limiter import rate_limit
 router = APIRouter()
 
 async def _enqueue_profile_refresh(user_id) -> None:
-    """Resume facts (LLD #13) follow the active resume: refresh on upload/activate/delete."""
+    """Resume facts (LLD #13) follow the active resume: refresh on upload/activate/delete.
+    The cached pointer to the active resume (live context) is dropped here too."""
+    from app.services.context_orchestrator import invalidate_user_context
+    await invalidate_user_context(user_id)
     try:
         from app.core.job_queue import job_queue
         await job_queue.enqueue(

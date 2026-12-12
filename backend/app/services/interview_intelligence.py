@@ -216,6 +216,14 @@ async def process_experience(experience_id: str) -> Dict[str, Any]:
             await db.commit()
             metrics_registry.incr("intel.experiences_skipped_no_consent")
             return {"status": "skipped", "reason": gov["reason"]}
+        # R9: person names (interviewers, colleagues) are removed before the text becomes shared. Contributed
+        # questions are short, so this is a few ms once the model is loaded in the CPU child process.
+        from app.services.shared_redaction import redact_shared
+        clean, counts = await redact_shared(exp.question_text or "", digit_runs=True,
+                                            keep=[exp.company or "", exp.role or ""])
+        if counts.pop("NER_UNAVAILABLE", None):
+            metrics_registry.incr("intel.pii_names_unchecked")
+        exp.question_text = " ".join(clean.split()).strip()
         exp.topic = classify_topic(exp.question_text)
         exp.status, exp.skip_reason, exp.processed_at = "processed", None, datetime.utcnow()
         await db.commit()

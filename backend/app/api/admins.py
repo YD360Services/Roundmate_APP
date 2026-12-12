@@ -360,6 +360,19 @@ async def queue_public_source(body: PublicSourceRequest, admin: User = Depends(r
     return {"job_id": job_id, "source_id": public_source_id(body.url)}
 
 
+@router.post("/admins/rag/reembed", status_code=status.HTTP_202_ACCEPTED)
+async def queue_reembed(admin: User = Depends(require_admin_user)):
+    """R8: re-embed every chunk stored under an older embedding model with the current primary model.
+    Runs in background batches; safe to call again (rows already on the current model are skipped)."""
+    from app.core.job_queue import job_queue
+    from app.services.embedding_service import EmbeddingService
+    target = EmbeddingService.primary_model()
+    job_id = await job_queue.enqueue("embedding_reembed", {},
+                                     idempotency_key=f"reembed:{target}:{datetime.utcnow():%Y%m%d%H}")
+    logger.info(f"[Admin] re-embed queued admin_id={admin.id} job_id={job_id} model={target}")
+    return {"job_id": job_id, "model": target}
+
+
 @router.delete("/admins/public-sources/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_public_source(source_id: str, admin: User = Depends(require_admin_user),
                                db: AsyncSession = Depends(get_db)):

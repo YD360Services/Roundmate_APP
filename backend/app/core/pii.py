@@ -1,4 +1,4 @@
-"""PII recognizers and redaction (R6), regex plus checksums. No NER model: Presidio needs spaCy (~500 MB).
+"""PII recognizers and redaction: regex plus checksums (R6), and person names via Presidio + spaCy (R9).
 
 Used before text enters the shared pool (public pages, shared Interview Intelligence) and anywhere text could reach
 logs. It is NOT applied to a candidate's own resume or notes in their private RAG: answers need those details.
@@ -128,3 +128,97 @@ def redact(text: str, kinds: Optional[set] = None, digit_runs: bool = False) -> 
         if n:
             counts["NUMBER"] = counts.get("NUMBER", 0) + n
     return clean, counts
+
+
+# ── R9: person names via Presidio + spaCy en_core_web_sm ─────────────────────────────────────────────────────
+# Loaded lazily, and meant to run in the CPU child process (app.services.cpu_pool), which exits when idle, so
+# spaCy's memory is never held by the web process. Only for text entering the shared pool, never live.
+
+NAME_SCORE_MIN = 0.6
+NER_MAX_CHARS = 200_000
+# Words spaCy's small model often tags as PERSON in tech text. A span made only of these is not a name.
+_NOT_NAMES = frozenset("""
+kafka redis spark flask django jenkins ansible terraform kubernetes docker hadoop cassandra elasticsearch kibana
+grafana prometheus airflow celery pandas numpy dask ray rust swift julia ruby scala perl dart node react angular
+vue svelte nest spring hibernate maven gradle postgres postgresql mongo mongodb neo4j snowflake databricks tableau
+looker jira confluence figma heroku vercel render netlify linux ubuntu debian alexa siri cortana gemini claude llama
+mistral copilot kotlin java python golang typescript javascript graphql grpc nginx apache tomcat jest pytest selenium
+cypress playwright webpack vite babel git github gitlab bitbucket slack zoom leetcode hackerrank sql mysql sqlite
+oracle azure aws gcp lambda kinesis dynamo dynamodb bigquery redshift looker sagemaker pytorch tensorflow keras
+flink beam storm kafka-streams pulsar rabbitmq zookeeper consul vault istio envoy helm argo load balancer gateway
+proxy cache queue broker router scheduler worker cluster shard replica leader follower master primary secondary
+""".split())
+
+_ANALYZER: object = None
+
+
+
+def _analyzer():
+    """Presidio AnalyzerEngine on en_core_web_sm. None when presidio/spaCy or the model isn't installed."""
+    global _ANALYZER
+    if _ANALYZER is None:
+        try:
+            from presidio_analyzer import AnalyzerEngine
+            from presidio_analyzer.nlp_engine import NlpEngineProvider
+            nlp = NlpEngineProvider(nlp_configuration={
+                "nlp_engine_name": "spacy",
+                "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}],
+            }).create_engine()
+            _ANALYZER = AnalyzerEngine(nlp_engine=nlp, supported_languages=["en"])
+        except Exception:
+            _ANALYZER = False
+    return _ANALYZER or None
+
+
+def _is_name(span: str) -> bool:
+    words = [w for w in re.split(r"[\s.'-]+", span) if w]
+    if not words or any(ch.isdigit() for ch in span):
+        return False
+    if span.isupper() and len(span) <= 6:          # acronyms (AWS, SQL, NLP)
+        return False
+    return not all(w.lower() in _NOT_NAMES for w in words)
+
+
+def find_names(text: str, keep: Optional[List[str]] = None) -> List[Tuple[int, int]]:
+    """(start, end) of person names. Empty when the NER model is unavailable. `keep`: names that are known not
+    to be people (the experience's company, companies found in the document); a span inside one is kept."""
+    engine = _analyzer()
+    if engine is None or not text:
+        return []
+    sample = text[:NER_MAX_CHARS]
+    results = engine.analyze(text=sample, language="en", entities=["PERSON"],  # type: ignore[attr-defined]
+                             score_threshold=NAME_SCORE_MIN)
+    kept = {k.lower() for k in (keep or []) if k}
+    lower_words = set(re.findall(r"\b[a-z][a-z'-]+\b", sample))   # words written in lowercase somewhere
+
+    def plausible(span: str) -> bool:
+        if not _is_name(span) or any(span.lower() in k for k in kept):
+            return False
+        # A one-word "name" that the text also uses in lowercase is an ordinary word ("Rate limiting" / "rate").
+        return not (" " not in span.strip() and span.lower() in lower_words)
+    spans = sorted({(r.start, r.end) for r in results if plausible(sample[r.start:r.end])})
+    merged: List[Tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(e, merged[-1][1]))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def redact_with_names(text: str, digit_runs: bool = False,
+                      keep: Optional[List[str]] = None) -> Tuple[str, Dict[str, int]]:
+    """Checksum recognizers (redact) and then person names. Top-level so the CPU child process can run it.
+    counts["NER_UNAVAILABLE"] = 1 when names could not be checked (package or model missing)."""
+    clean, counts = redact(text, digit_runs=digit_runs)
+    if _analyzer() is None:
+        counts["NER_UNAVAILABLE"] = 1
+        return clean, counts
+    out, last = [], 0
+    for s, e in find_names(clean, keep):
+        out.append(clean[last:s])
+        out.append("[REDACTED_PERSON]")
+        counts["PERSON"] = counts.get("PERSON", 0) + 1
+        last = e
+    out.append(clean[last:])
+    return "".join(out), counts

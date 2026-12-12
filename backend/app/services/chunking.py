@@ -273,6 +273,42 @@ def chunk_document(text: str, max_tokens: int = CHILD_MAX_TOKENS, overlap_tokens
     return doc
 
 
+_LOC_WORD_RE = re.compile(r"[a-z0-9]+")
+_LOC_WINDOW = 6
+
+
+def _loc_words(text: str) -> List[str]:
+    return _LOC_WORD_RE.findall(normalize_text(text).lower())
+
+
+class PageLocator:
+    """Finds which PDF page(s) a chunk came from, by matching its first and last words against each page's
+    normalised text. Pages are 1-based. Returns None when the words can't be found (OCR, heavy reflow)."""
+
+    def __init__(self, pages: List[str]):
+        self._pages = [" " + " ".join(_loc_words(p)) + " " for p in pages]
+
+    def _find(self, windows: List[List[str]]) -> Optional[int]:
+        for w in windows:
+            needle = " " + " ".join(w) + " "
+            for i, page in enumerate(self._pages):
+                if needle in page:
+                    return i + 1
+        return None
+
+    def locate(self, body: str) -> Optional[Tuple[int, int]]:
+        words = _loc_words(body)
+        if len(words) < 3 or not self._pages:
+            return None
+        n = min(_LOC_WINDOW, len(words))
+        heads = [words[k:k + n] for k in range(0, max(1, min(len(words) - n + 1, 4)))]
+        tails = [words[len(words) - n - k:len(words) - k] for k in range(0, max(1, min(len(words) - n + 1, 4)))]
+        found = [p for p in (self._find(heads), self._find(tails)) if p is not None]
+        if not found:
+            return None
+        return (min(found), max(found))
+
+
 def legacy_chunks(text: str) -> List[str]:
     """The previous chunker (paragraph packing to 600 characters), kept for RAG_CHUNKER=legacy and comparison."""
     from app.services.rag_service import RAGService

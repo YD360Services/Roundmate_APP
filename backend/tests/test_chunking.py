@@ -114,7 +114,8 @@ def test_index_stores_children_with_parents_and_only_children_are_searched(db, m
     assert other == {}                                                                  # ACL on parents too
 
 
-def test_dedupe_within_owner_and_reindex_replaces(db, monkeypatch):
+def test_copies_kept_per_document_and_reindex_replaces(db, monkeypatch):
+    """R8: each document owns its chunks, so deleting one copy can't empty the other; retrieval returns one copy."""
     _offline(monkeypatch)
     rag = RAGService()
     a, b = str(uuid.uuid4()), str(uuid.uuid4())
@@ -123,14 +124,18 @@ def test_dedupe_within_owner_and_reindex_replaces(db, monkeypatch):
     async def run():
         async with db() as s:
             first = await rag.index_document(s, a, "knowledge", "notes-1", text)
-            copy = await rag.index_document(s, a, "knowledge", "notes-2", text)        # same owner: skipped
+            copy = await rag.index_document(s, a, "knowledge", "notes-2", text)        # same owner: kept too
             other_owner = await rag.index_document(s, b, "knowledge", "notes-3", text)  # another owner: kept
             again = await rag.index_document(s, a, "knowledge", "notes-1", text)       # re-index replaces
+            await s.commit()
+            hits = await rag.retrieve_hybrid(s, "idempotency keys retries", user_id=a, top_k=5)
             rows = (await s.execute(select(SemanticEmbedding).where(SemanticEmbedding.user_id == a))).scalars().all()
-            return first, copy, other_owner, again, rows
-    first, copy, other_owner, again, rows = asyncio.run(run())
-    assert first >= 1 and copy == 0 and other_owner == first and again == first
-    assert len([r for r in rows if r.chunk_level == "child"]) == first
+            return first, copy, other_owner, again, rows, hits
+    first, copy, other_owner, again, rows, hits = asyncio.run(run())
+    assert first >= 1 and copy == first and other_owner == first and again == first
+    assert len([r for r in rows if r.chunk_level == "child"]) == 2 * first
+    assert len(hits) == first                                   # the duplicate document's copy is collapsed
+    assert {h["user_id"] for h in hits} == {a}
 
 
 def test_legacy_chunker_still_available(db, monkeypatch):

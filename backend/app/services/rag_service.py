@@ -43,7 +43,8 @@ EVIDENCE_TTL_S = 300
 def _evidence_fingerprint(query: str, top_k: int, include_public: bool, source_types: Optional[List[str]]) -> str:
     import hashlib
     from app.core.config import settings
-    norm = " ".join(query.lower().split())
+    from app.services.query_normalization import cache_key_text
+    norm = cache_key_text(query)
     # The ranking settings are part of the key: changing the reranker must not serve evidence ranked the old way.
     ranking = [getattr(settings, "RAG_RERANKER", "none"), getattr(settings, "RAG_RERANK_MIN_RELATIVE", 0.0)]
     raw = json.dumps([norm, top_k, include_public, sorted(source_types or []), ranking], separators=(",", ":"))
@@ -192,6 +193,16 @@ async def _lexical_rows_inner(db: AsyncSession, stmt, terms: List[str], limit: i
     return scored[:limit]
 
 
+def _collapse_near_dups(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The same passage stored under two documents (re-uploads) is returned once, the better-ranked copy."""
+    from app.core.telemetry import metrics_registry
+    from app.services.near_duplicates import collapse
+    kept = collapse(hits)
+    if len(kept) < len(hits):
+        metrics_registry.incr("rag.near_duplicate_dropped", len(hits) - len(kept))
+    return kept
+
+
 def _searchable():
     """Parent rows (whole sections kept for context) are never search results. NULL = row from before R3."""
     return or_(SemanticEmbedding.chunk_level.is_(None), SemanticEmbedding.chunk_level != "parent")
@@ -250,9 +261,11 @@ class RAGService:
         source_type: str,
         source_id: Optional[str],
         text: str,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        pages: Optional[List[str]] = None,
     ) -> int:
-        """Chunks, embeds, and stores semantic embeddings in the database."""
+        """Chunks, embeds, and stores semantic embeddings in the database.
+        `pages` (PDF text per page) adds page_start/page_end to each chunk's metadata for citations."""
         from app.core.config import settings
         from app.services import chunking
 
@@ -286,17 +299,18 @@ class RAGService:
             except Exception as e:
                 logger.debug(f"[RAGService] Cleanup prior embeddings skipped: {e}")
 
-        # Dedupe: skip chunks this owner already has (e.g. the same notes uploaded twice under another name).
-        owner_cond = (SemanticEmbedding.user_id == str(user_id)) if user_id else SemanticEmbedding.user_id.is_(None)
-        hashes = list({h for *_, h in pieces})
-        known = set((await db.execute(
-            select(SemanticEmbedding.content_hash).where(owner_cond, SemanticEmbedding.content_hash.in_(hashes))
-        )).scalars().all()) if hashes else set()
-        pieces = [pc for pc in pieces if pc[3] not in known]
-        skipped = len(hashes) - len({pc[3] for pc in pieces})
-        if not pieces:
-            logger.info(f"[RAGService] {source_type} id={source_id}: every chunk already indexed for this owner")
-            return 0
+        # Dedupe within this document only. Copies in the owner's OTHER documents are kept: each document owns
+        # its chunks, so deleting one copy never removes the other's content (R8). Retrieval returns one copy
+        # of near-identical chunks (_collapse_near_dups).
+        seen_hashes: set = set()
+        unique = []
+        for pc in pieces:
+            if pc[3] in seen_hashes:
+                continue
+            seen_hashes.add(pc[3])
+            unique.append(pc)
+        skipped = len(pieces) - len(unique)
+        pieces = unique
 
         # Parent rows: one per section piece that has more than one child. They hold context, not vectors.
         meta = dict(metadata or {})
@@ -320,6 +334,16 @@ class RAGService:
                 chunk_level="parent", section_path=p_path or None, content_hash=chunking.content_hash(ptext),
             ))
 
+        locator = chunking.PageLocator(pages) if pages else None
+
+        def _chunk_meta(chunk_text: str) -> str:
+            if locator is None:
+                return meta_str
+            span = locator.locate(re.sub(r"^\[[^\]\n]*\]\s*", "", chunk_text))   # body only, not the heading path
+            if span is None:
+                return meta_str
+            return json.dumps({**meta, "page_start": span[0], "page_end": span[1]})
+
         # Batch embed all chunks
         embeddings, embed_model = await embedding_service.get_batch_embeddings_with_model([pc[0] for pc in pieces])
         to_mirror = []
@@ -337,7 +361,7 @@ class RAGService:
                 tsv_content=precomputed_tokens,
                 embedding_json=json.dumps(emb),
                 embedding_model=embed_model,
-                metadata_json=meta_str,
+                metadata_json=_chunk_meta(chunk),
                 chunk_level="child" if chunker == "structured" else None,
                 parent_id=parent_ids.get(p_idx) if p_idx is not None else None,
                 section_path=path or None,
@@ -390,7 +414,8 @@ class RAGService:
         stmt = stmt.where(and_(*conditions))
 
         top_results = []
-        for r, score in await _scored_vector_rows(db, stmt, query, min_similarity, top_k):
+        # Twice as many as needed, so near-copies (re-uploads) can be collapsed and still fill top_k.
+        for r, score in await _scored_vector_rows(db, stmt, query, min_similarity, top_k * 2):
             try:
                 meta = json.loads(r.metadata_json) if r.metadata_json else {}
             except Exception:
@@ -413,7 +438,7 @@ class RAGService:
             logger.info("[RAGService] Semantic similarity returned 0 results. Triggering PostgreSQL FTS fallback...")
             top_results = await self.retrieve_fts(db, query, user_id, top_k, include_public=include_public)
 
-        return top_results
+        return _collapse_near_dups(top_results)[:top_k]
 
     async def retrieve_fts(
         self,
@@ -444,7 +469,7 @@ class RAGService:
         stmt = stmt.where(_searchable())
 
         scored_records = []
-        for r, score in await _lexical_rows(db, stmt, query, top_k):
+        for r, score in await _lexical_rows(db, stmt, query, top_k * 2):
             scored_records.append({
                 "id": str(r.id),
                 "text": r.chunk_text,
@@ -457,7 +482,7 @@ class RAGService:
                 "retrieval_method": "fts_fallback",
                 "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
             })
-        return scored_records
+        return _collapse_near_dups(scored_records)[:top_k]
 
     async def fetch_parents(self, db: AsyncSession, hits: List[Dict[str, Any]],
                             user_id: Optional[str] = None, include_public: bool = False) -> Dict[str, str]:
@@ -552,7 +577,9 @@ class RAGService:
         LLD v1.3 Item 36: Hybrid pgvector + FTS retrieval with strict tenant/ACL filtering
         applied BEFORE ranking and result return.
         """
-        if not query or not query.strip():
+        from app.services.query_normalization import expand_abbreviations, normalize_query
+        query = normalize_query(query)
+        if not query:
             return []
 
         # LLD #38: tenant-scoped, versioned evidence cache. The key is a fingerprint of the query and
@@ -573,7 +600,8 @@ class RAGService:
                 metrics_registry.incr("cache.evidence_hit")
                 return cached
             metrics_registry.incr("cache.evidence_miss")
-        result_chunks = await self._retrieve_hybrid_uncached(db, query, effective_owner, top_k, include_public, source_types)
+        result_chunks = await self._retrieve_hybrid_uncached(db, expand_abbreviations(query), effective_owner, top_k,
+                                                             include_public, source_types)
         if effective_owner and cache_fp and cache_version is not None:
             try:
                 await redis_cache.set_versioned_evidence(str(effective_owner), cache_fp, result_chunks, cache_version,
@@ -645,7 +673,7 @@ class RAGService:
         if method in ("fusion", "cross-encoder"):
             n = max(top_k, int(getattr(settings, "RAG_RERANK_CANDIDATES", 20) or 20))
             with _timed("rag.fuse", **{"rag.vector_hits": len(vec_candidates), "rag.fts_hits": len(fts_candidates)}):
-                pool = self.reciprocal_rank_fusion(vec_candidates[:n], fts_candidates[:n])[:n]
+                pool = _collapse_near_dups(self.reciprocal_rank_fusion(vec_candidates[:n], fts_candidates[:n])[:n])
             from app.services.reranking import rerank
             with _timed("rag.rerank", **{"rag.reranker": method, "rag.candidates": len(pool)}):
                 return await rerank(query, pool, top_k, method,
@@ -653,7 +681,8 @@ class RAGService:
                                     getattr(settings, "RAG_RERANK_MODEL_DIR", "") or "")
 
         with _timed("rag.fuse", **{"rag.vector_hits": len(vec_candidates), "rag.fts_hits": len(fts_candidates)}):
-            fused = self.reciprocal_rank_fusion(vec_candidates[: top_k * 2], fts_candidates[: top_k * 2])
+            fused = _collapse_near_dups(self.reciprocal_rank_fusion(vec_candidates[: top_k * 2],
+                                                                    fts_candidates[: top_k * 2]))
         return fused[:top_k]
 
 

@@ -25,7 +25,7 @@ def _pick_vision_model(preferred_model: Optional[str] = None):
 
     # Determine dedicated Gemini vision model (avoid TTS voice models for screenshot OCR)
     gemini_model = "gemini-3.8-flash"
-    if "argon" in model_lower or "4-argon" in model_lower:
+    if "carbon" in model_lower or "argon" in model_lower:
         gemini_model = "gemini-3.8-flash"
     elif "3.5" in model_lower or "3.8" in model_lower or "flash-lite" in model_lower:
         gemini_model = "gemini-3.5-flash-lite"

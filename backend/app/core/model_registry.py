@@ -54,23 +54,23 @@ class ModelRegistry:
     def _init_default_models(self):
         models = [
             ModelMetadata(
-                id="gpt-6-astra",
-                provider="openai",
-                real_api_model="gpt-6.1-terra",
-                display_name="GPT-6 Astra (Recommended #1)",
-                context_window=128000,
-                cost_per_m_in=2.50,
-                cost_per_m_out=10.00,
-                recommended_rank=1
-            ),
-            ModelMetadata(
-                id="gemini-4-argon",
+                id="gemini-4-carbon",
                 provider="google",
                 real_api_model="gemini-3.8-flash",
-                display_name="Gemini 4 Argon (Recommended #2)",
+                display_name="Gemini 4 Carbon (Recommended)",
                 context_window=1000000,
                 cost_per_m_in=0.075,
                 cost_per_m_out=0.30,
+                recommended_rank=1
+            ),
+            ModelMetadata(
+                id="gpt-6.3-astra",
+                provider="openai",
+                real_api_model="gpt-6.1-terra",
+                display_name="GPT-6.3 Astra",
+                context_window=128000,
+                cost_per_m_in=2.50,
+                cost_per_m_out=10.00,
                 recommended_rank=2
             ),
             ModelMetadata(
@@ -84,20 +84,20 @@ class ModelRegistry:
                 recommended_rank=3
             ),
             ModelMetadata(
-                id="claude-fable-5.1",
+                id="claude-fable-5.2",
                 provider="anthropic",
                 real_api_model="claude-sonnet-5-5",
-                display_name="Claude Fable 5.1 (High Reasoning)",
+                display_name="Claude Fable 5.2 (High Reasoning)",
                 context_window=200000,
                 cost_per_m_in=3.00,
                 cost_per_m_out=15.00,
                 recommended_rank=4
             ),
             ModelMetadata(
-                id="gpt-6.1-sol",
+                id="gpt-6.2-sol",
                 provider="openai",
                 real_api_model="gpt-6-luna",
-                display_name="GPT-6.1 Sol",
+                display_name="GPT-6.2 Sol",
                 context_window=128000,
                 cost_per_m_in=0.15,
                 cost_per_m_out=0.60,

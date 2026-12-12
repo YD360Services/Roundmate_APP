@@ -1,33 +1,31 @@
 // Unified Model Definitions & Hierarchy (synchronized with Sutra AI Web)
 const MODEL_OPTIONS = [
-  // 1. GPT 6 Astra (Recommended #1)
+  // 1. Gemini 4 Carbon (Recommended)
   {
-    value: 'gpt-6-astra',
-    label: 'GPT 6 Astra',
-    provider: 'GPT',
-    recommendedFor: 'Primary recommended engine: screen understanding, system design, and real-time spoken answers.',
-    isRecommended: true,
-    category: 'quality',
-    latencyMs: 'Real-Time',
-    tags: [
-      { text: 'Recommended #1', variant: 'recommended' },
-      { text: 'Screen & Voice', variant: 'reasoning' },
-      { text: 'Real-Time', variant: 'fast' },
-    ]
-  },
-  // 2. Gemini 4 Argon (Recommended #2)
-  {
-    value: 'gemini-4-argon',
-    label: 'Gemini 4 Argon',
+    value: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
     provider: 'Gemini',
-    recommendedFor: 'Multimodal dialogue analysis, real-time live audio responses, and rapid interview Q&A.',
+    recommendedFor: 'Recommended engine: multimodal dialogue analysis, real-time live audio responses, and rapid interview Q&A.',
     isRecommended: true,
     category: 'fast',
     latencyMs: 'Ultra-Fast',
     tags: [
-      { text: 'Recommended #2', variant: 'recommended' },
+      { text: 'Recommended', variant: 'recommended' },
       { text: 'Multimodal', variant: 'reasoning' },
       { text: 'Ultra-Fast', variant: 'fast' },
+    ]
+  },
+  // 2. GPT 6.3 Astra
+  {
+    value: 'gpt-6.3-astra',
+    label: 'GPT 6.3 Astra',
+    provider: 'GPT',
+    recommendedFor: 'Screen understanding, system design, and real-time spoken answers.',
+    category: 'quality',
+    latencyMs: 'Real-Time',
+    tags: [
+      { text: 'Screen & Voice', variant: 'reasoning' },
+      { text: 'Real-Time', variant: 'fast' },
     ]
   },
   // 3. Gemini 3.8 Flash
@@ -43,10 +41,10 @@ const MODEL_OPTIONS = [
       { text: 'Ultra-Fast', variant: 'fast' },
     ]
   },
-  // 4. Claude Fable 5.1
+  // 4. Claude Fable 5.2
   {
-    value: 'claude-fable-5.1',
-    label: 'Claude Fable 5.1',
+    value: 'claude-fable-5.2',
+    label: 'Claude Fable 5.2',
     provider: 'Claude',
     recommendedFor: 'Hybrid deep reasoning, elite software engineering, and structured STAR interview responses.',
     category: 'quality',
@@ -56,10 +54,10 @@ const MODEL_OPTIONS = [
       { text: 'Elite Coding', variant: 'coding' },
     ]
   },
-  // 5. GPT-6.1 Sol
+  // 5. GPT-6.2 Sol
   {
-    value: 'gpt-6.1-sol',
-    label: 'GPT-6.1 Sol',
+    value: 'gpt-6.2-sol',
+    label: 'GPT-6.2 Sol',
     provider: 'GPT',
     recommendedFor: 'Difficult coding, algorithms, system design, and deep technical architecture.',
     category: 'quality',
@@ -511,7 +509,7 @@ async function applySessionConfig(config) {
   if (config.model) {
     const modelSelect = document.getElementById('setup-model-select');
     if (modelSelect) {
-      const normalizedModel = config.model || 'gpt-6-astra';
+      const normalizedModel = config.model || 'gemini-4-carbon';
       modelSelect.value = normalizedModel;
     }
   }

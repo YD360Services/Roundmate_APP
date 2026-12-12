@@ -72,6 +72,51 @@ def memory() -> Dict[str, float]:
         return {"rss_mb": 0.0, "peak_rss_mb": 0.0, "private_mb": 0.0, "threads": float(threading.active_count())}
 
 
+_CGROUP_V2 = "/sys/fs/cgroup"
+_CGROUP_V1 = "/sys/fs/cgroup/memory"
+
+
+def _read_int(path: str) -> Optional[int]:
+    try:
+        with open(path, encoding="ascii") as f:
+            raw = f.read().strip()
+        return None if raw in ("", "max") else int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _stat_value(path: str, key: str) -> int:
+    try:
+        with open(path, encoding="ascii") as f:
+            for line in f:
+                name, _, val = line.partition(" ")
+                if name == key:
+                    return int(val)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def container_memory(root: Optional[str] = None) -> Optional[Dict[str, float]]:
+    """The container's memory, all processes together (web + CPU child), from cgroups: used_mb, limit_mb, free_mb.
+    "Used" is the working set (usage minus inactive file cache, the number the OOM killer acts on, as in Docker
+    and Kubernetes). None when there is no cgroup memory limit (local dev, or an unlimited container)."""
+    v2 = root or _CGROUP_V2
+    usage, limit = _read_int(os.path.join(v2, "memory.current")), _read_int(os.path.join(v2, "memory.max"))
+    inactive = _stat_value(os.path.join(v2, "memory.stat"), "inactive_file")
+    if usage is None or limit is None:
+        v1 = root or _CGROUP_V1
+        usage = _read_int(os.path.join(v1, "memory.usage_in_bytes"))
+        limit = _read_int(os.path.join(v1, "memory.limit_in_bytes"))
+        inactive = _stat_value(os.path.join(v1, "memory.stat"), "total_inactive_file")
+        if limit is not None and limit >= 1 << 60:      # v1 reports "unlimited" as a huge number
+            limit = None
+    if usage is None or limit is None or limit <= 0:
+        return None
+    used = max(0, usage - inactive)
+    return {"used_mb": used / _MB, "limit_mb": limit / _MB, "free_mb": (limit - used) / _MB}
+
+
 def process_start_epoch() -> Optional[float]:
     """When the OS started this process (so startup time includes interpreter start and imports)."""
     try:
