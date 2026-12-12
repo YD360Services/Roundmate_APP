@@ -279,6 +279,7 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
         "prompt_chars": len(sys_prompt) + len(context_prompt),
         "intent": (ctx_dict.get("question_classification") or {}).get("primary_label"),
         "resolution": ctx_dict.get("pronoun_resolution"),
+        "manifest": (ctx_dict.get("source_manifest") or {}).get("retrieval") or None,
         "fingerprint": _hashlib.sha256(
             "\x1f".join([resolved_model, sys_prompt, context_prompt]).encode("utf-8")
         ).hexdigest(),
@@ -350,7 +351,7 @@ async def _stream_answer_over_websocket(
                             is_provisional=is_provisional, status=status,
                             provider=provider_of(gen_meta["model"] or ""), model_id=gen_meta["model"],
                             context_fingerprint=gen_meta["fingerprint"], answer_text=answer_text,
-                            validation_status=validation_status,
+                            validation_status=validation_status, source_manifest=gen_meta.get("manifest"),
                         )
                     if is_provisional:
                         # The outcome may have been decided before this row existed (LLD #45).
@@ -414,7 +415,8 @@ async def _stream_answer_over_websocket(
         from app.services.ai_service import stream_llm_with_failover
         built = inputs or await _build_generation_inputs(session_id, question, model)
         sys_prompt, context_prompt, resolved_model = built["sys_prompt"], built["context_prompt"], built["model"]
-        for _k in ("model", "allow_first_person_claims", "user_id", "prompt_chars", "intent", "resolution", "fingerprint"):
+        for _k in ("model", "allow_first_person_claims", "user_id", "prompt_chars", "intent", "resolution", "fingerprint",
+                   "manifest"):
             gen_meta[_k] = built.get(_k)
         if record is not None:
             record["fingerprint"] = gen_meta["fingerprint"]
@@ -441,7 +443,16 @@ async def _stream_answer_over_websocket(
             }
         }, client_ws=client_ws)
 
-        async for chunk in stream_llm_with_failover(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model):
+        from app.pipeline import answer as answer_pipeline
+        if answer_pipeline.enabled():
+            # R7 phase 3: provisional answers route as live_provisional (no hedging), finals as live_answer.
+            a_state = answer_pipeline.AnswerState(question=question, is_provisional=is_provisional,
+                                                  requested_model=resolved_model)
+            answer_pipeline.route(answer_pipeline.classify(a_state), sys_prompt)
+            llm_iter = answer_pipeline.generate(a_state, context_prompt, sys_prompt)
+        else:
+            llm_iter = stream_llm_with_failover(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model)
+        async for chunk in llm_iter:
             # STALE TOKEN GUARD: if prediction or generation was superseded/cancelled mid-stream, abort immediately
             chk_q_v, chk_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
             if chk_g_v != version or _generation_versions.get(session_id, 0) != version:
@@ -1454,6 +1465,33 @@ async def record_asr_usage(user_id: Optional[str], session_id: str, provider: Op
 
 
 FENCE_CHECK_S = 5.0
+# While a live-session socket is open, the owner's session token is marked active this often, so the
+# server-side idle limit (SESSION_IDLE_TIMEOUT_MINUTES) never signs a candidate out mid-interview, even
+# when they don't touch the app and no REST call is made. Well under the 30-minute limit.
+LIVE_ACTIVITY_INTERVAL_S = 120.0
+
+
+async def mark_live_session_activity(user_id: Optional[str]) -> None:
+    """Slide the idle window of the user's session token because a live session is running.
+    Only the authenticated principal's user id is used. Best effort: a DB error never affects the stream."""
+    if not user_id:
+        return
+    try:
+        uid = uuid.UUID(str(user_id))
+    except (ValueError, TypeError):
+        return
+    try:
+        from app.db.database import SessionLocal
+        from app.db.models import User
+        from app.core.session_tokens import mark_session_activity
+        async with SessionLocal() as db_session:
+            user = await db_session.get(User, uid)
+            if user is not None and user.active_session_token and mark_session_activity(user):
+                await db_session.commit()
+    except Exception as e:
+        logger.debug("live-session activity mark failed: %s", type(e).__name__)
+
+
 
 
 async def _still_owner(session_id: str, principal: Optional[dict]) -> bool:
@@ -1653,6 +1691,12 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
     principal["_connect_marks"] = marks
     conn_state: Dict[str, Any] = principal  # same dict; non-optional so the closure below type-checks
 
+    async def _live_activity():
+        # An open live session is activity: keep the session token alive while the socket is open.
+        while True:
+            await mark_live_session_activity(user_id)
+            await asyncio.sleep(LIVE_ACTIVITY_INTERVAL_S)
+
     async def _fence_watch():
         while True:
             await asyncio.sleep(FENCE_CHECK_S)
@@ -1677,12 +1721,14 @@ async def run_websocket_proxy(client_ws: WebSocket, session_id: str):
     _mr.incr("ws.connections_opened")
     watchdog = asyncio.create_task(_duration_watchdog())
     fence_task = asyncio.create_task(_fence_watch())
+    activity_task = asyncio.create_task(_live_activity())
     meter_task = asyncio.create_task(meter.run(client_ws)) if meter is not None else None
     try:
         await _run_websocket_proxy_inner(client_ws, session_id, principal)
     finally:
         watchdog.cancel()
         fence_task.cancel()
+        activity_task.cancel()
         if meter_task is not None:
             meter_task.cancel()
             if meter is not None:
@@ -1710,7 +1756,14 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
             while True:
                 getter = asyncio.ensure_future(outbound_queue.get())
                 slow = asyncio.ensure_future(outbound_queue.slow_client.wait())
-                done, _ = await asyncio.wait({getter, slow}, return_when=asyncio.FIRST_COMPLETED)
+                try:
+                    done, _ = await asyncio.wait({getter, slow}, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError:
+                    # asyncio.wait does not cancel what it waits on: without this, every closed session left
+                    # these two tasks (and its queue) pending forever.
+                    getter.cancel()
+                    slow.cancel()
+                    raise
                 if slow in done:
                     getter.cancel()
                     await _close_slow_client(client_ws, session_id)

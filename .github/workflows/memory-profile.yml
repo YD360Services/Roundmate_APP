@@ -1,0 +1,77 @@
+name: Backend memory profile (Memray + tracemalloc)
+
+# Run by hand from the Actions tab (Memray only runs on Linux/macOS, so this is where it runs).
+# Produces flamegraphs for startup and for the server under the load test, a leak view (memory still held at
+# exit, Python allocators traced), Memray stats, a tracemalloc by-line report, and the load-test results.
+# Uses a simulated LLM provider and a fake Deepgram: no secrets, no provider calls.
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "Quick load test (about 1 minute) instead of the full one (about 4 minutes)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "memray==1.21.0"
+
+      - name: Startup profile
+        run: |
+          mkdir -p profile
+          python -m memray run --force -o profile/startup.bin scripts/profiling/startup_probe.py
+          python -m memray flamegraph --force -o profile/startup-flamegraph.html profile/startup.bin
+          python -m memray stats profile/startup.bin > profile/startup-stats.txt
+
+      - name: Load test under Memray (leak mode)
+        env:
+          PYTHONMALLOC: malloc
+          LT_SERVER_PYTHON_ARGS: "-m memray run --force --trace-python-allocators -o profile/server.bin"
+        run: |
+          python scripts/loadtest/run.py ${{ inputs.quick && '--quick' || '' }} | tee profile/loadtest-memray.txt
+          python -m memray flamegraph --force --leaks -o profile/server-leaks-flamegraph.html profile/server.bin
+          python -m memray flamegraph --force -o profile/server-flamegraph.html profile/server.bin
+          python -m memray stats profile/server.bin > profile/server-stats.txt
+
+      - name: Load test with tracemalloc (normal allocator, real timings)
+        env:
+          LT_TRACEMALLOC: "1"
+        run: |
+          python scripts/loadtest/run.py ${{ inputs.quick && '--quick' || '' }} | tee profile/loadtest.txt
+          cp scripts/loadtest/.work/tracemalloc.txt profile/
+          cp scripts/loadtest/.work/results-*.json profile/
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Load test'; echo '```'; cat profile/loadtest.txt 2>/dev/null; echo '```'
+            echo '## Startup (Memray stats)'; echo '```'; head -40 profile/startup-stats.txt 2>/dev/null; echo '```'
+            echo '## tracemalloc: top lines still held'; echo '```'; head -35 profile/tracemalloc.txt 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: memory-profile
+          path: backend/profile/
+          retention-days: 14

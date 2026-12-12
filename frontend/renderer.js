@@ -6006,6 +6006,9 @@ async function verifySessionOnStartup() {
       const data = await res.json();
       if (data.valid) {
         showSetupWizard();
+      } else if (data.reason === 'idle_timeout') {
+        // The backend's 30-minute inactivity limit expired while the app was closed.
+        signOutForInactivity({ notifyServer: false });
       } else {
         console.log('[Stealth Sync] Session invalid on backend. Logging out.');
         logoutLocalUser();
@@ -6020,10 +6023,12 @@ async function verifySessionOnStartup() {
   }
 }
 
-function showSyncPage() {
+// opts.autoSync === false: show the sign-in page without opening the browser (after an inactivity
+// sign-out the user is away, so popping a browser window open would be unexpected).
+function showSyncPage(opts) {
   if (setupSyncView) setupSyncView.style.display = 'flex';
   if (setupStepsWrapper) setupStepsWrapper.style.display = 'none';
-  triggerBrowserSync();
+  if (!(opts && opts.autoSync === false)) triggerBrowserSync();
 }
 
 function showSetupWizard() {
@@ -6143,7 +6148,10 @@ setInterval(async () => {
       });
       if (res.ok) {
         const data = await res.json();
-        if (!data.valid) {
+        if (!data.valid && data.reason === 'idle_timeout') {
+          console.log('[Stealth Sync] Session timed out on the backend after inactivity. Logging out.');
+          signOutForInactivity({ notifyServer: false });
+        } else if (!data.valid) {
           console.log('[Stealth Sync] Session invalidated by another login. Logging out.');
           logoutLocalUser();
         }
@@ -6288,7 +6296,7 @@ if (settingsCloseBtn) {
   });
 }
 
-function logoutLocalUser() {
+function logoutLocalUser(opts) {
   console.log('[Stealth Logout] Logging out account...');
   try {
     localStorage.removeItem('stealth_user_email');
@@ -6304,7 +6312,7 @@ function logoutLocalUser() {
   if (isRecording) {
     stopRecording();
   }
-  showSyncPage();
+  showSyncPage(opts);
 }
 
 if (settingsLogoutBtn) {
@@ -6334,6 +6342,158 @@ if (settingsDashboardBtn) {
     }
   });
 }
+
+// ── Inactivity sign-out (30 minutes; logic in idle-timeout.js) ─────────────────────────
+// Input in this window or anywhere on the machine resets the timer; a running live session counts as
+// activity, so it never signs the user out mid-interview. A warning with "Stay signed in" shows 2 minutes
+// before; the sign-out clears the tokens (here and on the server) and returns to the sign-in page.
+let idleTracker = null;
+let idleWarningEl = null;
+let idleWarningTextEl = null;
+let lastIdleState = { systemIdleSeconds: null, liveSocketOpen: false };
+
+function isSignedInLocally() {
+  return Boolean(safeGetItem('stealth_user_email') && safeGetItem('stealth_login_token'));
+}
+
+function isLiveSessionRunning() {
+  return document.body.classList.contains('stealth-active')
+    || (typeof isRecording !== 'undefined' && isRecording)
+    || Boolean(lastIdleState.liveSocketOpen);
+}
+
+function formatIdleCountdown(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}:${String(s % 60).padStart(2, '0')}` : `${s}s`;
+}
+
+function hideIdleWarning() {
+  if (idleWarningEl) idleWarningEl.style.display = 'none';
+}
+
+function showIdleWarning(msLeft) {
+  if (!idleWarningEl) {
+    idleWarningEl = document.createElement('div');
+    idleWarningEl.id = 'idle-warning-overlay';
+    idleWarningEl.setAttribute('role', 'alertdialog');
+    idleWarningEl.setAttribute('aria-labelledby', 'idle-warning-title');
+    idleWarningEl.style.cssText = 'position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,0.6);padding:12px;';
+    const card = document.createElement('div');
+    card.style.cssText = 'max-width:300px;width:100%;background:#fff;color:#0f172a;border-radius:14px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,0.3);font-family:inherit;text-align:center;';
+    const title = document.createElement('div');
+    title.id = 'idle-warning-title';
+    title.textContent = 'Still there?';
+    title.style.cssText = 'font-weight:700;font-size:14px;margin-bottom:6px;';
+    idleWarningTextEl = document.createElement('div');
+    idleWarningTextEl.style.cssText = 'font-size:12px;color:#475569;margin-bottom:12px;line-height:1.4;';
+    const stay = document.createElement('button');
+    stay.type = 'button';
+    stay.textContent = 'Stay signed in';
+    stay.style.cssText = 'width:100%;padding:8px;border:none;border-radius:10px;background:#0d9488;color:#fff;font-weight:600;font-size:12px;cursor:pointer;margin-bottom:6px;';
+    stay.addEventListener('click', () => { if (idleTracker) idleTracker.recordActivity(); hideIdleWarning(); });
+    const leave = document.createElement('button');
+    leave.type = 'button';
+    leave.textContent = 'Sign out';
+    leave.style.cssText = 'width:100%;padding:7px;border:1px solid #e2e8f0;border-radius:10px;background:#fff;color:#334155;font-weight:600;font-size:12px;cursor:pointer;';
+    leave.addEventListener('click', () => {
+      hideIdleWarning();
+      if (idleTracker) { idleTracker.broadcastSignout('manual'); idleTracker.stop(); idleTracker = null; }
+      signOutDesktopSession({ reason: 'manual' });
+    });
+    card.append(title, idleWarningTextEl, stay, leave);
+    idleWarningEl.appendChild(card);
+    document.body.appendChild(idleWarningEl);
+  }
+  idleWarningTextEl.textContent = `You've been inactive for almost 30 minutes. For your security, you'll be signed out in ${formatIdleCountdown(msLeft)}.`;
+  idleWarningEl.style.display = 'flex';
+}
+
+// Ends the session on the server (proving the token; identity comes from it, not the body) and locally.
+async function signOutDesktopSession({ reason, notifyServer = true }) {
+  const token = safeGetItem('stealth_login_token');
+  if (notifyServer && token) {
+    try {
+      const base = (window.electronAPI && window.electronAPI.getBackendUrl && (await window.electronAPI.getBackendUrl())) || 'https://round-mate-ai.onrender.com';
+      await fetch(`${base}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ user_id: USER_ID, login_token: token }),
+      });
+    } catch (_) { /* offline: the server's own idle limit ends it */ }
+  }
+  hideIdleWarning();
+  if (reason === 'idle') {
+    logoutLocalUser({ autoSync: false });
+    if (syncStatusMsg) {
+      syncStatusMsg.style.color = '#b45309';
+      syncStatusMsg.textContent = window.RoundMateIdle
+        ? window.RoundMateIdle.IDLE_SIGNOUT_MESSAGE
+        : 'You were signed out after 30 minutes of inactivity.';
+    }
+  } else {
+    logoutLocalUser();
+  }
+}
+
+function signOutForInactivity(opts) {
+  if (idleTracker) { idleTracker.stop(); idleTracker = null; }
+  signOutDesktopSession({ reason: 'idle', notifyServer: !(opts && opts.notifyServer === false) });
+}
+
+function startIdleTracker() {
+  const Idle = window.RoundMateIdle;
+  if (!Idle) return null;
+  let channel = null;
+  try { if (typeof BroadcastChannel !== 'undefined') channel = new BroadcastChannel(Idle.CHANNEL_NAME); } catch (_) { channel = null; }
+  return Idle.createIdleTracker({
+    storage: window.localStorage,
+    channel,
+    isPaused: isLiveSessionRunning,
+    onWarningChange: (msLeft) => { if (msLeft === null) hideIdleWarning(); else showIdleWarning(msLeft); },
+    onSignout: (reason, fromOtherWindow) => {
+      if (idleTracker) { idleTracker.stop(); idleTracker = null; }
+      signOutDesktopSession({ reason, notifyServer: !fromOtherWindow });
+    },
+    // Keeps the backend's idle limit on the session token in step (at most once a minute).
+    onHeartbeat: () => {
+      (async () => {
+        const base = (window.electronAPI && window.electronAPI.getBackendUrl && (await window.electronAPI.getBackendUrl())) || 'https://round-mate-ai.onrender.com';
+        await fetch(`${base}/api/v1/auth/activity`, { method: 'POST', headers: getAuthHeaders() });
+      })().catch(() => { /* offline: next one */ });
+    },
+  });
+}
+
+(function initIdleSignout() {
+  if (!window.RoundMateIdle) return;
+  const onActivity = () => { if (idleTracker) idleTracker.recordActivity(); };
+  window.RoundMateIdle.ACTIVITY_EVENTS.forEach((evt) => window.addEventListener(evt, onActivity, { passive: true, capture: true }));
+  window.addEventListener('storage', (e) => { if (idleTracker) idleTracker.handleStorageEvent(e.key, e.newValue); });
+
+  setInterval(() => {
+    if (!isSignedInLocally()) {
+      if (idleTracker) { idleTracker.stop(); idleTracker = null; }
+      hideIdleWarning();
+      return;
+    }
+    if (!idleTracker) idleTracker = startIdleTracker(); // signing in starts a fresh 30 minutes
+    if (idleTracker) idleTracker.tick();
+  }, 1000);
+
+  // System-wide input and the live socket state come from the main process (powerMonitor).
+  const pollIdleState = async () => {
+    if (!window.electronAPI || !window.electronAPI.getIdleState || !isSignedInLocally()) return;
+    try {
+      const st = await window.electronAPI.getIdleState();
+      lastIdleState = st || lastIdleState;
+      if (idleTracker && st && typeof st.systemIdleSeconds === 'number') {
+        idleTracker.noteActivityAt(Date.now() - st.systemIdleSeconds * 1000);
+      }
+    } catch (_) { /* main process busy: try again */ }
+  };
+  setInterval(pollIdleState, 15000);
+})();
 
 window._opacityPreviewTimeout = null;
 window._isPreviewingOpacity = false;

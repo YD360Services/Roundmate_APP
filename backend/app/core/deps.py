@@ -9,7 +9,7 @@ import logging
 from app.core.config import settings
 from app.core.security import decode_access_token, decode_token_claims, is_token_revoked
 from app.core.context import set_user_id, set_tenant_id
-from app.core.session_tokens import lookup_values, session_expired, upgrade_legacy
+from app.core.session_tokens import lookup_values, mark_session_activity, session_expired, upgrade_legacy
 from app.db.database import get_db
 from app.db.models import User, AdminEmail, Session as SessionModel
 
@@ -27,7 +27,10 @@ async def _user_from_session_token(token: str, db: AsyncSession) -> Optional[Use
     if user and session_expired(user):
         return None
     if user:
-        if upgrade_legacy(user, token):
+        # An accepted request is activity: slide the idle window (written at most once a minute).
+        changed = upgrade_legacy(user, token)
+        changed = mark_session_activity(user) or changed
+        if changed:
             try:
                 await db.commit()
             except Exception:

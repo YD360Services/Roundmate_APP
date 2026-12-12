@@ -1,0 +1,48 @@
+{"id": "q01", "kind": "keyword", "query": "How would you design a rate limiter with a token bucket in Redis?", "relevant": {"note-rate-limit": 2}}
+{"id": "q02", "kind": "keyword", "query": "Explain consistent hashing and virtual nodes", "relevant": {"note-consistent-hashing": 2, "note-load-balancing": 1}}
+{"id": "q03", "kind": "keyword", "query": "What does the CAP theorem say about partitions?", "relevant": {"note-cap": 2}}
+{"id": "q04", "kind": "keyword", "query": "How do idempotency keys make retries safe?", "relevant": {"note-idempotency": 2, "res-northwind": 1, "note-delivery": 1}}
+{"id": "q05", "kind": "keyword", "query": "What is a circuit breaker and when does it go half-open?", "relevant": {"note-circuit-breaker": 2}}
+{"id": "q06", "kind": "keyword", "query": "Compare cache-aside, write-through and write-behind caching", "relevant": {"note-caching": 2}}
+{"id": "q07", "kind": "keyword", "query": "When should I add a composite B-tree index?", "relevant": {"note-indexing": 2}}
+{"id": "q08", "kind": "keyword", "query": "Exactly-once delivery in Kafka consumers", "relevant": {"note-delivery": 2, "res-northwind": 1}}
+{"id": "q09", "kind": "keyword", "query": "Round robin versus least connections load balancing", "relevant": {"note-load-balancing": 2}}
+{"id": "q10", "kind": "keyword", "query": "How do I use the STAR method for behavioural questions?", "relevant": {"note-star": 2}}
+{"id": "q11", "kind": "keyword", "query": "SQL or NoSQL for a payments system?", "relevant": {"note-sql-nosql": 2}}
+{"id": "q12", "kind": "personal", "query": "Tell me about your work at Northwind Payments", "relevant": {"res-northwind": 2, "proj-reconciliation": 1, "proj-memory-leak": 1, "proj-latency": 1}}
+{"id": "q13", "kind": "personal", "query": "What did you build at Bluefin Logistics?", "relevant": {"res-bluefin": 2}}
+{"id": "q14", "kind": "personal", "query": "Have you ever debugged a memory leak in production?", "relevant": {"proj-memory-leak": 2}}
+{"id": "q15", "kind": "personal", "query": "Walk me through a database migration you led", "relevant": {"proj-migration": 2}}
+{"id": "q16", "kind": "personal", "query": "How did you reduce API latency?", "relevant": {"proj-latency": 2}}
+{"id": "q17", "kind": "personal", "query": "Tell me about a conflict in your team and how you resolved it", "relevant": {"proj-conflict": 2, "note-star": 1}}
+{"id": "q18", "kind": "personal", "query": "What certifications do you hold?", "relevant": {"res-education": 2}}
+{"id": "q19", "kind": "personal", "query": "Which programming languages and tools do you know?", "relevant": {"res-skills": 2, "res-summary": 1}}
+{"id": "q20", "kind": "personal", "query": "Describe the reconciliation service you worked on", "relevant": {"proj-reconciliation": 2}}
+{"id": "q21", "kind": "personal", "query": "Have you built a feature flag system?", "relevant": {"proj-feature-flags": 2}}
+{"id": "q22", "kind": "jd", "query": "What are the requirements for the Lumen Health staff role?", "relevant": {"jd-requirements": 2, "jd-role": 1}}
+{"id": "q23", "kind": "jd", "query": "What does the claims platform team at Lumen Health do?", "relevant": {"jd-role": 2}}
+{"id": "q24", "kind": "jd", "query": "What are the interview rounds at Lumen Health?", "relevant": {"jd-interview": 2}}
+{"id": "q25", "kind": "paraphrase", "query": "How do you stop one client from overwhelming your service with too many calls?", "relevant": {"note-rate-limit": 2, "note-circuit-breaker": 1}}
+{"id": "q26", "kind": "paraphrase", "query": "Pods kept getting killed for running out of RAM, what was the cause?", "relevant": {"proj-memory-leak": 2}}
+{"id": "q27", "kind": "paraphrase", "query": "How do you stop a failing downstream dependency from taking your whole system down?", "relevant": {"note-circuit-breaker": 2}}
+{"id": "q28", "kind": "paraphrase", "query": "How do you switch databases without taking the site offline?", "relevant": {"proj-migration": 2}}
+{"id": "q29", "kind": "paraphrase", "query": "What happens to stored keys when you add another server to a sharded cache?", "relevant": {"note-consistent-hashing": 2}}
+{"id": "q30", "kind": "paraphrase", "query": "How do you prevent charging a customer twice when the client retries?", "relevant": {"note-idempotency": 2, "res-northwind": 1}}
+{"id": "q31", "kind": "paraphrase", "query": "How do you release new functionality gradually to a small share of users?", "relevant": {"proj-feature-flags": 2}}
+{"id": "q32", "kind": "paraphrase", "query": "What is your academic background?", "relevant": {"res-education": 2}}
+{"id": "q33", "kind": "heading", "query": "What is a dead letter queue used for?", "relevant": {"hb-dlq": 2}}
+{"id": "q34", "kind": "heading", "query": "How should a system handle backpressure?", "relevant": {"hb-backpressure": 2}}
+{"id": "q35", "kind": "heading", "query": "What is an error budget?", "relevant": {"hb-slo": 2}}
+{"id": "q36", "kind": "heading", "query": "How does distributed tracing help find slow requests?", "relevant": {"hb-tracing": 2}}
+{"id": "q37", "kind": "heading", "query": "Why can a read replica return stale data?", "relevant": {"hb-replica": 2}}
+{"id": "q38", "kind": "heading", "query": "How do you deal with a hot key in a sharded database?", "relevant": {"hb-hotkey": 2, "note-consistent-hashing": 1}}
+{"id": "q39", "kind": "heading", "query": "When should you use OAuth2 instead of API keys?", "relevant": {"hb-oauth": 2}}
+{"id": "q40", "kind": "heading", "query": "How should secrets be rotated?", "relevant": {"hb-secrets": 2}}
+{"id": "q41", "kind": "noisy", "query": "Tell me about improving the on-call rotation", "relevant": {"prep-oncall": 2}}
+{"id": "q42", "kind": "noisy", "query": "Describe a failed launch and the postmortem", "relevant": {"prep-failure": 2}}
+{"id": "q43", "kind": "noisy", "query": "Why do you want to join Lumen Health?", "relevant": {"prep-motivation": 2, "jd-role": 1}}
+{"id": "q44", "kind": "noisy", "query": "What questions will you ask the interviewer about reliability?", "relevant": {"prep-questions": 2}}
+{"id": "q45", "kind": "paraphrase", "query": "How do you stop one bad message from blocking everything behind it?", "relevant": {"hb-dlq": 2}}
+{"id": "q46", "kind": "paraphrase", "query": "How do you decide when to stop shipping features and fix stability?", "relevant": {"hb-slo": 2}}
+{"id": "q47", "kind": "duplicate", "query": "Compare caching strategies and rate limiting approaches", "relevant": {"note-caching": 2, "note-rate-limit": 2}}
+{"id": "q48", "kind": "duplicate", "query": "Circuit breakers and idempotent retries", "relevant": {"note-circuit-breaker": 2, "note-idempotency": 2}}

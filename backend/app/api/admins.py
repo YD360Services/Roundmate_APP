@@ -335,3 +335,43 @@ async def get_metrics(format: str = "json", admin: User = Depends(require_admin_
     if format == "prometheus":
         return PlainTextResponse(metrics_registry.prometheus_text(), media_type="text/plain; version=0.0.4")
     return {"metrics": metrics_registry.catalogue_view(), "uncatalogued": sorted(metrics_registry.uncatalogued)}
+
+
+class PublicSourceRequest(BaseModel):
+    url: str
+    label: Optional[str] = None
+
+
+@router.post("/admins/public-sources", status_code=status.HTTP_202_ACCEPTED)
+async def queue_public_source(body: PublicSourceRequest, admin: User = Depends(require_admin_user)):
+    """R6: queue one allowlisted public page for the shared pool. The URL must be https and its host on
+    PUBLIC_SOURCE_ALLOWLIST; robots.txt, rate limits and login/paywall checks run in the job."""
+    from app.core.job_queue import job_queue, public_source_id
+    from app.services.public_fetcher import FetchRefused, allowlist, check_url
+    try:
+        check_url(body.url, allowlist())
+    except FetchRefused as refused:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"refused: {refused.reason}")
+    job_id = await job_queue.enqueue(
+        "public_source_fetch", {"url": body.url, "requested_by": str(admin.id), "label": body.label},
+        idempotency_key=f"public_fetch:{public_source_id(body.url)}:{datetime.utcnow():%Y%m%d%H}",
+    )
+    logger.info(f"[Admin] public source queued admin_id={admin.id} job_id={job_id}")
+    return {"job_id": job_id, "source_id": public_source_id(body.url)}
+
+
+@router.delete("/admins/public-sources/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_public_source(source_id: str, admin: User = Depends(require_admin_user),
+                               db: AsyncSession = Depends(get_db)):
+    """R6: remove a public page's chunks and provenance from the shared pool."""
+    from sqlalchemy import delete
+    from app.db.models import SemanticEmbedding, SourceProvenance
+    if not source_id.startswith("web-"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not a public source")
+    await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.source_type == "public_web",
+                                                     SemanticEmbedding.source_id == source_id,
+                                                     SemanticEmbedding.user_id.is_(None)))
+    await db.execute(delete(SourceProvenance).where(SourceProvenance.document_id == source_id,
+                                                    SourceProvenance.access_scope == "public"))
+    await db.commit()
+    logger.info(f"[Admin] public source deleted admin_id={admin.id} source_id={source_id}")

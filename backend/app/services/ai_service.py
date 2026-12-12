@@ -1,19 +1,13 @@
-from google import genai
-from google.genai import types
 from app.core.config import settings
 import logging
 import time
 import openai
-try:
-    import anthropic as anthropic_sdk
-except ImportError:
-    anthropic_sdk = None  # type: ignore[assignment]
 import asyncio
 import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("roundmate.ai_service")
 
@@ -103,6 +97,40 @@ def is_gemini_disabled() -> bool:
     global _gemini_disabled
     return _gemini_disabled
 
+# Provider SDKs are big: anthropic adds ~40 MB and google.genai ~20 MB to the process, and take ~3 s and ~1 s
+# to import. Load them at startup only when their key is configured (so the first answer pays no import), and
+# otherwise on first use, e.g. when a key is set later (memory profile 2026-12-11, audits/).
+genai: Any = None
+types: Any = None
+anthropic_sdk: Any = None
+
+
+def _load_genai() -> Any:
+    global genai, types
+    if genai is None:
+        from google import genai as _genai
+        from google.genai import types as _types
+        genai, types = _genai, _types
+    return genai
+
+
+def _load_anthropic() -> Any:
+    global anthropic_sdk
+    if anthropic_sdk is None:
+        try:
+            import anthropic as _anthropic
+        except ImportError:
+            return None
+        anthropic_sdk = _anthropic
+    return anthropic_sdk
+
+
+if settings.GEMINI_API_KEY:
+    _load_genai()
+if settings.ANTHROPIC_API_KEY:
+    _load_anthropic()
+
+
 def disable_gemini():
     global _gemini_disabled
     _gemini_disabled = True
@@ -113,6 +141,7 @@ def get_gemini_client():
         return None
     if genai_client is None and settings.GEMINI_API_KEY:
         try:
+            _load_genai()
             genai_client = genai.Client(
                 api_key=settings.GEMINI_API_KEY,
                 http_options=types.HttpOptions(timeout=int(settings.LLM_REQUEST_TIMEOUT_S * 1000)),
@@ -171,6 +200,8 @@ def get_anthropic_client():
     global anthropic_client
     if anthropic_client is None and settings.ANTHROPIC_API_KEY:
         try:
+            if _load_anthropic() is None:
+                raise ImportError("anthropic SDK is not installed")
             anthropic_client = anthropic_sdk.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY, **_client_limits())
             logger.info("Anthropic (Claude) API Client initialized successfully.")
         except Exception as e:
@@ -207,46 +238,59 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
     def map_to_real_api_model(m: str) -> str:
         if not m:
             return ""
+        # "Opus" always means real Opus (an earlier audit fix; see test_opus_maps_to_opus_not_haiku), even
+        # though the registry entry for the "claude-opus-5-5" alias still lists claude-haiku-5-5 upstream.
+        if "opus" in m.lower():
+            return "claude-opus-5-5"
+        # The registry is the source of truth for the other aliases the apps send (the model picker ids).
+        from app.core.model_registry import model_registry
+        for key in (m, m.lower()):
+            meta = model_registry.get_model(key)
+            if meta is not None:
+                return meta.real_api_model
         ml = m.lower().replace(" ", "-")
 
-        # ── 1. Google Gemini Normalizer ──
-        # Gemini 4 Argon (Recommended #2) -> Google: gemini-3.8-flash
-        if "argon" in ml or "4-argon" in ml:
-            return "gemini-3.8-flash"
-        # Gemini 3.8 Flash -> Google: gemini-3.5-flash-lite
-        if "gemini-3.8" in ml or "3.8-flash" in ml or "3.8" in ml or "3.5" in ml or "flash-lite" in ml or "lite-tts" in ml:
-            return "gemini-3.5-flash-lite"
-        if "gemini" in ml:
-            return "gemini-3.8-flash"
+        # Provider family is decided by name first, so a bare version number ("3.5", "3.8") in a Claude,
+        # Qwen or other id can never send it to Gemini (that was the old "claude-3.5-sonnet" -> Gemini bug).
+        is_anthropic = any(x in ml for x in ("claude", "fable", "opus", "sonnet", "haiku"))
+        is_groq = "qwen" in ml or "gpt-oss" in ml or "oss-20b" in ml or "oss" in ml
+        is_xai = "grok" in ml
+        is_gemini = any(x in ml for x in ("gemini", "argon", "flash", "lite-tts"))
 
-        # ── 2. Anthropic Claude Normalizer ──
-        # Claude Fable 5.1 -> Anthropic: claude-sonnet-5-5
-        if "fable" in ml or "fable-5.1" in ml or "fable-5" in ml:
-            return "claude-sonnet-5-5"
-        # claude-opus-5-5 -> Anthropic: claude-opus-5-5
-        if "opus" in ml or "opus-5" in ml or "opus-5-5" in ml:
-            return "claude-opus-5-5"
-        if "sonnet" in ml or "3.7" in ml:
-            return "claude-sonnet-5-5"
-        if "claude" in ml or "haiku" in ml or "3.5" in ml:
+        # ── 1. Anthropic Claude ──
+        if is_anthropic:
+            if "fable" in ml:
+                return "claude-sonnet-5-5"
+            if "opus" in ml:
+                return "claude-opus-5-5"
+            if "sonnet" in ml or "3.7" in ml:
+                return "claude-sonnet-5-5"
             return "claude-haiku-5-5"
 
-        # ── 3. Groq LPU Normalizer ──
-        # GPT OSS (GPT OSS 20B) -> Groq LPU: openai/gpt-oss-120b
-        if "gpt-oss" in ml or "oss-20b" in ml or "oss" in ml:
+        # ── 2. Groq LPU ──
+        if is_groq:
+            if "qwen" in ml:
+                return "qwen/qwen3.8-27b"
             return "openai/gpt-oss-120b"
-        if "qwen" in ml:
-            return "qwen/qwen3.8-27b"
 
-        # ── 4. OpenAI 6-Series & Sol / Luna ──
-        # GPT 6 Astra (Recommended #1) -> OpenAI: gpt-6.1-terra
-        if any(x in ml for x in ["astra", "6-astra", "gpt-6-astra", "terra", "6.1-terra", "gpt-6.1-terra"]):
+        # ── 3. xAI Grok ── (before OpenAI: "grok-3-mini" contains "mini")
+        if is_xai:
+            if "mini" in ml:
+                return "grok-3-mini"
+            return "grok-3"
+
+        # ── 4. Google Gemini ── (before OpenAI: "gemini" contains "mini")
+        if is_gemini:
+            if "argon" in ml:
+                return "gemini-3.8-flash"
+            if "3.8" in ml or "3.5" in ml or "flash-lite" in ml or "lite-tts" in ml:
+                return "gemini-3.5-flash-lite"
+            return "gemini-3.8-flash"
+
+        # ── 5. OpenAI 6-series ──
+        if any(x in ml for x in ["astra", "terra"]):
             return "gpt-6.1-terra"
-        # 5. GPT-6.1 Sol (gpt-6.1-sol) -> OpenAI: gpt-6-luna
-        if any(x in ml for x in ["sol", "6.1-sol", "gpt-6.1-sol"]):
-            return "gpt-6-luna"
-        # GPT-6 Luna -> OpenAI: gpt-6-luna
-        if any(x in ml for x in ["luna", "6-luna", "gpt-6-luna", "5.6-luna"]):
+        if any(x in ml for x in ["sol", "luna"]):
             return "gpt-6-luna"
         if "4o-mini" in ml:
             return "gpt-4o-mini"
@@ -255,14 +299,11 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         if "mini" in ml or "gpt" in ml:
             return "gpt-6-luna"
 
-        # ── 5. xAI Grok Normalizer ──
-        if "grok-3-mini" in ml or "grok-mini" in ml or ("grok" in ml and "mini" in ml):
-            return "grok-3-mini"
-        if "grok" in ml:
-            return "grok-3"
+        # Bare version strings from old clients ("3.8", "3.5-flash") still mean Gemini Flash Lite.
+        if "3.8" in ml or "3.5" in ml:
+            return "gemini-3.5-flash-lite"
 
         # ── 6. Pass through all other model strings unchanged ──
-        # This preserves exact model names like gpt-4.1-mini, gpt-4o, gpt-4-turbo, etc.
         return m
 
     # 1. Respect model_lower if explicitly requested
@@ -278,7 +319,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         elif settings.GROQ_API_KEY:
             return settings.GROQ_MODEL or "openai/gpt-oss-120b"
         elif settings.OPENAI_API_KEY:
-            return "gpt-4o-mini"
+            return settings.OPENAI_MODEL or "gpt-6-luna"
         elif settings.ANTHROPIC_API_KEY:
             return "claude-haiku-4-5-20251001"
         return ""
@@ -286,7 +327,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
             return "gemini-3.6-flash"
         elif settings.OPENAI_API_KEY:
-            return "gpt-4o-mini"
+            return settings.OPENAI_MODEL or "gpt-6-luna"
         return "gemini-3.6-flash"
     else:
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
@@ -294,10 +335,11 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         elif settings.GROQ_API_KEY:
             return settings.GROQ_MODEL or "openai/gpt-oss-120b"
         elif settings.OPENAI_API_KEY:
-            return "gpt-4o-mini"
+            return settings.OPENAI_MODEL or "gpt-6-luna"
         return ""
 
-def failover_model_chain(requested: Optional[str], system_prompt: str = "") -> List[str]:
+def failover_model_chain(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None,
+                         needs_vision: bool = False) -> List[str]:
     """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
     default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
     output has reached the user yet, so switching models never splices two models into one answer."""
@@ -310,7 +352,7 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "") -> L
     if settings.GROQ_API_KEY:
         candidates.append(settings.GROQ_MODEL or "openai/gpt-oss-120b")
     if settings.OPENAI_API_KEY:
-        candidates.append("gpt-4o-mini")
+        candidates.append(settings.OPENAI_MODEL or "gpt-6-luna")
     if settings.ANTHROPIC_API_KEY:
         candidates.append("claude-haiku-5-5")
     if getattr(settings, "XAI_API_KEY", ""):
@@ -320,11 +362,43 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "") -> L
         resolved = resolve_model_by_task(cand, system_prompt)
         if resolved and resolved not in chain:
             chain.append(resolved)
+    from app.core.model_registry import model_registry
+    from app.routing import ModelChain, RouteFeatures, route, task_from_prompt
+    # Explicit task from the caller (R7); the prompt-keyword guess is only the fallback for old call sites.
+    task = task or task_from_prompt(system_prompt, requested or "")
+    if settings.SMART_ROUTING_ENABLED:
+        # Rules-based router (app/routing): user's choice first when healthy, then by measured first-token
+        # time, error rate, eval quality and (non-live tasks) price; backups spread across providers.
+        # Same candidates as below, so no new models.
+        features = RouteFeatures(
+            task=task,
+            requested_model=resolve_model_by_task(requested, system_prompt) if requested else "",
+            needs_vision=needs_vision,
+            candidates=tuple(chain),
+        )
+
+        def _cost(m: str) -> Optional[float]:
+            meta = model_registry.get_model(m)
+            return meta.cost_per_m_out if meta else None
+
+        def _vision(m: str) -> bool:
+            # The registry's vision flags are unset today, so fall back to the provider family: Groq's open models
+            # (gpt-oss, llama, qwen) are text-only; Gemini, GPT-4o/5+, Claude and Grok read images.
+            meta = model_registry.get_model(m)
+            if meta and meta.supports_vision:
+                return True
+            return provider_of(m) != "groq" and "tts" not in m.lower()
+
+        return route(features, provider_of=provider_of, is_healthy=model_registry.is_model_healthy,
+                     cost_of=_cost, supports_vision=_vision,
+                     hedging=bool(getattr(settings, "LLM_HEDGING_ENABLED", False))).models
     # Health-aware (LLD #43): models whose provider/model circuit is open move to the back,
     # so they are only tried if every healthy option already failed.
-    from app.core.model_registry import model_registry
     healthy = [m for m in chain if model_registry.is_model_healthy(provider_of(m), m)]
-    return healthy + [m for m in chain if m not in healthy]
+    legacy = ModelChain(healthy + [m for m in chain if m not in healthy])
+    legacy.reasons = (f"task:{task}", "legacy")
+    legacy.task = task
+    return legacy
 
 
 def provider_of(model: str) -> str:
@@ -343,6 +417,8 @@ def provider_of(model: str) -> str:
 
 def record_model_outcome(model: str, ok: bool, exc: Optional[BaseException] = None) -> None:
     from app.core.model_registry import model_registry
+    from app.routing import route_stats
+    route_stats.record_outcome(model, ok)
     provider = provider_of(model)
     if ok:
         model_registry.record_success(provider, model)
@@ -355,10 +431,82 @@ def record_model_outcome(model: str, ok: bool, exc: Optional[BaseException] = No
     model_registry.record_failure(provider, model, error_code=code)
 
 
-async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False):
+async def _first_token(prompt: str, system_prompt: str, candidate: str, response_json: bool):
+    """Start one model's stream and wait for its first chunk. Returns (stream, first, ms) or (stream, None, ms)
+    for an empty answer. Raises whatever the provider raised."""
+    t = time.perf_counter()
+    stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
+    try:
+        first = await stream.__anext__()
+    except StopAsyncIteration:
+        return stream, None, (time.perf_counter() - t) * 1000.0
+    return stream, first, (time.perf_counter() - t) * 1000.0
+
+
+async def _close_quietly(task: "asyncio.Task") -> None:
+    """Cancel a losing attempt; if it already produced a first chunk, close its stream. Nothing of it is shown."""
+    if not task.done():
+        task.cancel()
+    try:
+        res = await task
+    except BaseException:
+        return
+    try:
+        await res[0].aclose()
+    except BaseException:
+        pass
+
+
+async def _hedged_first_token(prompt: str, system_prompt: str, primary: str, backup: str, hedge_ms: int,
+                              response_json: bool):
+    """R7 hedging, before any visible output: start the primary; if it has no first token by hedge_ms, start the
+    backup too. The first to produce a token wins; the other is cancelled and never shown.
+    Returns (winner, stream, first, ms, failures) where failures lists (model, exc) for attempts that raised;
+    winner is None when both failed."""
+    from app.core.telemetry import metrics_registry
+    tasks = {asyncio.ensure_future(_first_token(prompt, system_prompt, primary, response_json)): primary}
+    failures: List[Tuple[str, BaseException]] = []
+    done, _ = await asyncio.wait(set(tasks), timeout=hedge_ms / 1000.0)
+    if not done:
+        metrics_registry.incr("llm.hedge_started")
+        tasks[asyncio.ensure_future(_first_token(prompt, system_prompt, backup, response_json))] = backup
+    elif next(iter(done)).exception() is not None:
+        # The primary failed before the hedge time: the backup is simply the next failover, start it now.
+        tasks[asyncio.ensure_future(_first_token(prompt, system_prompt, backup, response_json))] = backup
+    pending = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                model = tasks[t]
+                exc = t.exception()
+                if exc is not None:
+                    failures.append((model, exc))
+                    continue
+                stream, first, ms = t.result()
+                for other in pending:
+                    await _close_quietly(other)
+                for other in done:
+                    if other is not t and other.exception() is None:
+                        await _close_quietly(other)
+                if model == backup:
+                    metrics_registry.incr("llm.hedge_won")
+                return model, stream, first, ms, failures
+        return None, None, None, 0.0, failures
+    except BaseException:
+        for t in tasks:
+            await _close_quietly(t)
+        raise
+
+
+async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optional[str] = None,
+                                   response_json: bool = False, task: Optional[str] = None,
+                                   chain: Optional[List[str]] = None):
     """Like stream_llm, but if a model fails BEFORE its first token, the next healthy provider's model
     starts the answer instead. Once a token has been yielded the model is fixed for this generation;
-    a later failure raises LLMStreamInterruptedError (never splices a second model into one answer)."""
+    a later failure raises LLMStreamInterruptedError (never splices a second model into one answer).
+    `task` (R7) tells the router what this call is; `chain` lets a caller pass a plan it already routed.
+    With hedging on, a live answer whose primary is slow races its first backup (first token wins)."""
     from app.core.telemetry import metrics_registry, span_tracer
     last_exc: Optional[BaseException] = None
     t0 = time.perf_counter()
@@ -369,25 +517,48 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
     attrs: Dict[str, Any] = {"llm.requested_model": model or "", "llm.failovers": 0, "llm.chunks": 0}
     status = "error"
     try:
-        for candidate in failover_model_chain(model, system_prompt) or [model or ""]:
-            stream = stream_llm(prompt, system_prompt, model=candidate, response_json=response_json)
+        if not chain:
+            chain = (failover_model_chain(model, system_prompt, task=task) if task
+                     else failover_model_chain(model, system_prompt)) or [model or ""]
+        remaining = list(chain)
+        hedge_ms = getattr(chain, "hedge_after_ms", None)
+        while remaining:
+            if hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedged" not in attrs:
+                attrs["llm.hedged"] = True
+                primary, backup = remaining[0], remaining[1]
+                remaining = remaining[2:]
+                winner, stream, first, cand_ms, failures = await _hedged_first_token(
+                    prompt, system_prompt, primary, backup, int(hedge_ms), response_json)
+                for failed_model, exc in failures:
+                    last_exc = exc
+                    record_model_outcome(failed_model, ok=False, exc=exc)
+                    metrics_registry.incr("llm.failover_before_first_token")
+                    attrs["llm.failovers"] += 1
+                if winner is None:
+                    continue
+                candidate = winner
+            else:
+                candidate = remaining.pop(0)
+                try:
+                    stream, first, cand_ms = await _first_token(prompt, system_prompt, candidate, response_json)
+                except (LLMUnavailableError, Exception) as exc:
+                    last_exc = exc
+                    record_model_outcome(candidate, ok=False, exc=exc)
+                    logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
+                    metrics_registry.incr("llm.failover_before_first_token")
+                    attrs["llm.failovers"] += 1
+                    continue
             attrs["llm.model"] = candidate
             attrs["llm.provider"] = provider_of(candidate) if candidate else ""
-            try:
-                first = await stream.__anext__()
-            except StopAsyncIteration:
+            if first is None:
                 record_model_outcome(candidate, ok=True)
                 status = "ok"
                 return
-            except (LLMUnavailableError, Exception) as exc:
-                last_exc = exc
-                record_model_outcome(candidate, ok=False, exc=exc)
-                logger.warning(f"[LLM] {candidate} failed before first token ({type(exc).__name__}); trying next provider")
-                metrics_registry.incr("llm.failover_before_first_token")
-                attrs["llm.failovers"] += 1
-                continue
             record_model_outcome(candidate, ok=True)
             first_ms = (time.perf_counter() - t0) * 1000.0
+            from app.routing import route_stats
+            # Per-model first-token time counts from this model's own start, not earlier failed attempts.
+            route_stats.record_ttft(candidate, cand_ms)
             metrics_registry.observe("llm.first_token_ms", first_ms)
             attrs["llm.first_token_ms"] = round(first_ms, 1)
             attrs["llm.chunks"] += 1
@@ -409,6 +580,32 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
     finally:
         span_tracer.record_span("llm.stream", start_ns, time.time_ns(), status=status, attributes=attrs,
                                 parent_span_id=parent, trace_id=trace)
+        _log_route_decision(chain or [], model, system_prompt, attrs, status, trace)
+
+
+def _log_route_decision(chain: List[str], requested: Optional[str], system_prompt: str,
+                        attrs: Dict[str, Any], status: str, trace_id: Optional[str]) -> None:
+    """Queue one route_decisions row (model ids, reason codes and timings only; never content)."""
+    try:
+        from app.routing import decision_log, task_from_prompt
+        reasons = tuple(getattr(chain, "reasons", ()) or ())
+        answered = attrs.get("llm.first_token_ms") is not None   # a model actually produced tokens
+        decision_log.record(
+            trace_id=trace_id or None,
+            task=getattr(chain, "task", "") or task_from_prompt(system_prompt, requested or ""),
+            routing_mode="smart" if settings.SMART_ROUTING_ENABLED else "legacy",
+            policy_version=getattr(chain, "policy_version", "") or None,
+            requested_model=requested or None,
+            chain=",".join(m for m in chain if m) or None,
+            reasons=",".join(reasons) or None,
+            model_used=(attrs.get("llm.model") or None) if answered else None,
+            provider=(attrs.get("llm.provider") or None) if answered else None,
+            failovers=int(attrs.get("llm.failovers") or 0),
+            first_token_ms=attrs.get("llm.first_token_ms"),
+            status=status,
+        )
+    except Exception as exc:   # logging must never break an answer
+        logger.debug(f"[Routing] decision not logged ({type(exc).__name__})")
 
 
 @dataclass

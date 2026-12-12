@@ -327,36 +327,26 @@ def followup_cache_key(session_id: str) -> str:
     return f"rm:session:{session_id}:followup_prep"
 
 
-_CHARS_PER_TOKEN = 4  # rough estimate; good enough for a budget, not for billing
-
 # Trim order when over budget (LLD #39): lowest value per token goes first. Conversation history
-# keeps its most recent end; documents keep their beginning.
+# keeps its most recent end; documents keep their beginning. Tokens are estimated by app.core.tokens.
 _TRIM_ORDER = ("followups", "transcript", "history", "knowledge", "jd", "resume")
 _KEEP_TAIL = {"transcript", "history"}
 
 
-def _trim(body: str, max_chars: int, keep_tail: bool) -> str:
-    if len(body) <= max_chars:
-        return body
-    if max_chars <= 1:
-        return ""
-    keep = max_chars - 1  # the "…" marker counts toward the budget
-    return ("…" + body[-keep:]) if keep_tail else (body[:keep] + "…")
-
-
 def fit_context_to_budget(parts: Dict[str, str], token_budget: int) -> Dict[str, str]:
     """Shrink sections, lowest-priority first, until the estimated tokens fit the budget."""
-    budget_chars = max(0, int(token_budget) * _CHARS_PER_TOKEN)
+    from app.core.tokens import count_tokens, trim_to_tokens
     out = {k: (v or "") for k, v in parts.items()}
-    over = sum(len(v) for v in out.values()) - budget_chars
+    sizes = {k: count_tokens(v) for k, v in out.items()}
+    over = sum(sizes.values()) - max(0, int(token_budget))
     for key in _TRIM_ORDER:
         if over <= 0:
             break
         body = out.get(key, "")
         if not body:
             continue
-        out[key] = _trim(body, max(0, len(body) - over), key in _KEEP_TAIL)
-        over -= len(body) - len(out[key])
+        out[key] = trim_to_tokens(body, max(0, sizes[key] - over), key in _KEEP_TAIL)
+        over -= sizes[key] - count_tokens(out[key])
     return out
 
 
@@ -396,7 +386,8 @@ def build_context_message(
         "transcript": "" if _is_empty(transcript) else transcript.strip(),
         "followups": "" if _is_empty(followup_prep) else followup_prep.strip(),
     }
-    fixed_tokens = (len(question or "") + (0 if _is_empty(role_info) else len(role_info)) + 40) // _CHARS_PER_TOKEN
+    from app.core.tokens import count_tokens
+    fixed_tokens = count_tokens(question or "") + (0 if _is_empty(role_info) else count_tokens(role_info)) + 10
     budget = int(token_budget if token_budget is not None else settings.CONTEXT_TOKEN_BUDGET)
     parts = fit_context_to_budget(parts, max(0, budget - fixed_tokens))
     sections = [today_line(now)]

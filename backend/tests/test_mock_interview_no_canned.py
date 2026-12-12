@@ -31,9 +31,20 @@ EVAL_BODY = {"history": [{"question": "Q", "answer": "A"}]}
 CHAIN = ["model-a", "model-b", "model-c"]
 
 
+@pytest.fixture(autouse=True)
+def _no_agent(monkeypatch):
+    """These tests cover the plain-generation fallback; the tool-calling agent has its own tests
+    (test_agent.py). Make the agent step aside so nothing here can reach a real provider."""
+    import app.services.agent as agent
+
+    async def unavailable(*args, **kwargs):
+        raise agent.AgentError("agent disabled in this test")
+    monkeypatch.setattr(agent, "run_agent", unavailable)
+
+
 def _patch_llm(monkeypatch, result, calls=None):
     """result: one value for every model, or a dict model -> value. Exceptions are raised."""
-    monkeypatch.setattr(mock_mod, "failover_model_chain", lambda requested, system_prompt="": list(CHAIN))
+    monkeypatch.setattr(mock_mod, "failover_model_chain", lambda requested, system_prompt="", **kw: list(CHAIN))
 
     async def fake_call_llm(prompt, system_prompt, model=None, **kwargs):
         if calls is not None:

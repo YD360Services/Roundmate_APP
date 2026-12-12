@@ -65,13 +65,16 @@ def test_document_chunks_share_one_model_even_if_provider_fails_midway(monkeypat
     monkeypatch.setattr(es.settings, "OPENAI_API_KEY", "test-not-real")
     calls = {"n": 0}
 
-    async def flaky(cls, text, model):
+    async def flaky(cls, texts, model):
         calls["n"] += 1
         if model == es.OPENAI_EMBED_MODEL and calls["n"] > 1:
             raise RuntimeError("provider died")
-        return es._deterministic_hash_vector(text) if model == es.LOCAL_HASH_MODEL else [0.1] * es.DEFAULT_EMBEDDING_DIM
+        return [[0.1] * es.DEFAULT_EMBEDDING_DIM for _ in texts]
 
-    monkeypatch.setattr(es.EmbeddingService, "embed_with_model", classmethod(flaky))
+    monkeypatch.setattr(es, "EMBED_BATCH_SIZE", 1)            # first batch succeeds, the rest fail
+    monkeypatch.setattr(es.EmbeddingService, "embed_many_with_model", classmethod(flaky))
+    from app.core.model_registry import ModelRegistry
+    monkeypatch.setattr(ModelRegistry, "compute_retry_delay_with_jitter", staticmethod(lambda attempt, *a, **k: 0.0))
     vectors, model = asyncio.run(es.EmbeddingService.get_batch_embeddings_with_model(["a b c", "d e f", "g h i"]))
     assert model == es.LOCAL_HASH_MODEL and len(vectors) == 3
 

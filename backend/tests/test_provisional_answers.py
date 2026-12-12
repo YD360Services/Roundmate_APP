@@ -28,7 +28,7 @@ def env(monkeypatch):
                 "allow_first_person_claims": True, "user_id": None, "prompt_chars": 10,
                 "intent": None, "resolution": None, "fingerprint": state["fingerprint"]}
 
-    async def fake_stream(prompt, system_prompt, model=None, response_json=False):
+    async def fake_stream(prompt, system_prompt, model=None, response_json=False, **kw):
         llm_calls.append(prompt)
         for c in state["chunks"]:
             if state["gate"] is not None:

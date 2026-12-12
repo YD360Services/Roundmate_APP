@@ -111,8 +111,11 @@ class AnswerProvenanceService:
         answer_text: Optional[str] = None,
         superseded_by_id: Optional[str] = None,
         validation_status: Optional[str] = None,
+        source_manifest: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Idempotent write to answer_generations table."""
+        """Idempotent write to answer_generations table. `source_manifest` (R5) holds ids only, never text."""
+        import json as _json
+        manifest_json = _json.dumps(source_manifest, separators=(",", ":"), default=str) if source_manifest else None
         from sqlalchemy import select
         from app.db.models import AnswerGeneration
 
@@ -130,6 +133,8 @@ class AnswerProvenanceService:
                 existing.superseded_by_id = superseded_by_id
             if validation_status is not None:
                 existing.validation_status = validation_status
+            if manifest_json is not None:
+                existing.source_manifest = manifest_json
             if status == "completed":
                 existing.completed_at = datetime.utcnow()
         else:
@@ -148,6 +153,7 @@ class AnswerProvenanceService:
                     superseded_by_id=superseded_by_id,
                     answer_text=answer_text,
                     validation_status=validation_status,
+                    source_manifest=manifest_json,
                     completed_at=datetime.utcnow() if status == "completed" else None,
                 )
             )

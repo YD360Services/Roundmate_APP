@@ -40,12 +40,22 @@ async def lifespan(app: FastAPI):
     # Connect to Redis / Valkey (falls back to in-memory LRU if REDIS_URL is unset)
     await redis_cache.connect()
     from app.core.job_queue import job_queue
-    await job_queue.start_workers()
+    # Jobs run here unless a separate worker service (backend/worker.py) consumes the Valkey queue instead.
+    if settings.RUN_JOBS_IN_WEB or not settings.REDIS_URL:
+        await job_queue.start_workers()
+    else:
+        logger.info("Background jobs are handled by the separate worker service (RUN_JOBS_IN_WEB=false)")
     # LLD #61: retry transcript writes that failed while Postgres was unreachable (bounded buffer).
     import asyncio as _asyncio
     from app.core.reliability import flush_loop
     _reliability_task = _asyncio.create_task(flush_loop())
     app.state.reliability_task = _reliability_task
+    # Model routing: write buffered route_decisions rows in the background (never on the answer path).
+    from app.routing import decision_log as _route_log
+    _route_log_task = _asyncio.create_task(_route_log.flush_loop())
+    # R7: eval quality scores for the router, reloaded from model_quality every 10 minutes.
+    from app.routing.quality import refresh_loop as _quality_refresh
+    _quality_task = _asyncio.create_task(_quality_refresh())
     
     # LLD #9/#50: bring the schema to this build's Alembic head before serving (no paid Pre-Deploy needed).
     # A failure stops startup, so Render keeps the previous deploy live.
@@ -70,13 +80,32 @@ async def lifespan(app: FastAPI):
     from app.api.websockets import install_sigterm_drain_notice
     install_sigterm_drain_notice()
 
+    # Memory, threads and startup time as metrics (Prometheus /metrics + admin catalogue), sampled every 15 s.
+    from app.core import process_stats as _proc
+    _proc.record_startup()
+    _proc_task = _asyncio.create_task(_proc.sample_loop())
+
     yield
+
+    _proc_task.cancel()
     
     # Shutdown actions
     logger.info("Cleaning up backend resources...")
     from app.api.websockets import graceful_drain_websockets
     await graceful_drain_websockets()
     # LLD #61: stop the retry loop and make one last attempt to save buffered transcript rows.
+    from app.services import cpu_pool as _cpu_pool
+    _cpu_pool.shutdown()
+    _route_log_task.cancel()
+    _quality_task.cancel()
+    try:
+        await _route_log_task
+    except BaseException:
+        pass
+    try:
+        await _route_log.flush()
+    except Exception:
+        pass
     _reliability_task.cancel()
     try:
         await _reliability_task

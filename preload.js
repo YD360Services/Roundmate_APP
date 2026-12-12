@@ -107,6 +107,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateUserTokens: (tokens) => ipcRenderer.invoke('update-user-tokens', tokens),
   onAccountSynced: (cb) => ipcRenderer.on('account-synced', (_, data) => cb(data)),
   onForceLogout: (cb) => ipcRenderer.on('force-logout', () => cb()),
+  // Inactivity sign-out: system-wide idle seconds and whether a live-session socket is open.
+  getIdleState: () => ipcRenderer.invoke('get-idle-state'),
 
   // ── Deep Link Session Handler ─────────────────────────────────────
   // Fires when the app is opened via roundmate://start-session?... or sutra://start-session?... deep link

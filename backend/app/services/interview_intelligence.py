@@ -60,10 +60,10 @@ class InterviewPatternAggregator:
 
     @classmethod
     def anonymize_text(cls, text: str) -> str:
-        clean = cls._EMAIL_RE.sub("[REDACTED_EMAIL]", text or "")
-        clean = cls._URL_RE.sub("[REDACTED_URL]", clean)
-        clean = cls._PHONE_RE.sub("[REDACTED_PHONE]", clean)
-        clean = cls._DIGITS_RE.sub("[REDACTED_NUMBER]", clean)
+        # R6: shared recognizers (email, URL, IBAN, Luhn-checked cards, Verhoeff-checked Aadhaar, SSN, PAN, IP,
+        # street addresses, phones), then any remaining 6+ digit run, as before.
+        from app.core.pii import redact
+        clean, _ = redact(text or "", digit_runs=True)
         return " ".join(clean.split()).strip()
 
     @classmethod

@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 
+_LOG_PII_KINDS = {"CARD", "AADHAAR", "SSN", "PAN", "IBAN"}
+
+
 class RedactingLogFilter(logging.Filter):
     _PATTERNS = [
         (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1[REDACTED_TOKEN]"),
@@ -23,6 +26,10 @@ class RedactingLogFilter(logging.Filter):
         out = text
         for pat, repl in cls._PATTERNS:
             out = pat.sub(repl, out)
+        # R6: checksum-gated identifiers only. Phones and plain digit runs are left alone here, because logs are
+        # full of ids, epoch timestamps and byte counts that would look like them.
+        from app.core.pii import redact
+        out, _ = redact(out, kinds=_LOG_PII_KINDS)
         return out
 
     def filter(self, record: logging.LogRecord) -> bool:

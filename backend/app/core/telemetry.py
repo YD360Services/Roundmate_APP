@@ -26,6 +26,7 @@ class MetricsRegistry:
         from app.core.metric_catalog import CATALOG
         self.counters: Dict[str, int] = {n: 0 for n, d in CATALOG.items() if d.kind == "counter"}
         self.histograms: Dict[str, List[float]] = {n: [] for n, d in CATALOG.items() if d.kind == "histogram"}
+        self.gauges: Dict[str, float] = {}
         self.uncatalogued: set = set()
 
     def _check(self, name: str) -> None:
@@ -45,6 +46,11 @@ class MetricsRegistry:
         if len(bucket) > 1000:
             del bucket[: len(bucket) - 1000]
 
+    def set_gauge(self, name: str, value: float) -> None:
+        """Current value (memory, threads, startup time): replaced on each sample, not accumulated."""
+        self._check(name)
+        self.gauges[name] = float(value)
+
     def percentile(self, name: str, q: float) -> float:
         vals = sorted(self.histograms.get(name, []))
         if not vals:
@@ -58,6 +64,7 @@ class MetricsRegistry:
         return {
             "counters": dict(self.counters),
             "p95_ms": {k: self.p95(k) for k in self.histograms},
+            "gauges": dict(self.gauges),
             "uncatalogued": sorted(self.uncatalogued),
         }
 
@@ -70,6 +77,8 @@ class MetricsRegistry:
                                    "description": d.description, "alert": d.alert}
             if d.kind == "counter":
                 row["value"] = self.counters.get(name, 0)
+            elif d.kind == "gauge":
+                row["value"] = self.gauges.get(name)
             else:
                 vals = self.histograms.get(name, [])
                 row.update(count=len(vals), p50=self.percentile(name, 0.5), p95=self.p95(name))
@@ -80,10 +89,14 @@ class MetricsRegistry:
         """Prometheus exposition format (counters as *_total, histograms as summary quantiles)."""
         from app.core.metric_catalog import CATALOG
         lines: List[str] = []
-        for name in sorted(set(self.counters) | set(self.histograms)):
+        for name in sorted(set(self.counters) | set(self.histograms) | set(self.gauges)):
             prom = "roundmate_" + name.replace(".", "_")
             d = CATALOG.get(name)
-            if name in self.histograms:
+            if name in self.gauges:
+                lines.append(f"# HELP {prom} {d.description if d else 'uncatalogued'}")
+                lines.append(f"# TYPE {prom} gauge")
+                lines.append(f"{prom} {self.gauges[name]}")
+            elif name in self.histograms:
                 lines.append(f"# HELP {prom} {d.description if d else 'uncatalogued'}")
                 lines.append(f"# TYPE {prom} summary")
                 for q in (0.5, 0.95):

@@ -1,0 +1,36 @@
+{
+ "_about": "Offline retrieval baseline (local hash embedder). Regenerate with `python scripts/eval_rag.py --update-baseline` after a change that raises it.",
+ "embedding_model": "local:hash-v2@768",
+ "chunker": "structured",
+ "retrievers": {
+  "vector": {
+   "recall@5": 0.4774,
+   "mrr": 0.3594,
+   "ndcg@5": 0.3859
+  },
+  "fts": {
+   "recall@5": 0.8576,
+   "mrr": 0.7535,
+   "ndcg@5": 0.7609
+  },
+  "hybrid": {
+   "recall@5": 0.8576,
+   "mrr": 0.7257,
+   "ndcg@5": 0.7461
+  },
+  "hybrid_fusion": {
+   "recall@5": 0.8576,
+   "mrr": 0.8236,
+   "ndcg@5": 0.817
+  },
+  "hybrid_fusion_t": {
+   "recall@5": 0.7622,
+   "mrr": 0.809,
+   "ndcg@5": 0.7694
+  }
+ },
+ "context": {
+  "ctx_recall_primary": 0.8438,
+  "ctx_precision": 0.6024
+ }
+}

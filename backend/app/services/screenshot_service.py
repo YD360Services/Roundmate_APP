@@ -1,6 +1,4 @@
 from typing import Optional
-from google import genai
-from google.genai import types
 from app.core.config import settings
 from app.services.ai_service import (
     get_gemini_client,
@@ -149,6 +147,7 @@ async def analyze_screenshot(image_bytes: bytes, system_prompt: str, model: Opti
     if provider == "gemini":
         try:
             import asyncio
+            from google.genai import types  # only on this path: the SDK is large (ai_service)
             loop = asyncio.get_event_loop()
             log_file = log_prompt(
                 provider="gemini",

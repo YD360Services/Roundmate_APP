@@ -128,12 +128,13 @@ class _AnswerContext:
     __slots__ = (
         "session", "session_uuid", "latest_question", "mode",
         "custom_prompts", "context_message", "stored_introduction",
-        "allow_first_person_claims", "context_fingerprint", "has_background",
+        "allow_first_person_claims", "context_fingerprint", "has_background", "source_manifest",
     )
 
     def __init__(self, session, session_uuid, latest_question, mode,
                  custom_prompts, context_message, stored_introduction,
-                 allow_first_person_claims=True, context_fingerprint="", has_background=True):
+                 allow_first_person_claims=True, context_fingerprint="", has_background=True,
+                 source_manifest=None):
         self.session = session
         self.session_uuid = session_uuid
         self.latest_question = latest_question
@@ -144,6 +145,7 @@ class _AnswerContext:
         self.allow_first_person_claims = allow_first_person_claims
         self.context_fingerprint = context_fingerprint
         self.has_background = has_background
+        self.source_manifest = source_manifest
 
     def system_prompt(self, output: str, headline: bool = False, prepare_followups: bool = False) -> str:
         return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline,
@@ -354,6 +356,7 @@ async def _prepare_answer_context(
         allow_first_person_claims=bool(ans_meta.get("allow_first_person_claims", True)),
         context_fingerprint=context.get("context_fingerprint", ""),
         has_background=has_candidate_background(context),
+        source_manifest=(context.get("source_manifest") or {}).get("retrieval") or None,
     )
 
 
@@ -485,6 +488,7 @@ async def generate_answer(
                 context_fingerprint=ctx.context_fingerprint,
                 answer_text=answer,
                 validation_status="passed" if val_res["valid"] else "flagged",
+                source_manifest=ctx.source_manifest,
             )
         except Exception as usage_err:
             logger.debug(f"Failed to record token usage in /answer: {usage_err}")
@@ -561,12 +565,21 @@ async def generate_answer_stream(
 
     import time as _time
     stream_t0 = _time.perf_counter()
-    llm_stream = stream_llm_with_failover(
-        prompt=ctx.context_message,
-        system_prompt=sys_prompt,
-        model=payload.model,
-        response_json=False,  # plain-text stream (sub-1s TTFT)
-    )
+    from app.pipeline import answer as answer_pipeline
+    if answer_pipeline.enabled():
+        # R7 phase 3: explicit routing task (live_answer / screenshot), one plan up front, hedging for live answers.
+        a_state = answer_pipeline.AnswerState(question=ctx.latest_question or "", mode=ctx.mode,
+                                              requested_model=payload.model)
+        answer_pipeline.route(answer_pipeline.classify(a_state), sys_prompt)
+        llm_stream = answer_pipeline.generate(a_state, ctx.context_message, sys_prompt,
+                                              stream_fn=stream_llm_with_failover)
+    else:
+        llm_stream = stream_llm_with_failover(
+            prompt=ctx.context_message,
+            system_prompt=sys_prompt,
+            model=payload.model,
+            response_json=False,  # plain-text stream (sub-1s TTFT)
+        )
     # Pull the first chunk before the response starts so "no provider available" becomes a
     # 503 problem response (handled in main.py) instead of a half-open stream. Never canned text.
     try:
@@ -745,6 +758,7 @@ async def generate_answer_stream(
                                     context_fingerprint=ctx.context_fingerprint,
                                     answer_text=answer,
                                     validation_status="passed" if val_res["valid"] else "flagged",
+                                    source_manifest=ctx.source_manifest,
                                 )
                                 await db_session.commit()
                         except Exception as t_err:

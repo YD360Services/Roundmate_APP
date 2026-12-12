@@ -5,6 +5,7 @@ LLD v1.3 Items 47, 48 & 49: Valkey/ARQ-Compatible Background Job Queue & Privacy
 - Isolates queue workload from live session keys.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -414,6 +415,12 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                         await db.execute(delete(SemanticEmbedding).where(SemanticEmbedding.user_id == str(user_id)))
                         from app.services.rag_service import _bump_corpus
                         await _bump_corpus(str(user_id))
+                        from app.db.models import MockInterviewState
+                        try:
+                            await db.execute(delete(MockInterviewState).where(
+                                MockInterviewState.user_id == _uuid.UUID(str(user_id))))
+                        except ValueError:
+                            pass   # not a UUID: no mock-interview rows can belong to it
                         await db.execute(delete(CandidateProject).where(CandidateProject.user_id == str(user_id)))
                         await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))
                         await db.execute(delete(Notification).where(Notification.user_id == str(user_id)))
@@ -539,7 +546,7 @@ async def _finish_deletion_request(request_id: Optional[str], status: str, store
 
 
 # Only these source types may be stored without an owner (curated, non-personal shared corpora).
-PUBLIC_SOURCE_TYPES = {"interview_bank"}
+PUBLIC_SOURCE_TYPES = {"interview_bank", "public_web"}
 
 
 def content_checksum(text: str) -> str:
@@ -577,13 +584,21 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
     from app.db import database
     from app.db.models import SemanticEmbedding
     from app.services.rag_service import rag_service
+    from pydantic import ValidationError
+    from app.schemas.ingestion import DocumentIngestionJob
     if database.SessionLocal is None:
         return {"status": "skipped", "reason": "no_db"}
-    source_type = payload.get("source_type", "knowledge")
-    if not payload.get("user_id") and source_type not in PUBLIC_SOURCE_TYPES:
+    try:
+        job = DocumentIngestionJob.model_validate(payload)
+    except ValidationError:
+        # Malformed payload: retrying can't fix it, so reject (no retry, no content in the error).
+        return {"status": "rejected", "reason": "invalid_payload"}
+    problem = job.owner_problem()
+    if problem:
         # A missing owner would create a NULL-owner (shared) chunk visible to every user (LLD #36).
-        return {"status": "rejected", "reason": "owner_required"}
-    source_id = str(payload.get("source_id") or uuid.uuid4())
+        return {"status": "rejected", "reason": problem}
+    source_type = job.source_type
+    source_id = str(job.source_id or uuid.uuid4())
     async with database.SessionLocal() as db:
         text = await _load_source_text(db, source_type, source_id, payload.get("user_id"))
         if text is None:
@@ -599,7 +614,8 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             from app.services.object_storage import load_original
             original = await load_original(db, source_id, payload.get("user_id"))
             if original:
-                extracted = await asyncio.to_thread(extract_text_from_bytes, original)
+                from app.services.cpu_pool import run_cpu_bound
+                extracted = await run_cpu_bound(extract_text_from_bytes, original)
                 if extracted.strip():
                     text, text_source = extracted, "original"
         _job_metric(f"jobs.ingest_from_{text_source}")
@@ -609,15 +625,23 @@ async def execute_document_ingestion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 SemanticEmbedding.source_type == source_type, SemanticEmbedding.source_id == source_id,
             ).limit(1)
         )).scalar()
-        if prior and json.loads(prior or "{}").get("checksum") == checksum:
+        from app.core.config import settings as _settings
+        from app.services.chunking import chunker_version
+        chunker = chunker_version(getattr(_settings, "RAG_CHUNKER", "structured"))
+        prior_meta = json.loads(prior or "{}") if prior else {}
+        # Same text and same chunker: nothing to do. A chunker change re-indexes the same text (R3).
+        if prior and prior_meta.get("checksum") == checksum and prior_meta.get("chunker", "legacy-600c") == chunker:
             return {"status": "unchanged", "checksum": checksum}
+        # R6: type, language, companies, roles, skills per document (rules only, CPU-light).
+        from app.services.document_profile import profile as _profile
+        doc_profile = _profile(text).as_metadata()
         count = await rag_service.index_document(
             db=db,
             user_id=payload.get("user_id"),
             source_type=source_type,
             source_id=source_id,
             text=text,
-            metadata={"checksum": checksum, "text_source": text_source},
+            metadata={"checksum": checksum, "text_source": text_source, "chunker": chunker, "profile": doc_profile},
         )
         await db.commit()
     return {"status": "indexed", "chunks": count, "checksum": checksum, "text_source": text_source}
@@ -713,6 +737,69 @@ job_queue.register_handler("session_summary", execute_session_summary)
 job_queue.register_handler("candidate_profile_refresh", execute_candidate_profile_refresh)
 job_queue.register_handler("usage_reconciliation", execute_usage_reconciliation)
 job_queue.register_handler("transcript_retention", execute_transcript_retention)
+
+
+PUBLIC_TENANT = "00000000-0000-0000-0000-000000000000"
+
+
+def public_source_id(url: str) -> str:
+    """Stable id for a public page: re-fetching the same URL replaces its chunks instead of adding copies."""
+    return "web-" + hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:40]
+
+
+async def execute_public_source_fetch(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """R6: fetch one allowlisted public page, clean it, redact PII, profile it and index it into the shared pool
+    (user_id NULL, source_type public_web). Refusals (not allowlisted, robots, login wall, ...) are final: no retry."""
+    from pydantic import ValidationError
+    from app.db import database
+    from app.db.models import SourceProvenance
+    from app.schemas.ingestion import PublicSourceFetchJob
+    from app.services import public_fetcher
+    from app.services.document_profile import profile as _profile
+    from app.core.pii import redact
+    from app.services.rag_service import rag_service
+    from app.core.config import settings as _settings
+    from app.services.chunking import chunker_version
+    try:
+        job = PublicSourceFetchJob.model_validate(payload)
+    except ValidationError:
+        return {"status": "rejected", "reason": "invalid_payload"}
+    try:
+        page = await public_fetcher.fetch(job.url)
+    except public_fetcher.FetchRefused as refused:
+        _job_metric("jobs.public_fetch_refused")
+        return {"status": "refused", "reason": refused.reason}
+    text, pii_counts = redact(page.text)
+    doc_profile = _profile(text)
+    doc_profile.pii_redacted = pii_counts
+    if doc_profile.language not in ("en", "und"):
+        # Prompts and evals are English-only today; index other languages once they are supported.
+        return {"status": "skipped", "reason": "language", "language": doc_profile.language}
+    checksum = content_checksum(text)
+    source_id = public_source_id(page.final_url)
+    if database.SessionLocal is None:
+        return {"status": "skipped", "reason": "no_db"}
+    async with database.SessionLocal() as db:
+        count = await rag_service.index_document(
+            db=db, user_id=None, source_type="public_web", source_id=source_id,
+            text=(f"# {page.title}\n\n" if page.title else "") + text,
+            metadata={"checksum": checksum, "url": page.final_url, "title": page.title,
+                      "fetched_at": page.fetched_at.isoformat(), "label": job.label,
+                      "chunker": chunker_version(getattr(_settings, "RAG_CHUNKER", "structured")),
+                      "profile": doc_profile.as_metadata()},
+        )
+        from sqlalchemy import delete as _delete
+        await db.execute(_delete(SourceProvenance).where(SourceProvenance.document_id == source_id,
+                                                         SourceProvenance.access_scope == "public"))
+        db.add(SourceProvenance(tenant_id=PUBLIC_TENANT, user_id=None, document_id=source_id, access_scope="public",
+                                checksum=checksum, storage_key=None))
+        await db.commit()
+    _job_metric("jobs.public_fetch_indexed")
+    return {"status": "indexed", "chunks": count, "source_id": source_id, "pii_redacted": pii_counts,
+            "doc_type": doc_profile.doc_type}
+
+
+job_queue.register_handler("public_source_fetch", execute_public_source_fetch)
 
 
 async def execute_interview_experience_process(payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -21,7 +21,7 @@ class MetricDef:
     alert: str = ""    # suggested alert, if any
 
 
-_C, _H = "counter", "histogram"
+_C, _H, _G = "counter", "histogram", "gauge"
 
 _BASE: Dict[str, MetricDef] = {
     # ── live WebSocket transport ─────────────────────────────────────────────────────────────
@@ -66,12 +66,39 @@ _BASE: Dict[str, MetricDef] = {
     "cache.valkey_fallback": MetricDef(_C, "count", "Valkey calls answered by the in-process fallback", "any sustained rate"),
     "cache.evidence_hit": MetricDef(_C, "count", "Versioned evidence cache hits"),
     "cache.evidence_miss": MetricDef(_C, "count", "Versioned evidence cache misses or stale versions"),
+    "cache.embedding_hit": MetricDef(_C, "count", "Query embeddings served from the embedding cache"),
+    "cache.embedding_miss": MetricDef(_C, "count", "Query embeddings computed by a provider (then cached)"),
+    "rag.embedding_degraded": MetricDef(_C, "count", "A document fell back to the local embedder after every provider failed",
+                                        "any sustained rate"),
+    "rag.rerank_fallback": MetricDef(_C, "count", "Cross-encoder reranker unavailable or failed; fusion used"),
+    "rag.embed_query_ms": MetricDef(_H, "ms", "Query embedding time (cache lookup + provider call)"),
+    "rag.vector_search_ms": MetricDef(_H, "ms", "pgvector HNSW search (or in-process cosine fallback)"),
+    "rag.fts_search_ms": MetricDef(_H, "ms", "Keyword search (Postgres FTS with GIN, or the Python matcher)"),
+    "rag.fuse_ms": MetricDef(_H, "ms", "Reciprocal Rank Fusion of vector and keyword results"),
+    "rag.rerank_ms": MetricDef(_H, "ms", "Reranking of hybrid candidates (fusion or cross-encoder)"),
+    "jobs.parse_ms": MetricDef(_H, "ms", "Document parse time in the isolated parser process"),
+    # ── process (sampled every 15 s; gauges hold the latest value) ───────────────────────────
+    "process.rss_mb": MetricDef(_G, "mb", "Resident memory of this process"),
+    "process.peak_rss_mb": MetricDef(_G, "mb", "Highest resident memory since start"),
+    "process.private_mb": MetricDef(_G, "mb", "Private memory (what this process alone costs; Render 512 MB plan)",
+                                    "> 400 for 10 min"),
+    "process.threads": MetricDef(_G, "count", "OS threads (Linux) or Python threads (elsewhere)"),
+    "process.startup_ms": MetricDef(_G, "ms", "Process start to ready-to-serve (interpreter + imports + lifespan)",
+                                    "> 60000"),
+    "jobs.parse_timeout": MetricDef(_C, "count", "Document parses killed at the timeout", "any > 0"),
+    "jobs.parse_pool_restarted": MetricDef(_C, "count", "Parser process died and was restarted", "any sustained rate"),
     # ── entitlements ─────────────────────────────────────────────────────────────────────────
     "entitlement.blocks_charged": MetricDef(_C, "count", "Half-hour blocks charged"),
     "entitlement.blocks_reused": MetricDef(_C, "count", "Blocks already paid (reconnects)"),
     "entitlement.insufficient_tokens": MetricDef(_C, "count", "Sessions or blocks refused for lack of tokens"),
     # ── background jobs ──────────────────────────────────────────────────────────────────────
     "jobs.completed": MetricDef(_C, "count", "Background jobs completed"),
+    "llm.hedge_started": MetricDef(_C, "count", "Live answers where the backup model was started (primary slow)"),
+    "llm.hedge_won": MetricDef(_C, "count", "Hedged answers where the backup produced the first token"),
+    "mock.transition": MetricDef(_C, "count", "Mock-interview state machine transitions"),
+    "mock.version_conflict": MetricDef(_C, "count", "Mock-interview requests rejected by the version check"),
+    "jobs.public_fetch_indexed": MetricDef(_C, "count", "Allowlisted public pages fetched and indexed"),
+    "jobs.public_fetch_refused": MetricDef(_C, "count", "Public fetches refused (allowlist, robots, login wall, ...)"),
     "jobs.retried": MetricDef(_C, "count", "Background jobs re-queued after a failure"),
     "jobs.dead_lettered": MetricDef(_C, "count", "Background jobs moved to the DLQ", "any > 0"),
     "jobs.ingest_from_original": MetricDef(_C, "count", "Ingestions that re-extracted text from the stored original"),

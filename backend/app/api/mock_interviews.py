@@ -13,6 +13,7 @@ from app.services.ai_service import call_llm, failover_model_chain, record_model
 from app.core.errors import APIException
 from app.core.config import settings
 from app.core.deps import get_current_user
+from app.db.models import User
 
 # Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user.
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -131,12 +132,13 @@ async def _generate_with_failover(
     requested_model: str,
     parse: Callable[[Optional[dict]], Optional[Dict[str, Any]]],
     what: str,
+    task: str = "mock_eval",
 ) -> Dict[str, Any]:
     """Try the requested model, then the other configured providers, until one returns usable JSON.
     Every result is model-generated; nothing canned. All providers down -> 503 (LLMUnavailableError);
     providers answered but never in the required shape -> 502 LLM_BAD_OUTPUT."""
     got_response = False
-    for model in failover_model_chain(requested_model, system_prompt):
+    for model in failover_model_chain(requested_model, system_prompt, task=task):
         try:
             raw = await asyncio.wait_for(
                 call_llm(prompt, system_prompt, model=model, response_json=True),
@@ -155,6 +157,34 @@ async def _generate_with_failover(
     if got_response:
         raise _bad_llm_output(what)
     raise LLMUnavailableError("All configured LLM providers are unavailable")
+
+
+async def _generate_with_agent(
+    prompt: str,
+    system_prompt: str,
+    requested_model: str,
+    parse: Callable[[Optional[dict]], Optional[Dict[str, Any]]],
+    what: str,
+    user: Any,
+) -> Dict[str, Any]:
+    """The interviewer agent: it can look up the company's interview patterns and the candidate's own background
+    before it writes (app/services/agent.py). If no model manages a usable reply with tools, fall back to the
+    plain generation above, which is still model-generated (never canned)."""
+    from app.services.agent import AgentError, run_agent
+    from app.services.mock_interviewer_tools import AGENT_GUIDANCE, mock_interviewer_tools
+    user_id = getattr(user, "id", None)
+    try:
+        result = await run_agent(
+            f"{system_prompt}\n\n{AGENT_GUIDANCE}", prompt, mock_interviewer_tools(user_id),
+            model=requested_model or None, max_steps=3, timeout_s=_ATTEMPT_TIMEOUT_S * 2,
+            accept=lambda text: parse(extract_json(text)) is not None, task="mock_question",
+        )
+    except AgentError:
+        logger.warning(f"[mock] {what}: interviewer agent failed; using plain generation")
+        return await _generate_with_failover(prompt, system_prompt, requested_model, parse, what, task="mock_question")
+    parsed = parse(extract_json(result.text))
+    assert parsed is not None  # accept() already checked it
+    return parsed
 
 
 def _parse_question(data: Optional[dict]) -> Optional[Dict[str, Any]]:
@@ -181,7 +211,7 @@ def _parse_evaluation(data: Optional[dict]) -> Optional[Dict[str, Any]]:
 
 
 @router.post("/mock-interview/first-question")
-async def mock_interview_first_question(req: MockFirstQuestionRequest):
+async def mock_interview_first_question(req: MockFirstQuestionRequest, current_user: User = Depends(get_current_user)):
     """Generates a dynamic, company and role-specific opening interview question using AI."""
     system_prompt = (
         "You are an expert executive interviewer conducting a live mock interview.\n"
@@ -197,10 +227,10 @@ async def mock_interview_first_question(req: MockFirstQuestionRequest):
         "Please generate a compelling opening question tailored for this specific role."
     )
     # No canned opening question: fail over across providers, then 503/502.
-    return await _generate_with_failover(prompt, system_prompt, req.model, _parse_question, "opening question")
+    return await _generate_with_agent(prompt, system_prompt, req.model, _parse_question, "opening question", current_user)
 
 @router.post("/mock-interview/feedback")
-async def mock_interview_feedback(req: MockFeedbackRequest):
+async def mock_interview_feedback(req: MockFeedbackRequest, current_user: User = Depends(get_current_user)):
     """Evaluates candidate response with real AI, returning dynamic score, constructive feedback, suggested model answer, and follow-up question."""
     system_prompt = (
         "You are an expert technical interviewer conducting a professional mock interview.\n"
@@ -227,7 +257,7 @@ async def mock_interview_feedback(req: MockFeedbackRequest):
     )
 
     # No heuristic score or template suggested answer (it invented candidate experience and metrics).
-    return await _generate_with_failover(prompt, system_prompt, req.model, _parse_feedback, "feedback")
+    return await _generate_with_agent(prompt, system_prompt, req.model, _parse_feedback, "feedback", current_user)
 
 
 @router.post("/mock-interview/evaluate")
@@ -278,3 +308,184 @@ async def normalize_memories(req: NormalizeMemoriesRequest):
     items = CandidateMemoryStore.normalize_mock_qas(req.history, role=req.role, company=req.company)
     return {"memories": [item.model_dump() for item in items]}
 
+
+
+# ---- R7 phase 2: server-side mock-interview state machine (behind MOCK_STATE_MACHINE_ENABLED) -------------------
+# The endpoints above stay as they are for today's clients. These keep the interview on the server: the client
+# sends only the candidate's answer and the version it last saw.
+
+from fastapi import status as _status  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+
+from app.db.database import get_db  # noqa: E402
+
+
+def _parse_answer_eval(data: Optional[dict]) -> Optional[Dict[str, Any]]:
+    d = data or {}
+    score = _coerce_score(d.get("score"))
+    feedback, suggested = d.get("feedback"), d.get("suggested_answer")
+    if score is None or not isinstance(feedback, str) or not isinstance(suggested, str) \
+            or not feedback.strip() or not suggested.strip():
+        return None
+    return {"score": score, "feedback": feedback.strip(), "suggested_answer": suggested.strip()}
+
+
+def _state_machine_generator(user: Any):
+    """Bind the state machine's generate() to the existing failover/agent helpers (rules-based routing)."""
+    async def generate(kind: str, prompt: str, system_prompt: str, model: str) -> Dict[str, Any]:
+        if kind == "question":
+            return await _generate_with_agent(prompt, system_prompt, model, _parse_question, "question", user)
+        if kind == "evaluation":
+            return await _generate_with_failover(prompt, system_prompt, model, _parse_answer_eval, "evaluation")
+        return await _generate_with_failover(prompt, system_prompt, model, _parse_evaluation, "summary",
+                                             task="summary")
+    return generate
+
+
+def _require_state_machine() -> None:
+    if not getattr(settings, "MOCK_STATE_MACHINE_ENABLED", False):
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+class MockSessionStart(BaseModel):
+    company: str = "Target Company"
+    role: str = "Software Engineer"
+    interview_type: str = "Mixed"
+    jd: str = ""
+    model: str = ""
+    rounds: Optional[int] = None
+
+
+class MockSessionAnswer(BaseModel):
+    version: int
+    answer: str
+
+
+class MockSessionVersion(BaseModel):
+    version: int
+
+
+class MockHistoryItem(BaseModel):
+    topic: str = ""
+    question: Optional[str] = None
+    answer: str = ""
+    score: int
+    feedback: str
+    suggested_answer: str
+
+
+class MockSummary(BaseModel):
+    score: int
+    summary: str
+
+
+class MockSessionView(BaseModel):
+    """The client's view of a server-side mock interview. `question` is set only while WAITING for an answer."""
+    interview_id: str
+    state: str                    # PLANNING | ASKING | WAITING | EVALUATING | ADAPT | SUMMARY | DONE
+    version: int                  # send back with the next answer / retry / finish
+    company: str
+    role: str
+    interview_type: str
+    round: int
+    rounds_total: int
+    topic: Optional[str] = None
+    question: Optional[str] = None
+    history: List[MockHistoryItem] = []
+    summary: Optional[MockSummary] = None
+
+
+class MockAnswerEvaluation(BaseModel):
+    score: int
+    feedback: str
+    suggested_answer: str
+    decision: str                 # probe (follow-up on the same topic) | next | summary
+
+
+class MockAnswerResponse(BaseModel):
+    evaluation: MockAnswerEvaluation
+    interview: MockSessionView
+
+
+async def _owned_state(db: AsyncSession, interview_id: str, user: User):
+    import uuid as _uuid
+    from app.db.models import MockInterviewState
+    try:
+        iid = _uuid.UUID(interview_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    row = await db.get(MockInterviewState, iid)
+    # Ownership from the authenticated principal only (LLD #7); someone else's id looks like a missing one.
+    if row is None or str(row.user_id) != str(user.id):
+        raise HTTPException(status_code=404, detail="Interview not found")
+    return row
+
+
+def _conflict(exc: Exception) -> HTTPException:
+    from app.pipeline.mock_interview import VersionConflict
+    if isinstance(exc, VersionConflict):
+        return HTTPException(status_code=_status.HTTP_409_CONFLICT,
+                             detail="This interview has moved on; reload it and continue from the latest state.")
+    return HTTPException(status_code=_status.HTTP_409_CONFLICT, detail=str(exc))
+
+
+@router.post("/mock-interview/sessions", status_code=_status.HTTP_201_CREATED, response_model=MockSessionView)
+async def mock_session_start(req: MockSessionStart, current_user: User = Depends(get_current_user),
+                             db: AsyncSession = Depends(get_db)):
+    """PLANNING -> ASKING -> WAITING. Returns the interview with its first question."""
+    _require_state_machine()
+    from app.pipeline import mock_interview as sm
+    row = await sm.start(db, str(current_user.id), company=req.company, role=req.role,
+                         interview_type=req.interview_type, jd=req.jd, model=req.model,
+                         generate=_state_machine_generator(current_user), rounds=req.rounds)
+    return sm.view(row)
+
+
+@router.get("/mock-interview/sessions/{interview_id}", response_model=MockSessionView)
+async def mock_session_get(interview_id: str, current_user: User = Depends(get_current_user),
+                           db: AsyncSession = Depends(get_db)):
+    _require_state_machine()
+    from app.pipeline import mock_interview as sm
+    return sm.view(await _owned_state(db, interview_id, current_user))
+
+
+@router.post("/mock-interview/sessions/{interview_id}/answer", response_model=MockAnswerResponse)
+async def mock_session_answer(interview_id: str, req: MockSessionAnswer, current_user: User = Depends(get_current_user),
+                              db: AsyncSession = Depends(get_db)):
+    """WAITING -> EVALUATING -> ADAPT -> next question (or summary). 409 if `version` is stale."""
+    _require_state_machine()
+    from app.pipeline import mock_interview as sm
+    row = await _owned_state(db, interview_id, current_user)
+    try:
+        result = await sm.answer(db, row, req.version, req.answer, _state_machine_generator(current_user))
+    except (sm.VersionConflict, sm.InvalidTransition) as exc:
+        raise _conflict(exc)
+    return {"evaluation": result, "interview": sm.view(row)}
+
+
+@router.post("/mock-interview/sessions/{interview_id}/retry", response_model=MockSessionView)
+async def mock_session_retry(interview_id: str, req: MockSessionVersion, current_user: User = Depends(get_current_user),
+                             db: AsyncSession = Depends(get_db)):
+    """Ask again after a provider failure left the interview between questions."""
+    _require_state_machine()
+    from app.pipeline import mock_interview as sm
+    row = await _owned_state(db, interview_id, current_user)
+    try:
+        await sm.resume_ask(db, row, req.version, _state_machine_generator(current_user))
+    except (sm.VersionConflict, sm.InvalidTransition) as exc:
+        raise _conflict(exc)
+    return sm.view(row)
+
+
+@router.post("/mock-interview/sessions/{interview_id}/finish", response_model=MockSessionView)
+async def mock_session_finish(interview_id: str, req: MockSessionVersion, current_user: User = Depends(get_current_user),
+                              db: AsyncSession = Depends(get_db)):
+    """End early (or after the last round): SUMMARY -> DONE with an overall score."""
+    _require_state_machine()
+    from app.pipeline import mock_interview as sm
+    row = await _owned_state(db, interview_id, current_user)
+    try:
+        await sm.finish(db, row, req.version, _state_machine_generator(current_user))
+    except (sm.VersionConflict, sm.InvalidTransition) as exc:
+        raise _conflict(exc)
+    return sm.view(row)

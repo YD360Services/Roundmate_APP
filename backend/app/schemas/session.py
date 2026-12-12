@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 import uuid
 from datetime import datetime
@@ -8,6 +8,8 @@ class SessionCreate(BaseModel):
     company_name: str
     role_name: str
     job_description_id: Optional[uuid.UUID] = None
+    # The JD text from the Start Session wizard; saved as a job_descriptions row linked to this session.
+    job_description: Optional[str] = Field(None, max_length=50000)
     language: Optional[str] = "English"
     audio_source: Optional[str] = "browser_tab_audio"
 
@@ -19,6 +21,14 @@ class SessionUpdate(BaseModel):
     company_name: Optional[str] = None
     role_name: Optional[str] = None
     job_description_id: Optional[uuid.UUID] = None
+    job_description: Optional[str] = Field(None, max_length=50000)
+
+
+class SessionJDResponse(BaseModel):
+    session_id: uuid.UUID
+    job_description_id: Optional[uuid.UUID] = None
+    description: Optional[str] = None
+
 
 class SessionResponse(BaseModel):
     id: uuid.UUID

@@ -27,7 +27,8 @@ Vision calls (OCR and descriptions) go to the configured vision model, so the im
 screenshot does; they are bounded in count, size and time. Every result carries an ExtractionReport with counts
 only (never content), so uploads can say what was read, retried, recovered, described or could not be read.
 
-CPU-bound parts are sync; async callers use `extract_document_verified`, which runs them in a thread.
+CPU-bound parts are sync; async callers use `extract_document_verified`, which runs them in a separate
+low-priority process (app.services.cpu_pool) so parsing never holds the live API's GIL.
 """
 import asyncio
 import base64
@@ -41,15 +42,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import pypdf
-except ImportError:  # pragma: no cover
-    pypdf = None  # type: ignore[assignment]
-
-try:
-    import docx
-except ImportError:  # pragma: no cover
-    docx = None  # type: ignore[assignment]
+# pypdf and python-docx (about 39 MB together) are imported inside the functions that parse files, not here,
+# so a web process that never parses a document (parsing runs in app.services.cpu_pool) never loads them.
 
 logger = logging.getLogger("roundmate.document_text")
 
@@ -299,8 +293,7 @@ def _render_pages(file_bytes: bytes, page_numbers: List[int]) -> Dict[int, bytes
 
 
 def _extract_pdf(file_bytes: bytes, report: ExtractionReport, want_images: bool, describe: bool = False) -> Extraction:
-    if not pypdf:
-        raise ImportError("The 'pypdf' package is not installed. Please run 'pip install pypdf' in your active environment.")
+    import pypdf
     reader = pypdf.PdfReader(io.BytesIO(file_bytes))
     if reader.is_encrypted:
         try:
@@ -434,8 +427,7 @@ def _figure_marks(element: Any, part: Any, with_images: bool) -> List[str]:
 def _docx_ordered_text(file_bytes: bytes) -> str:
     """python-docx pass: headers, body (paragraphs and tables in document order), footers. Figures in the body get
     placeholders (_MARK...) where they sit; header/footer pictures (logos) don't."""
-    if not docx:
-        raise ImportError("The 'python-docx' package is not installed. Please run 'pip install python-docx' in your active environment.")
+    import docx  # lazy: see the note at the top of this module
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
@@ -843,7 +835,8 @@ async def extract_document_verified(data: bytes, filename: Optional[str] = None,
                                     ocr_model: Optional[str] = None, describe: bool = False) -> Extraction:
     """Extract, verify against the file, re-extract what was missed, OCR image-only content and (describe=True)
     describe the diagrams, charts and screenshots in it."""
-    ex = await asyncio.to_thread(extract_document, data, filename, ocr, describe and ocr)
+    from app.services.cpu_pool import run_cpu_bound
+    ex = await run_cpu_bound(extract_document, data, filename, ocr, describe and ocr)
     rep = ex.report
     parts = list(ex.parts) or [ex.text]
     if ex.ocr_images and ocr:

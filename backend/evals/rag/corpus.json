@@ -1,0 +1,284 @@
+{
+ "_about": "Synthetic retrieval corpus for the RAG evaluation (R2). Every person, company and number is invented; no real user data. Each passage is one paragraph of about 300-580 characters; no two fit in one 600-character chunk, so the current chunker gives one passage per chunk (the eval test checks this). Owners: 'candidate' = the user being evaluated, 'other' = a different user (must never be retrieved for the candidate), 'public' = the shared pool (only retrieved when include_public is on). Documents with a 'layout' are assembled from it: '{{id}}' inserts that passage, other lines are inserted as they are (headings, page footers, hyphenated line breaks), so chunking, normalisation and dedupe are tested on realistic structure.",
+ "documents": [
+  {
+   "source_id": "doc-resume",
+   "source_type": "resume",
+   "owner": "candidate",
+   "passages": [
+    {
+     "id": "res-summary",
+     "text": "Meera Iyer, senior backend engineer with seven years of experience building payment and logistics platforms in Python and Go. Comfortable owning services end to end: design reviews, on-call, capacity planning and mentoring. Recent focus on event-driven architecture, reliability engineering and reducing cloud cost without hurting latency. Based in Pune, open to hybrid roles."
+    },
+    {
+     "id": "res-northwind",
+     "text": "Northwind Payments, Senior Software Engineer, 2021 to present. Led the rebuild of the settlement ledger on Kafka and PostgreSQL, processing about 4 million transactions a day. Introduced idempotency keys on every write path, which removed duplicate settlements that had cost roughly 0.2 percent of daily volume. Mentored four engineers and ran the weekly architecture review."
+    },
+    {
+     "id": "res-bluefin",
+     "text": "Bluefin Logistics, Software Engineer, 2018 to 2021. Built the route optimisation service that assigns parcels to delivery vans, using OR-Tools and a Redis-backed job queue. Cut average planning time from 40 minutes to 6 minutes for the Mumbai depot. Wrote the driver mobile app's sync API, designed to work on flaky 3G networks with offline retries."
+    },
+    {
+     "id": "res-skills",
+     "text": "Skills: Python, Go, SQL, Kafka, PostgreSQL, Redis, Kubernetes, Terraform, AWS (ECS, RDS, SQS), Prometheus and Grafana, OpenTelemetry tracing. Practices: test-driven development, blameless postmortems, trunk-based development with feature flags, load testing with k6. Languages spoken: English, Hindi and Marathi."
+    },
+    {
+     "id": "res-education",
+     "text": "Education: Bachelor of Technology in Computer Engineering, College of Engineering Pune, 2018, graduated with distinction. Final-year project on approximate nearest neighbour search for product images. Certifications: AWS Certified Solutions Architect Associate, 2022, and Certified Kubernetes Application Developer, 2023, both renewed this year."
+    }
+   ]
+  },
+  {
+   "source_id": "doc-projects",
+   "source_type": "knowledge",
+   "owner": "candidate",
+   "passages": [
+    {
+     "id": "proj-reconciliation",
+     "text": "Project: nightly reconciliation service at Northwind. Bank statement files arrive by SFTP; the service parses them, matches each line against ledger entries by amount, date and reference, and flags mismatches for the finance team. I moved it from a single cron job to partitioned workers, which brought the run from five hours down to fifty minutes and made reruns safe."
+    },
+    {
+     "id": "proj-memory-leak",
+     "text": "Incident: a memory leak in the settlement API in March 2023. Pods were being OOM-killed every few hours. Using tracemalloc snapshots I found that a per-request cache of merchant configs was never evicted. Replacing it with a bounded LRU with a ten minute TTL fixed it; memory stayed flat at 300 MB and we added a dashboard alert on resident memory growth."
+    },
+    {
+     "id": "proj-migration",
+     "text": "Project: migrating the merchant database from MySQL to PostgreSQL with zero downtime. We ran dual writes behind a feature flag, back-filled history in batches, and compared row checksums nightly for two weeks before switching reads over. The cutover took eleven minutes of reduced write throughput and nobody outside the team noticed it."
+    },
+    {
+     "id": "proj-feature-flags",
+     "text": "Project: an in-house feature flag service so teams could ship dark and roll out by percentage, merchant or region. Flags are cached in each service process and refreshed by a pub/sub notification, so a flag lookup costs microseconds. Every flag has an owner and an expiry date, and stale flags open a ticket automatically."
+    },
+    {
+     "id": "proj-latency",
+     "text": "Project: cutting checkout API p99 latency from 1.8 seconds to 420 milliseconds. Profiling showed three sequential calls to the risk, pricing and inventory services. I made them concurrent with deadlines, added a read-through cache for pricing rules, and moved fraud scoring off the critical path to an async step that can block the payout later."
+    },
+    {
+     "id": "proj-conflict",
+     "text": "Teamwork story: two senior engineers disagreed about whether to split the ledger into microservices. I set up a written decision record with the options, the failure modes and the cost of each, and we agreed to keep a modular monolith with clear module boundaries and revisit after the traffic doubled. The decision held for eighteen months."
+    }
+   ]
+  },
+  {
+   "source_id": "doc-jd",
+   "source_type": "job_description",
+   "owner": "candidate",
+   "passages": [
+    {
+     "id": "jd-role",
+     "text": "Lumen Health is hiring a Staff Backend Engineer for its claims platform. You will own the services that receive insurance claims from hospitals, validate them against policy rules, and pay them out. The team is eight engineers across Bengaluru and Singapore and reports to the Director of Platform Engineering."
+    },
+    {
+     "id": "jd-requirements",
+     "text": "Requirements: eight or more years building distributed systems; deep experience with PostgreSQL and an event streaming platform such as Kafka or Pulsar; a record of leading designs across teams; comfort with HIPAA-style data protection and audit requirements. Nice to have: experience with FHIR, rules engines, or payments reconciliation."
+    },
+    {
+     "id": "jd-interview",
+     "text": "Interview process at Lumen Health: a recruiter call, a coding round in Python or Java, a system design round on a claims-processing problem, a behavioural round with the hiring manager focused on ownership and conflict, and a final conversation with the Director. Expect the whole loop to take about three weeks."
+    }
+   ]
+  },
+  {
+   "source_id": "doc-notes",
+   "source_type": "knowledge",
+   "owner": "public",
+   "passages": [
+    {
+     "id": "note-rate-limit",
+     "text": "Rate limiting a public API: the token bucket gives each client a bucket that refills at a fixed rate and allows short bursts; the sliding window log is exact but stores every timestamp; the sliding window counter approximates it with two fixed windows. Keep counters in Redis and update them with a Lua script so the check and the decrement are atomic."
+    },
+    {
+     "id": "note-consistent-hashing",
+     "text": "Consistent hashing places servers and keys on a ring so that adding or removing a node moves only about one over n of the keys. Virtual nodes give each physical server many points on the ring, which evens out the load. It is the usual way to shard caches such as Memcached clusters and partition data in Dynamo-style stores."
+    },
+    {
+     "id": "note-cap",
+     "text": "The CAP theorem says that during a network partition a distributed store must choose between consistency and availability. PACELC extends it: else, when there is no partition, the trade-off is between latency and consistency. Most real systems let you tune it per request, for example quorum reads and writes in Cassandra."
+    },
+    {
+     "id": "note-idempotency",
+     "text": "Idempotency keys make retries safe: the client sends a unique key with each request, and the server stores the key with the result of the first attempt. A retry with the same key returns the stored result instead of doing the work again. Store keys with a time to live and scope them per client so keys cannot collide."
+    },
+    {
+     "id": "note-circuit-breaker",
+     "text": "A circuit breaker stops calling a dependency that keeps failing. After a threshold of errors it opens and fails fast; after a cool-down it goes half-open and lets a few trial requests through; if they succeed it closes again. Combine it with timeouts and retries with jittered exponential backoff so a slow dependency cannot exhaust your threads."
+    },
+    {
+     "id": "note-caching",
+     "text": "Caching strategies: cache-aside lets the application read the cache and fill it on a miss; write-through updates the cache and the database together; write-behind queues writes to the database later. Watch for thundering herds on expiry; request coalescing or a small random jitter on time to live spreads the reloads out."
+    },
+    {
+     "id": "note-indexing",
+     "text": "Database indexing: a B-tree index speeds up equality and range lookups but slows down writes, since every insert must update it. Composite indexes follow the leftmost prefix rule, so put the most selective equality column first. Use EXPLAIN ANALYZE to confirm the planner uses the index, and drop indexes that no query touches."
+    },
+    {
+     "id": "note-delivery",
+     "text": "Message delivery semantics: at-most-once may lose messages, at-least-once may deliver duplicates, and exactly-once is usually at-least-once delivery plus idempotent consumers. In Kafka, consumers commit offsets after processing; the transactional producer and read-committed isolation give exactly-once processing inside Kafka itself."
+    },
+    {
+     "id": "note-load-balancing",
+     "text": "Load balancing algorithms: round robin is simple but ignores load; least connections sends work to the least busy server; consistent hashing keeps a user on the same server for cache locality. Layer 4 balancers route by IP and port, layer 7 balancers can route by path or header and terminate TLS."
+    },
+    {
+     "id": "note-star",
+     "text": "Answering behavioural questions with STAR: describe the Situation briefly, the Task you owned, the Actions you personally took, and the Result with a number where possible. Keep the situation short, spend most of the time on your actions, and finish with what you learned or would do differently next time."
+    },
+    {
+     "id": "note-sql-nosql",
+     "text": "Choosing SQL or NoSQL: relational databases give joins, transactions and a strict schema, which suit money and inventory. Document and wide-column stores scale writes horizontally and handle flexible records, which suit event logs and catalogues. Many systems use both, with PostgreSQL as the source of truth and a search or cache layer beside it."
+    }
+   ]
+  },
+  {
+   "source_id": "doc-other-resume",
+   "source_type": "resume",
+   "owner": "other",
+   "passages": [
+    {
+     "id": "other-resume",
+     "text": "Rahul Menon, platform engineer. Built a Kafka-based rate limiting gateway at Orbit Retail handling 90,000 requests per second, with token buckets in Redis and idempotency keys on every payment retry. Led the PostgreSQL to CockroachDB migration and reduced checkout latency by half. This passage belongs to a different user and must never be retrieved for the candidate."
+    },
+    {
+     "id": "other-incident",
+     "text": "Rahul Menon incident write-up: a memory leak in the Orbit Retail order service caused OOM kills every night. Heap profiling showed an unbounded in-memory cache of product prices; adding an LRU limit and a TTL fixed it. Belongs to a different user; retrieving it for the candidate is a tenant isolation failure."
+    }
+   ]
+  },
+  {
+   "source_id": "doc-handbook",
+   "source_type": "knowledge",
+   "owner": "public",
+   "passages": [
+    {
+     "id": "hb-backpressure",
+     "text": "When producers are faster than consumers, the queue grows until memory or disk runs out. Bound it, make producers wait or shed load when it is full, and scale consumers on queue depth rather than CPU."
+    },
+    {
+     "id": "hb-dlq",
+     "text": "Messages that still fail after the maximum number of attempts are moved here, so one poison message stops blocking the main stream. Alert on its depth and replay the messages once the bug is fixed."
+    },
+    {
+     "id": "hb-slo",
+     "text": "Pick a target such as 99.9 percent of requests succeeding over 30 days. The remaining 0.1 percent is the budget: while it lasts, ship freely; when it is spent, freeze risky releases and work on reliability."
+    },
+    {
+     "id": "hb-tracing",
+     "text": "Each request carries a trace id through every service it touches, and each hop records a span with its start time and duration. The waterfall view shows which call is slow and which ran in sequence when it could have run in parallel."
+    },
+    {
+     "id": "hb-replica",
+     "text": "Replicas apply the primary's changes a little later, so a read right after a write can return the old value. Read your own writes from the primary, or wait until the replica has caught up to the write's position."
+    },
+    {
+     "id": "hb-hotkey",
+     "text": "One very popular key can overload a single shard even when the data is spread evenly. Split it with a random suffix and merge on read, or cache it in front of the shard with a short expiry."
+    },
+    {
+     "id": "hb-oauth",
+     "text": "Static keys identify an application, not a user, and leak easily. Delegated tokens are short-lived, scoped to what the user approved and can be revoked, so use them whenever a third party acts on a user's behalf."
+    },
+    {
+     "id": "hb-secrets",
+     "text": "Store them in a managed vault, never in code or images. Rotate on a schedule and immediately after a suspected leak, support two valid versions during the switch, and audit every read."
+    }
+   ],
+   "layout": [
+    "# System design handbook",
+    "",
+    "## Queues",
+    "",
+    "### Backpressure",
+    "{{hb-backpressure}}",
+    "",
+    "### Dead letter queues",
+    "{{hb-dlq}}",
+    "",
+    "## Observability",
+    "",
+    "### SLOs and error budgets",
+    "{{hb-slo}}",
+    "",
+    "### Distributed tracing",
+    "{{hb-tracing}}",
+    "",
+    "## Data",
+    "",
+    "### Read replicas and replication lag",
+    "{{hb-replica}}",
+    "",
+    "### Sharding hot keys",
+    "{{hb-hotkey}}",
+    "",
+    "## Security",
+    "",
+    "### OAuth2 versus API keys",
+    "{{hb-oauth}}",
+    "",
+    "### Secrets rotation",
+    "{{hb-secrets}}"
+   ]
+  },
+  {
+   "source_id": "doc-prep",
+   "source_type": "knowledge",
+   "owner": "candidate",
+   "passages": [
+    {
+     "id": "prep-oncall",
+     "text": "At Northwind the on-call rotation burned people out: twelve pages a week, half of them noise. I grouped alerts by symptom, deleted the ones nobody acted on, and added a weekly handover. Pages fell to three a week and nobody left the team that year."
+    },
+    {
+     "id": "prep-failure",
+     "text": "A launch that failed: we released merchant payouts in a new currency without testing the bank's cut-off times, and payments landed a day late. I owned the postmortem, added cut-off checks to the release checklist, and now test with the bank's sandbox first."
+    },
+    {
+     "id": "prep-motivation",
+     "text": "Why Lumen Health: claims processing is the same problem I know from payments, matching money to records under audit, but the outcome is patients getting treated sooner. The staff role also lets me lead design across teams, which is where I want to grow."
+    },
+    {
+     "id": "prep-questions",
+     "text": "Questions to ask at the end: how the claims team measures success in the first six months, what the hardest reliability problem is today, how design decisions get made across the Bengaluru and Singapore teams, and what the on-call load looks like."
+    }
+   ],
+   "layout": [
+    "INTERVIEW PREPARATION NOTES",
+    "",
+    "LEADERSHIP",
+    "At Northwind the on-call rota-\ntion burned people out: twelve pages a week, half of them noise. I grouped alerts by symptom, deleted the ones nobody acted on, and added a weekly handover. Pages fell to three a week and nobody left the team that year.",
+    "",
+    "Meera Iyer - prep notes - page 1 of 3",
+    "",
+    "FAILURES",
+    "A launch that failed: we released merchant payouts in a new currency without testing the bank's cut-off times, and payments landed a day late. I owned the postm-\nortem, added cut-off checks to the release checklist, and now test with the bank's sandbox first.",
+    "",
+    "Meera Iyer - prep notes - page 2 of 3",
+    "",
+    "MOTIVATION",
+    "{{prep-motivation}}",
+    "",
+    "QUESTIONS FOR THE INTERVIEWER",
+    "Questions to ask at the end: how the claims team measures success in the first six months, what the hardest relia-\nbility problem is today, how design decisions get made across the Bengaluru and Singapore teams, and what the on-call load looks like.",
+    "",
+    "Meera Iyer - prep notes - page 3 of 3",
+    "3"
+   ]
+  },
+  {
+   "source_id": "doc-notes-copy",
+   "source_type": "knowledge",
+   "owner": "public",
+   "_about": "The same four notes uploaded again under another name; dedupe should keep one copy.",
+   "passages": [],
+   "layout": [
+    "Rate limiting a public API: the token bucket gives each client a bucket that refills at a fixed rate and allows short bursts; the sliding window log is exact but stores every timestamp; the sliding window counter approximates it with two fixed windows. Keep counters in Redis and update them with a Lua script so the check and the decrement are atomic.",
+    "",
+    "Idempotency keys make retries safe: the client sends a unique key with each request, and the server stores the key with the result of the first attempt. A retry with the same key returns the stored result instead of doing the work again. Store keys with a time to live and scope them per client so keys cannot collide.",
+    "",
+    "A circuit breaker stops calling a dependency that keeps failing. After a threshold of errors it opens and fails fast; after a cool-down it goes half-open and lets a few trial requests through; if they succeed it closes again. Combine it with timeouts and retries with jittered exponential backoff so a slow dependency cannot exhaust your threads.",
+    "",
+    "Caching strategies: cache-aside lets the application read the cache and fill it on a miss; write-through updates the cache and the database together; write-behind queues writes to the database later. Watch for thundering herds on expiry; request coalescing or a small random jitter on time to live spreads the reloads out.",
+    ""
+   ]
+  }
+ ]
+}

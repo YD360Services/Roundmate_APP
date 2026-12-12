@@ -1,17 +1,32 @@
 import json
 import logging
+import time
 import uuid
 import re
-from typing import List, Dict, Any, Optional
+from contextlib import contextmanager
+from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlalchemy as sa
 from sqlalchemy import select, and_, or_, text as sql_text
+from sqlalchemy.orm import defer
 from sqlalchemy.types import UserDefinedType
 
 from app.db.models import SemanticEmbedding
 from app.services.embedding_service import embedding_service, cosine_similarity, DEFAULT_EMBEDDING_DIM
 
 logger = logging.getLogger("roundmate.rag_service")
+
+
+@contextmanager
+def _timed(name: str, **attrs: Any):
+    """One span + one `<name>_ms` histogram per retrieval step. Attributes are counts and flags, never text."""
+    from app.core.telemetry import metrics_registry, span_tracer
+    t0 = time.perf_counter()
+    with span_tracer.start_span(name, attributes=attrs) as span:
+        try:
+            yield span
+        finally:
+            metrics_registry.observe(f"{name}_ms", (time.perf_counter() - t0) * 1000.0)
 
 
 class _PgVector(UserDefinedType):
@@ -27,8 +42,11 @@ EVIDENCE_TTL_S = 300
 
 def _evidence_fingerprint(query: str, top_k: int, include_public: bool, source_types: Optional[List[str]]) -> str:
     import hashlib
+    from app.core.config import settings
     norm = " ".join(query.lower().split())
-    raw = json.dumps([norm, top_k, include_public, sorted(source_types or [])], separators=(",", ":"))
+    # The ranking settings are part of the key: changing the reranker must not serve evidence ranked the old way.
+    ranking = [getattr(settings, "RAG_RERANKER", "none"), getattr(settings, "RAG_RERANK_MIN_RELATIVE", 0.0)]
+    raw = json.dumps([norm, top_k, include_public, sorted(source_types or []), ranking], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -77,18 +95,31 @@ async def _scored_vector_rows(db: AsyncSession, stmt, query: str, min_score: flo
 
     Rows are only compared with a query vector from the SAME embedding model. Postgres uses the HNSW
     index on embedding_vec; anything else (or a pgvector failure) computes cosine in Python."""
-    query_vector, model = await embedding_service.get_embedding_with_model(query)
+    with _timed("rag.embed_query") as span:
+        query_vector, model = await embedding_service.get_embedding_with_model(query)
+        span["attributes"]["rag.embedding_model"] = model
     stmt = stmt.where(SemanticEmbedding.embedding_model == model)
 
-    if _dialect_name(db) == "postgresql":
-        try:
-            async with db.begin_nested():
-                rows = (await db.execute(pgvector_search_stmt(stmt, query_vector, limit))).all()
-            return [(rec, 1.0 - float(dist)) for rec, dist in rows if 1.0 - float(dist) >= min_score]
-        except Exception as e:
-            logger.warning(f"[RAGService] pgvector search unavailable ({type(e).__name__}); using in-process cosine")
+    with _timed("rag.vector_search") as span:
+        if _dialect_name(db) == "postgresql":
+            try:
+                async with db.begin_nested():
+                    rows = (await db.execute(pgvector_search_stmt(
+                        stmt.options(defer(SemanticEmbedding.embedding_json)), query_vector, limit))).all()
+                hits = [(rec, 1.0 - float(dist)) for rec, dist in rows if 1.0 - float(dist) >= min_score]
+                span["attributes"].update({"rag.method": "pgvector", "rag.hits": len(hits)})
+                return hits
+            except Exception as e:
+                logger.warning(f"[RAGService] pgvector search unavailable ({type(e).__name__}); using in-process cosine")
+        span["attributes"]["rag.method"] = "python_cosine"
+        return _python_cosine(await _all_records(db, stmt), query_vector, min_score, limit)
 
-    records = (await db.execute(stmt)).scalars().all()
+
+async def _all_records(db: AsyncSession, stmt):
+    return (await db.execute(stmt)).scalars().all()
+
+
+def _python_cosine(records, query_vector: List[float], min_score: float, limit: int):
     scored = []
     for r in records:
         try:
@@ -99,6 +130,72 @@ async def _scored_vector_rows(db: AsyncSession, stmt, query: str, min_score: flo
             scored.append((r, score))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored[:limit]
+
+
+
+_FTS_CONFIG = "english"
+_TERM_RE = re.compile(r"[a-z0-9]+")
+
+
+def _query_terms(query: str) -> List[str]:
+    """Distinct lowercase words of 3+ characters (the same rule the Python matcher always used)."""
+    seen: List[str] = []
+    for w in _TERM_RE.findall((query or "").lower()):
+        if len(w) > 2 and w not in seen:
+            seen.append(w)
+    return seen[:32]
+
+
+def _python_match_score(text: str, terms: List[str]) -> float:
+    haystack = (text or "").lower()
+    matches = sum(1 for t in terms if t in haystack)
+    return round(min(0.95, 0.40 + matches * 0.15), 4) if matches else 0.0
+
+
+async def _lexical_rows(db: AsyncSession, stmt, query: str, limit: int):
+    """Keyword search, best-first: [(record, score)].
+
+    Postgres: the generated `tsv` column (migration 0016) with its GIN index. Words are OR-ed, so a long spoken
+    question still matches chunks that share only some of its terms, and ts_rank_cd ranks by how many terms
+    appear and how close together. Embedding JSON is never loaded.
+    Elsewhere (SQLite tests, or Postgres before 0016): the old Python substring matcher."""
+    terms = _query_terms(query)
+    if not terms:
+        return []
+    with _timed("rag.fts_search", **{"rag.terms": len(terms)}) as span:
+        rows = await _lexical_rows_inner(db, stmt, terms, limit)
+        span["attributes"]["rag.hits"] = len(rows)
+        return rows
+
+
+async def _lexical_rows_inner(db: AsyncSession, stmt, terms: List[str], limit: int):
+    if _dialect_name(db) == "postgresql":
+        try:
+            tsv: Any = sa.literal_column("semantic_embeddings.tsv")
+            tsq = sa.func.to_tsquery(_FTS_CONFIG, sa.bindparam("fts_q", " | ".join(terms), type_=sa.String))
+            rank = sa.func.ts_rank_cd(tsv, tsq)
+            pg_stmt = (stmt.options(defer(SemanticEmbedding.embedding_json))
+                       .add_columns(rank.label("rank"))
+                       .where(tsv.op("@@")(tsq))
+                       .order_by(rank.desc())
+                       .limit(limit))
+            async with db.begin_nested():
+                rows = (await db.execute(pg_stmt)).all()
+            # ts_rank_cd is unbounded; map it to 0..1 for display. Fusion only uses the order.
+            return [(rec, round(float(r) / (1.0 + float(r)), 4)) for rec, r in rows]
+        except Exception as e:
+            logger.warning(f"[RAGService] Postgres FTS unavailable ({type(e).__name__}); using the Python matcher")
+    records = (await db.execute(stmt)).scalars().all()
+    scored = [(r, _python_match_score(r.tsv_content or r.chunk_text, terms)) for r in records]
+    scored = [x for x in scored if x[1] > 0]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:limit]
+
+
+def _searchable():
+    """Parent rows (whole sections kept for context) are never search results. NULL = row from before R3."""
+    return or_(SemanticEmbedding.chunk_level.is_(None), SemanticEmbedding.chunk_level != "parent")
+
 
 class RAGService:
     """
@@ -156,8 +253,20 @@ class RAGService:
         metadata: Optional[Dict[str, Any]] = None
     ) -> int:
         """Chunks, embeds, and stores semantic embeddings in the database."""
-        chunks = self.chunk_text(text)
-        if not chunks:
+        from app.core.config import settings
+        from app.services import chunking
+
+        chunker = getattr(settings, "RAG_CHUNKER", "structured") or "structured"
+        pieces: List[Tuple[str, Optional[str], Optional[int], str]]
+        parents: List[Tuple[str, str]]
+        if chunker == "structured":
+            doc = chunking.chunk_document(text)
+            pieces = [(c.text, c.section_path, c.parent_index, c.content_hash) for c in doc.chunks]
+            parents = doc.parents
+        else:
+            pieces = [(c, None, None, chunking.content_hash(c)) for c in self.chunk_text(text)]
+            parents = []
+        if not pieces:
             return 0
 
         # Remove existing embeddings for this document if updating
@@ -173,32 +282,72 @@ class RAGService:
                 res = await db.execute(stmt_del)
                 for existing in res.scalars().all():
                     await db.delete(existing)
+                await db.flush()
             except Exception as e:
                 logger.debug(f"[RAGService] Cleanup prior embeddings skipped: {e}")
 
+        # Dedupe: skip chunks this owner already has (e.g. the same notes uploaded twice under another name).
+        owner_cond = (SemanticEmbedding.user_id == str(user_id)) if user_id else SemanticEmbedding.user_id.is_(None)
+        hashes = list({h for *_, h in pieces})
+        known = set((await db.execute(
+            select(SemanticEmbedding.content_hash).where(owner_cond, SemanticEmbedding.content_hash.in_(hashes))
+        )).scalars().all()) if hashes else set()
+        pieces = [pc for pc in pieces if pc[3] not in known]
+        skipped = len(hashes) - len({pc[3] for pc in pieces})
+        if not pieces:
+            logger.info(f"[RAGService] {source_type} id={source_id}: every chunk already indexed for this owner")
+            return 0
+
+        # Parent rows: one per section piece that has more than one child. They hold context, not vectors.
+        meta = dict(metadata or {})
+        meta["chunker"] = chunking.chunker_version(chunker)
+        meta_str = json.dumps(meta)
+        uid = str(user_id) if user_id else None
+        sid = str(source_id) if source_id else None
+        child_count: Dict[int, int] = {}
+        for *_, p_idx, _h in pieces:
+            if p_idx is not None:
+                child_count[p_idx] = child_count.get(p_idx, 0) + 1
+        parent_ids: Dict[int, uuid.UUID] = {}
+        for p_idx, n in child_count.items():
+            if n < 2:
+                continue
+            p_path, ptext = parents[p_idx]
+            parent_ids[p_idx] = uuid.uuid4()
+            db.add(SemanticEmbedding(
+                id=parent_ids[p_idx], user_id=uid, source_type=source_type, source_id=sid, chunk_index=-1 - p_idx,
+                chunk_text=ptext, tsv_content=None, embedding_json="[]", embedding_model=None, metadata_json=meta_str,
+                chunk_level="parent", section_path=p_path or None, content_hash=chunking.content_hash(ptext),
+            ))
+
         # Batch embed all chunks
-        embeddings, embed_model = await embedding_service.get_batch_embeddings_with_model(chunks)
+        embeddings, embed_model = await embedding_service.get_batch_embeddings_with_model([pc[0] for pc in pieces])
         to_mirror = []
-        meta_str = json.dumps(metadata or {})
 
         count = 0
-        for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+        for i, ((chunk, path, p_idx, h), emb) in enumerate(zip(pieces, embeddings)):
             precomputed_tokens = " ".join([w.lower() for w in re.findall(r'\b\w+\b', chunk) if len(w) > 2])
             emb_record = SemanticEmbedding(
                 id=uuid.uuid4(),
-                user_id=str(user_id) if user_id else None,
+                user_id=uid,
                 source_type=source_type,
-                source_id=str(source_id) if source_id else None,
+                source_id=sid,
                 chunk_index=i,
                 chunk_text=chunk,
                 tsv_content=precomputed_tokens,
                 embedding_json=json.dumps(emb),
                 embedding_model=embed_model,
-                metadata_json=meta_str
+                metadata_json=meta_str,
+                chunk_level="child" if chunker == "structured" else None,
+                parent_id=parent_ids.get(p_idx) if p_idx is not None else None,
+                section_path=path or None,
+                content_hash=h,
             )
             db.add(emb_record)
             to_mirror.append((emb_record.id, emb))
             count += 1
+        if skipped:
+            logger.info(f"[RAGService] {source_type} id={source_id}: skipped {skipped} duplicate chunks")
 
         await db.flush()
         await _store_pgvector(db, to_mirror)
@@ -237,6 +386,7 @@ class RAGService:
             conditions.append(SemanticEmbedding.user_id.is_(None))
         if source_types:
             conditions.append(SemanticEmbedding.source_type.in_(source_types))
+        conditions.append(_searchable())
         stmt = stmt.where(and_(*conditions))
 
         top_results = []
@@ -250,6 +400,8 @@ class RAGService:
                 "text": r.chunk_text,
                 "source_type": r.source_type,
                 "source_id": r.source_id,
+                "section_path": r.section_path,
+                "parent_id": str(r.parent_id) if r.parent_id else None,
                 "chunk_index": r.chunk_index,
                 "score": round(score, 4),
                 "metadata": meta,
@@ -279,10 +431,6 @@ class RAGService:
         if not query or not query.strip():
             return []
 
-        search_tokens = [re.escape(w.lower()) for w in query.split() if len(w) > 2]
-        if not search_tokens:
-            return []
-
         # ACL before matching (LLD #36). Previously no user_id meant *every* user's chunks were searched.
         stmt = select(SemanticEmbedding)
         if user_id and include_public:
@@ -293,32 +441,47 @@ class RAGService:
             stmt = stmt.where(SemanticEmbedding.user_id.is_(None))
         else:
             return []
-
-        result = await db.execute(stmt)
-        records = result.scalars().all()
-        if not records:
-            return []
+        stmt = stmt.where(_searchable())
 
         scored_records = []
-        for r in records:
-            txt_lower = r.chunk_text.lower()
-            match_count = sum(1 for tok in search_tokens if tok in txt_lower)
-            if match_count > 0:
-                score = round(min(0.95, 0.40 + (match_count * 0.15)), 4)
-                meta = json.loads(r.metadata_json) if r.metadata_json else {}
-                scored_records.append({
-                    "id": str(r.id),
-                    "text": r.chunk_text,
-                    "source_type": r.source_type,
-                    "source_id": r.source_id,
-                    "chunk_index": r.chunk_index,
-                    "score": score,
-                    "retrieval_method": "fts_fallback",
-                    "metadata": meta
-                })
+        for r, score in await _lexical_rows(db, stmt, query, top_k):
+            scored_records.append({
+                "id": str(r.id),
+                "text": r.chunk_text,
+                "source_type": r.source_type,
+                "source_id": r.source_id,
+                "section_path": r.section_path,
+                "parent_id": str(r.parent_id) if r.parent_id else None,
+                "chunk_index": r.chunk_index,
+                "score": score,
+                "retrieval_method": "fts_fallback",
+                "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
+            })
+        return scored_records
 
-        scored_records.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)  # type: ignore[arg-type]
-        return scored_records[:top_k]
+    async def fetch_parents(self, db: AsyncSession, hits: List[Dict[str, Any]],
+                            user_id: Optional[str] = None, include_public: bool = False) -> Dict[str, str]:
+        """parent_id -> whole-section text for the given hits (small-to-big context). Same ACL as retrieval."""
+        ids = []
+        for h in hits:
+            try:
+                if h.get("parent_id"):
+                    ids.append(uuid.UUID(str(h["parent_id"])))
+            except ValueError:
+                continue
+        if not ids or (not user_id and not include_public):
+            return {}
+        if user_id and include_public:
+            owner = or_(SemanticEmbedding.user_id == str(user_id), SemanticEmbedding.user_id.is_(None))
+        elif user_id:
+            owner = SemanticEmbedding.user_id == str(user_id)
+        else:
+            owner = SemanticEmbedding.user_id.is_(None)
+        rows = (await db.execute(
+            select(SemanticEmbedding.id, SemanticEmbedding.chunk_text)
+            .where(SemanticEmbedding.id.in_(set(ids)), SemanticEmbedding.chunk_level == "parent", owner)
+        )).all()
+        return {str(i): t for i, t in rows}
 
     def format_rag_context(self, chunks: List[Dict[str, Any]]) -> str:
         """Formats retrieved chunks into clean markdown context for LLM prompt injection."""
@@ -363,6 +526,8 @@ class RAGService:
             doc_id = doc["id"]
             if doc_id not in doc_map:
                 doc_map[doc_id] = doc
+            else:
+                doc_map[doc_id] = {**doc, **doc_map[doc_id]}   # keep the vector fields, add the keyword ones
             scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
 
         sorted_ids = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
@@ -434,13 +599,8 @@ class RAGService:
 
         if source_types:
             conditions.append(SemanticEmbedding.source_type.in_(source_types))
-        if conditions:
-            stmt = stmt.where(and_(*conditions))
-
-        result = await db.execute(stmt)
-        records = result.scalars().all()
-        if not records:
-            return []
+        conditions.append(_searchable())
+        stmt = stmt.where(and_(*conditions))
 
         # Path A: Vector Similarity (same embedding model only; pgvector HNSW on Postgres)
         vec_candidates = []
@@ -451,33 +611,49 @@ class RAGService:
                     "text": r.chunk_text,
                     "source_type": r.source_type,
                     "source_id": r.source_id,
+                    "section_path": r.section_path,
+                    "parent_id": str(r.parent_id) if r.parent_id else None,
                     "user_id": r.user_id,
                     "score": round(score, 4),
+                    "vector_score": round(score, 4),
                     "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
                 })
         except Exception as e:
             logger.debug(f"[RAGService] Vector path degraded cleanly to FTS-only: {type(e).__name__}")
 
-        # Path B: Lexical FTS
-        search_tokens = [w.lower() for w in re.findall(r"\b\w+\b", query) if len(w) > 2]
+        # Path B: keyword search (Postgres FTS with GIN index; Python matcher on SQLite)
         fts_candidates = []
-        if search_tokens:
-            for r in records:
-                haystack = (r.tsv_content or r.chunk_text).lower()
-                matches = sum(1 for tok in search_tokens if tok in haystack)
-                if matches > 0:
-                    fts_candidates.append({
-                        "id": str(r.id),
-                        "text": r.chunk_text,
-                        "source_type": r.source_type,
-                        "source_id": r.source_id,
-                        "user_id": r.user_id,
-                        "score": round(min(0.95, 0.40 + matches * 0.15), 4),
-                        "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
-                    })
-            fts_candidates.sort(key=lambda x: float(x["score"] or 0.0), reverse=True)
+        try:
+            for r, score in await _lexical_rows(db, stmt, query, max(top_k * 5, 20)):
+                fts_candidates.append({
+                    "id": str(r.id),
+                    "text": r.chunk_text,
+                    "source_type": r.source_type,
+                    "source_id": r.source_id,
+                    "section_path": r.section_path,
+                    "parent_id": str(r.parent_id) if r.parent_id else None,
+                    "user_id": r.user_id,
+                    "score": score,
+                    "keyword_score": score,
+                    "metadata": json.loads(r.metadata_json) if r.metadata_json else {},
+                })
+        except Exception as e:
+            logger.debug(f"[RAGService] Keyword path skipped ({type(e).__name__})")
 
-        fused = self.reciprocal_rank_fusion(vec_candidates[: top_k * 2], fts_candidates[: top_k * 2])
+        from app.core.config import settings
+        method = (getattr(settings, "RAG_RERANKER", "none") or "none").lower()
+        if method in ("fusion", "cross-encoder"):
+            n = max(top_k, int(getattr(settings, "RAG_RERANK_CANDIDATES", 20) or 20))
+            with _timed("rag.fuse", **{"rag.vector_hits": len(vec_candidates), "rag.fts_hits": len(fts_candidates)}):
+                pool = self.reciprocal_rank_fusion(vec_candidates[:n], fts_candidates[:n])[:n]
+            from app.services.reranking import rerank
+            with _timed("rag.rerank", **{"rag.reranker": method, "rag.candidates": len(pool)}):
+                return await rerank(query, pool, top_k, method,
+                                    float(getattr(settings, "RAG_RERANK_MIN_RELATIVE", 0.0) or 0.0),
+                                    getattr(settings, "RAG_RERANK_MODEL_DIR", "") or "")
+
+        with _timed("rag.fuse", **{"rag.vector_hits": len(vec_candidates), "rag.fts_hits": len(fts_candidates)}):
+            fused = self.reciprocal_rank_fusion(vec_candidates[: top_k * 2], fts_candidates[: top_k * 2])
         return fused[:top_k]
 
 

@@ -5,10 +5,10 @@ from datetime import datetime
 import uuid
 
 from app.db.database import get_db
-from app.db.models import User
+from app.db.models import JobDescription, Session, User
 from app.core.deps import get_current_user, verify_session_ownership
-from app.db.repositories import SessionRepository
-from app.schemas.session import SessionCreate, SessionUpdate, SessionResponse
+from app.db.repositories import JDRepository, SessionRepository
+from app.schemas.session import SessionCreate, SessionJDResponse, SessionUpdate, SessionResponse
 
 router = APIRouter()
 
@@ -21,6 +21,26 @@ VALID_SESSION_TRANSITIONS: Dict[str, Set[str]] = lifecycle.TRANSITIONS
 def validate_session_transition(current_status: str, target_status: str) -> bool:
     """Same-state transitions are idempotent (True); "completed" is treated as "ended"."""
     return lifecycle.can_transition(current_status, target_status)
+
+async def _save_session_jd(db: AsyncSession, user: User, session: Session, text: Optional[str]) -> None:
+    """Keep the session's JD text in a job_descriptions row owned by the user and linked to the session.
+    An existing linked row of the user's is updated in place; otherwise a new row is created and linked."""
+    text = (text or "").strip()
+    if not text:
+        return
+    if session.job_description_id:
+        jd = await db.get(JobDescription, session.job_description_id)
+        if jd is not None and jd.user_id == user.id:
+            if jd.description != text:
+                jd.description = text
+                jd.company_name = session.company_name
+                jd.role_name = session.role_name
+            return
+    jd = await JDRepository(db).create(
+        user_id=user.id, company_name=session.company_name, role_name=session.role_name, description=text,
+    )
+    session.job_description_id = jd.id
+
 
 @router.post("/sessions", response_model=SessionResponse)
 async def start_session(
@@ -53,6 +73,8 @@ async def start_session(
         user_id=current_user.id,
         job_description_id=payload.job_description_id
     )
+    if payload.job_description and not payload.job_description_id:
+        await _save_session_jd(db, current_user, session, payload.job_description)
     await db.commit()
     await db.refresh(session)
     if idempotency_key:
@@ -90,6 +112,24 @@ async def get_session(
             session.summary = generated_summary
     return session
 
+@router.get("/sessions/{session_id}/job-description", response_model=SessionJDResponse)
+async def get_session_job_description(
+    session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """The JD saved with this session (shown in the session details), or description null when there is none."""
+    session = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
+    jd = await db.get(JobDescription, session.job_description_id) if session.job_description_id else None
+    if jd is not None and jd.user_id != session.user_id:
+        jd = None
+    return SessionJDResponse(
+        session_id=session.id,
+        job_description_id=jd.id if jd else None,
+        description=jd.description if jd else None,
+    )
+
+
 @router.post("/sessions/{session_id}/generate-summary", response_model=SessionResponse)
 async def trigger_generate_summary(
     session_id: uuid.UUID,
@@ -113,6 +153,7 @@ async def update_session(
     repo = SessionRepository(db)
     existing = await verify_session_ownership(session_id, current_user, db, allow_anonymous_legacy=False)
     update_data = payload.dict(exclude_unset=True)
+    jd_text = update_data.pop("job_description", None)
 
     if "status" in update_data and update_data["status"]:
         if not validate_session_transition(existing.status, update_data["status"]):
@@ -130,6 +171,8 @@ async def update_session(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found"
         )
+    if jd_text is not None:
+        await _save_session_jd(db, current_user, session, jd_text)
     await db.commit()
     await db.refresh(session)
 

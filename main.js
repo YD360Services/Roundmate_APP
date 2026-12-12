@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, screen, desktopCapturer, shell, globalShortcut, clipboard, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, desktopCapturer, shell, globalShortcut, clipboard, Tray, Menu, nativeImage, powerMonitor } = require('electron');
 app.setName('RM');
 app.name = 'RM';
 
@@ -1635,6 +1635,16 @@ function createWindow() {
     micLive.frameSeq = (micLive.frameSeq + 1) >>> 0;
     return Buffer.concat([header, pcm]);
   }
+
+  // Inactivity sign-out (renderer: frontend/idle-timeout.js). The overlay is rarely clicked, so the renderer
+  // also counts system-wide input as activity (seconds since the last keyboard/mouse input anywhere),
+  // and an open live-session socket counts as activity so a running interview never signs the user out.
+  ipcMain.handle('get-idle-state', () => {
+    let systemIdleSeconds = null;
+    try { systemIdleSeconds = powerMonitor.getSystemIdleTime(); } catch { /* unsupported platform */ }
+    const open = (ws) => Boolean(ws) && ws.readyState === 1;
+    return { systemIdleSeconds, liveSocketOpen: open(unifiedSessionWS) || open(micLive.ws) };
+  });
 
   function closeMicLiveWS(code = 1000, reason = 'Client ended') {
     micLive.generation += 1;

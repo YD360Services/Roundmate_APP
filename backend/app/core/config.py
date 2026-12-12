@@ -19,9 +19,46 @@ class Settings(BaseSettings):
     # Slow-client policy (LLD #18): one socket write may take at most this long before the client is
     # disconnected with 1013 (reconnect and resync) instead of silently losing answer frames.
     WS_WRITE_DEADLINE_S: float = 5.0
-    # Provisional answers (LLD #24/#26/#27). Off by default: each one is an extra LLM call, spent only
-    # when a prediction is confident; it becomes the final answer only on an exact fingerprint match.
-    PROVISIONAL_ANSWERS_ENABLED: bool = False
+    # Provisional answers (LLD #24/#26/#27). On for everyone: the answer starts while the interviewer is still
+    # speaking. Each one is an extra LLM call, spent only when a prediction is confident; it becomes the final
+    # answer only on an exact fingerprint match. Set PROVISIONAL_ANSWERS_ENABLED=false in the env to turn it off.
+    PROVISIONAL_ANSWERS_ENABLED: bool = True
+    # Rules-based model router (app/routing). On by default; SMART_ROUTING_ENABLED=false in the env = the old fixed
+    # failover order. Cold start (no samples yet) keeps the static order, so it only reorders once it has measured.
+    SMART_ROUTING_ENABLED: bool = True
+    # R7 phase 4: race the first backup when a live answer's primary has no token by the hedge time (needs smart
+    # routing). Costs a second provider call on slow answers only; nothing from the loser is ever shown.
+    LLM_HEDGING_ENABLED: bool = True
+    # R7 phase 3: answer paths route by an explicit task (live_answer / live_provisional / screenshot) through
+    # app/pipeline/answer.py instead of guessing the task from prompt words.
+    ANSWER_PIPELINE_V2: bool = True
+    # R7 phase 2: server-side mock-interview state machine endpoints (/mock-interview/sessions/...).
+    MOCK_STATE_MACHINE_ENABLED: bool = True
+    # Document parsing (PDF/DOCX) runs in a separate low-priority process so it never holds the live API's GIL.
+    # "thread" restores the old in-thread parsing (app.services.cpu_pool).
+    # R3: "structured" = normalise + heading-aware token chunks with parents and dedupe (app/services/chunking.py);
+    # "legacy" = the old 600-character paragraph packing. Changing it re-indexes documents on their next ingest.
+    RAG_CHUNKER: str = "structured"
+    # R4 reranking of hybrid candidates (app/services/reranking.py): "none" | "fusion" | "cross-encoder".
+    # "fusion" measured better than plain RRF (eval: hybrid MRR 0.95 -> 1.00 with Gemini embeddings) at ~3 ms.
+    RAG_RERANKER: str = "fusion"
+    RAG_RERANK_CANDIDATES: int = 20
+    # Keep candidates scoring >= this x the best. 0 = no threshold. 0.6 measured: context precision 0.25 -> 0.89
+    # (1.4 chunks instead of 5) but Recall@5 0.98 -> 0.91, so it is off until answer quality is judged with it on.
+    RAG_RERANK_MIN_RELATIVE: float = 0.0
+    RAG_RERANK_MODEL_DIR: str = ""            # cross-encoder: folder with model.onnx + tokenizer.json
+    # R5 context assembly: candidates retrieved per answer, and the token budget for the retrieved block.
+    RAG_CONTEXT_CANDIDATES: int = 5
+    RAG_CONTEXT_TOKENS: int = 500
+    RAG_CONTEXT_MIN_PRIORITY: float = 0.6     # drop retrieved chunks below this x the best one's priority
+    # R6 public sources: comma-separated hosts an admin approved (subdomains included). Empty = fetching disabled.
+    PUBLIC_SOURCE_ALLOWLIST: str = ""
+    PUBLIC_FETCH_MIN_INTERVAL_S: float = 5.0  # at most one request per host per this many seconds
+    DOCUMENT_PARSE_ISOLATION: str = "process"
+    # Background jobs in the web service (default; no extra Render cost). Set false on the web service when a
+    # separate worker service runs backend/worker.py, so ingestion never shares the web instance's CPU/RAM.
+    # Ignored (jobs stay in the web process) when REDIS_URL is unset, because the in-memory queue can't be shared.
+    RUN_JOBS_IN_WEB: bool = True
     PROVISIONAL_MIN_CONFIDENCE: float = 0.75
     PROVISIONAL_DEBOUNCE_S: float = 1.5
     PROVISIONAL_PROMOTION_WAIT_S: float = 15.0
@@ -104,7 +141,7 @@ class Settings(BaseSettings):
     # Price per streamed ASR minute for ai_token_usage rows. 0 = not priced (set it on Render).
     ASR_COST_PER_MINUTE_USD: float = 0.0
     DEEPGRAM_MODEL: str = "nova-3"  # default streaming ASR model (LLD: Nova-3)
-    OPENAI_MODEL: str = "gpt-5.6-luna"
+    OPENAI_MODEL: str = "gpt-6-luna"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     ANTHROPIC_MODEL: str = "claude-haiku-4-5-20251001"
     XAI_API_KEY: str = ""
@@ -162,6 +199,12 @@ class Settings(BaseSettings):
 
     # Per-login session token lifetime (sliding; refreshed while the user is active). LLD #6.
     SESSION_TOKEN_TTL_DAYS: int = 30
+    # Server-side inactivity limit on the session token: no authenticated request (and no open live-session
+    # WebSocket) for this long signs the token out. The web and desktop clients use the same 30 minutes for
+    # their own idle timers. 0 turns server-side idle enforcement off. The grace absorbs the clients'
+    # once-a-minute activity pings, so the server never times out before the client warns.
+    SESSION_IDLE_TIMEOUT_MINUTES: int = 30
+    SESSION_IDLE_GRACE_SECONDS: int = 120
     # Transcripts of ended sessions are deleted after this many days (0 = keep). LLD #21.
     TRANSCRIPT_RETENTION_DAYS: int = 90
 

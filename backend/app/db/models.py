@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary
+from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary, Index
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
@@ -54,6 +54,8 @@ class User(Base):
     plan: Mapped[str] = mapped_column(String(50), default="Free")
     active_session_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # sha256 hash (app/core/session_tokens.py)
     active_session_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    # Last authenticated activity on the session token; drives the idle timeout (migration 0015).
+    active_session_last_seen_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     # Entitlements (option A): server-side source of truth; every change is in token_ledger.
     tokens_balance: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
     tokens_used: Mapped[float] = mapped_column(Float, default=0.0, server_default="0", nullable=False)
@@ -436,14 +438,25 @@ class SemanticEmbedding(Base):
     source_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
     chunk_index: Mapped[int] = mapped_column(Integer, default=0)
     chunk_text: Mapped[str] = mapped_column(Text, nullable=False)
-    tsv_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, index=True)  # Pre-computed tokens for PostgreSQL GIN / SQLite FTS
+    tsv_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # legacy pre-computed tokens; Postgres searches `tsv` (0016)
     embedding_json: Mapped[str] = mapped_column(Text, nullable=False)  # JSON-encoded float array (768-dim)
     # Which model produced the vector (e.g. "openai:text-embedding-3-small@768"). Only same-model rows are
     # compared. NULL = legacy row from before 0006 (mixed spaces): excluded from vector search, FTS only.
     # On Postgres the same vector is also stored in `embedding_vec vector(768)` (raw SQL, migration 0006).
     embedding_model: Mapped[Optional[str]] = mapped_column(String(100), index=True, nullable=True)
     metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # R3 structured chunking (migration 0017). NULL on rows indexed before it (treated as searchable chunks).
+    # "child" rows are searched; "parent" rows hold a whole section for context and are never searched.
+    chunk_level: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(GUID, nullable=True, index=True)
+    section_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # sha256 of normalised body
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        Index("ix_semantic_embeddings_owner_source_model", "user_id", "source_type", "embedding_model"),
+        Index("ix_semantic_embeddings_owner_hash", "user_id", "content_hash"),
+    )
 
 
 # =====================================================================
@@ -551,6 +564,8 @@ class AnswerGeneration(Base):
     answer_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Deterministic post-generation checks (LLD #15): "passed" | "flagged" | NULL (not run).
     validation_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # R5: JSON list of the retrieved sources that went into the prompt (ids, types, headings, scores; no text).
+    source_manifest: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
 
@@ -615,3 +630,65 @@ class LLMModelRegistryRecord(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+
+
+class RouteDecision(Base):
+    """One row per streamed LLM generation: which models the router planned, which answered, and how fast.
+    IDs, model ids, timings and reason codes only; never prompts, answers or transcripts (LLD #9)."""
+    __tablename__ = "route_decisions"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
+    trace_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    task: Mapped[str] = mapped_column(String(30), nullable=False)
+    routing_mode: Mapped[str] = mapped_column(String(10), nullable=False)        # smart | legacy
+    policy_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    requested_model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    chain: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)     # planned order, comma-separated
+    reasons: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)   # reason codes, comma-separated
+    model_used: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    provider: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    failovers: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    first_token_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)              # ok | error | cancelled
+
+
+class ModelQuality(Base):
+    """R7 phase 4: offline eval score per (task, model), written by scripts/eval_model_quality.py and read by the
+    router. Numbers and model ids only."""
+    __tablename__ = "model_quality"
+    __table_args__ = (UniqueConstraint("task", "model_id", name="uq_model_quality_task_model"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    task: Mapped[str] = mapped_column(String(30), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)             # 0..1, rule pass rate
+    samples: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ttft_p50_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    eval_set: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+
+
+class MockInterviewState(Base):
+    """R7 phase 2: server-side state of one mock interview (PLANNING -> ASKING -> WAITING -> EVALUATING -> ADAPT
+    -> ... -> SUMMARY). Every transition bumps `version`; writes are compare-and-set on it, so a duplicate request
+    or a restart can't corrupt an interview."""
+    __tablename__ = "mock_interview_state"
+
+    interview_id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(20), nullable=False)
+    company: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    role: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    interview_type: Mapped[str] = mapped_column(String(100), nullable=False, default="Mixed")
+    jd: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    plan_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")      # topics, in order
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)          # index into the plan
+    probes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)         # follow-ups on this topic
+    current_question: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    history_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")   # capped Q/A/score list
+    summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)

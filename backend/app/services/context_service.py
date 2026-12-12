@@ -62,35 +62,9 @@ async def _build_session_context(
         session_jd_id=session_jd_id,
     )
 
-    # 3. Retrieve Technical RAG Semantic Knowledge via Hybrid + Deadline Retrieval (Tasks 36 & 37)
-    if user_id:
-        try:
-            from app.services.rag_service import rag_service, ParallelRetrievalOrchestrator
-            rag_bundle = await ParallelRetrievalOrchestrator.gather_with_deadline(
-                {
-                    "hybrid": rag_service.retrieve_hybrid(
-                        db=db,
-                        query=latest_question,
-                        user_id=str(user_id),
-                        top_k=3,
-                    )
-                },
-                timeout_s=0.5,
-            )
-            rag_chunks = (rag_bundle.get("hybrid") or {}).get("data") or []
-            if rag_chunks:
-                context["rag_context"] = rag_service.format_rag_context(rag_chunks)
-                # If knowledge_context was default empty, replace/augment with RAG context
-                if context.get("knowledge_context") in ("None loaded.", "", None):
-                    context["knowledge_context"] = context["rag_context"]
-                else:
-                    context["knowledge_context"] = f"{context['knowledge_context']}\n\n{context['rag_context']}"
-        except Exception as e:
-            logger.debug(f"[ContextService] Technical RAG retrieval skipped: {e}")
-
     context["role_info"] = role_info_for(session)
 
-    # 4. Wire LLD v1.3 Answerability, Multi-Label Classification, Pronoun Resolution & Manifest (Items 28, 29, 30, 31, 32, 39, 40)
+    # Resolve pronouns first, so retrieval searches for what the question is about ("how did you scale it?").
     import hashlib
     conv_state = await context_orchestrator.get_conversation_state(str(session_id)) if session_id else {"entities": []}
     pronoun_res = context_orchestrator.resolve_pronoun_reference(
@@ -112,6 +86,50 @@ async def _build_session_context(
                 )
         except Exception as ev_err:
             logger.debug(f"[context] candidate evidence unavailable ({type(ev_err).__name__})")
+
+    # Retrieval (LLD #36/#37) and assembly (R5): hybrid + rerank under a deadline, then dedupe against what the
+    # prompt already has, prioritise, expand to parent sections, pack to RAG_CONTEXT_TOKENS.
+    retrieval_manifest: Dict[str, Any] = {}
+    if user_id:
+        try:
+            from app.core.config import settings
+            from app.services.context_assembly import assemble, drop_covered_snippets
+            from app.services.rag_service import rag_service, ParallelRetrievalOrchestrator
+            rag_bundle = await ParallelRetrievalOrchestrator.gather_with_deadline(
+                {
+                    "hybrid": rag_service.retrieve_hybrid(
+                        db=db,
+                        query=pronoun_res["resolved_question"] or latest_question,
+                        user_id=str(user_id),
+                        top_k=int(getattr(settings, "RAG_CONTEXT_CANDIDATES", 5) or 5),
+                    )
+                },
+                timeout_s=0.5,
+            )
+            rag_chunks = (rag_bundle.get("hybrid") or {}).get("data") or []
+            if rag_chunks:
+                parents = await rag_service.fetch_parents(db, rag_chunks, user_id=str(user_id))
+                assembled = assemble(
+                    rag_chunks,
+                    already_in_prompt=[context.get("resume_context") or "", context.get("jd_context") or ""],
+                    company=getattr(session, "company_name", None) if session else None,
+                    role=getattr(session, "role_name", None) if session else None,
+                    budget_tokens=int(getattr(settings, "RAG_CONTEXT_TOKENS", 500) or 500),
+                    parents=parents,
+                    min_priority=float(getattr(settings, "RAG_CONTEXT_MIN_PRIORITY", 0.6)),
+                )
+                retrieval_manifest = assembled.manifest()
+                if assembled.text:
+                    context["rag_context"] = assembled.text
+                    existing = drop_covered_snippets(context.get("knowledge_context") or "", assembled.text)
+                    if existing in ("None loaded.", "", None):
+                        context["knowledge_context"] = assembled.text
+                    else:
+                        context["knowledge_context"] = f"{existing}\n\n{assembled.text}"
+        except Exception as e:
+            logger.debug(f"[ContextService] Technical RAG retrieval skipped: {type(e).__name__}")
+
+    # 4. Wire LLD v1.3 Answerability, Multi-Label Classification, Pronoun Resolution & Manifest (Items 28, 29, 30, 31, 32, 39, 40)
     answerability = context_orchestrator.classify_answerability_mode(
         pronoun_res["resolved_question"],
         candidate_projects_text=context.get("candidate_evidence") or context.get("resume_context", ""),
@@ -160,8 +178,16 @@ async def _build_session_context(
         "answerability_mode": answerability["mode"],
         "primary_label": q_class["primary_label"],
         "consent_granted": consent_granted,
+        # R5: which chunks went into the prompt (ids, types, headings, scores, tokens; never text).
+        "retrieval": retrieval_manifest,
     }
-    fp_raw = f"{pronoun_res['resolved_question']}|{context.get('resume_context','')[:200]}|{answerability['mode']}"
+    # The fingerprint covers everything the model is given (LLD #27/#39): a provisional answer is promoted only
+    # if the question, every context section, the answer mode and the retrieved sources are all the same.
+    fp_parts = [pronoun_res["resolved_question"] or "", answerability["mode"]]
+    fp_parts += [str(context.get(k) or "") for k in ("resume_context", "jd_context", "knowledge_context",
+                                                       "previous_context", "role_info")]
+    fp_parts.append(",".join(sorted(str(src.get("id")) for src in retrieval_manifest.get("sources", []))))
+    fp_raw = "\x1f".join(fp_parts)
     context["answerability"] = answerability
     context["question_classification"] = q_class
     context["resolved_question"] = pronoun_res["resolved_question"]

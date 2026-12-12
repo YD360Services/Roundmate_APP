@@ -6,7 +6,7 @@ from app.core.metric_catalog import CATALOG, TEMPLATE_PREFIXES
 from app.core.telemetry import MetricsRegistry
 
 APP = pathlib.Path(__file__).resolve().parents[1] / "app"
-LITERAL = re.compile(r"""(?:metrics_registry|_mr|_metric|_job_metric)\.?(?:incr|observe)?\(\s*["']([a-z0-9_.]+)["']""")
+LITERAL = re.compile(r"""(?:metrics_registry|_mr|_metric|_job_metric)\.?(?:incr|observe|set_gauge)?\(\s*["']([a-z0-9_.]+)["']""")
 TERNARY = re.compile(r"""incr\(\s*["']([a-z0-9_.]+)["']\s+if\s+.+?\s+else\s+["']([a-z0-9_.]+)["']""")
 
 
@@ -32,7 +32,9 @@ def test_templated_metrics_expand_and_names_follow_the_rules():
     assert all(p.endswith(".") for p in TEMPLATE_PREFIXES)
     for name, d in CATALOG.items():
         assert re.fullmatch(r"[a-z0-9_]+(\.[a-z0-9_]+)+", name), name
-        assert d.kind in ("counter", "histogram")
+        assert d.kind in ("counter", "histogram", "gauge")
+        if d.kind == "gauge":
+            assert d.unit in ("mb", "ms", "count"), name
         if d.kind == "histogram":
             assert name.endswith("_ms") and d.unit == "ms", name
 
@@ -61,3 +63,17 @@ def test_metrics_endpoint_is_admin_only():
     from fastapi.testclient import TestClient
     from app.main import app
     assert TestClient(app).get("/api/v1/admins/metrics").status_code in (401, 403)
+
+
+def test_process_gauges_are_sampled_and_exported():
+    from app.core import process_stats
+    from app.core.telemetry import metrics_registry
+    m = process_stats.record_gauges()
+    assert m["rss_mb"] > 10 and m["private_mb"] > 10 and m["threads"] >= 1
+    assert process_stats.process_start_epoch() is not None
+    ms = process_stats.record_startup()
+    assert ms is not None and ms > 0
+    text = metrics_registry.prometheus_text()
+    assert "# TYPE roundmate_process_private_mb gauge" in text and "roundmate_process_startup_ms " in text
+    view = {r["name"]: r for r in metrics_registry.catalogue_view()}
+    assert view["process.rss_mb"]["value"] and view["process.rss_mb"]["kind"] == "gauge"

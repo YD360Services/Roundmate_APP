@@ -14,7 +14,8 @@ from app.db.repositories import UserRepository
 from app.cache.redis import redis_cache
 from app.core.config import settings
 from app.core.session_tokens import (
-    assign_session_token, hash_session_token, session_expired, stored_matches, touch_session, upgrade_legacy,
+    assign_session_token, expiry_reason, hash_session_token, idle_timeout, session_expired, stored_matches,
+    touch_session, upgrade_legacy,
 )
 from app.core.deps import get_current_user, get_current_user_optional, _is_admin_email
 from app.core.security import decode_token_claims, revoke_token_jti
@@ -215,6 +216,12 @@ async def check_existing_session(
         }
     
     existing_token = user.active_session_token
+    if existing_token and session_expired(user):
+        # Signed out by expiry or inactivity: nothing is live on the other device any more.
+        return {
+            "has_conflict": False,
+            "user_id": str(user.id)
+        }
     if not existing_token:
         from app.cache.keys import K
         existing_token = await redis_cache.get_cached_item(K.active_login(user.id))
@@ -295,11 +302,9 @@ async def logout(
         candidate = await _find_user_by_identifiers(
             UserRepository(db), payload.user_id, payload.firebase_uid, payload.email
         )
-        if (
-            candidate is not None
-            and stored_matches(candidate.active_session_token, payload.login_token)
-            and not session_expired(candidate)
-        ):
+        # Proving the token is enough to clear it, even after it expired or idled out (the client's
+        # idle logout races the server's own idle limit); it can only end the caller's own session.
+        if candidate is not None and stored_matches(candidate.active_session_token, payload.login_token):
             user = candidate
 
     if user is None:
@@ -365,10 +370,25 @@ async def check_session(
     if _is_admin_email(user.email or "") and payload.login_token:
         return {"valid": True, "has_session": True}
 
-    if not user.active_session_token or session_expired(user):
+    if user.active_session_token and session_expired(user):
+        # Idle (SESSION_IDLE_TIMEOUT_MINUTES) or past its expiry. `reason` lets current clients say why;
+        # older clients only read `valid` and sign out as before.
+        # The reason is told only to the holder of that token, not to anyone who knows the user's id.
+        if payload.login_token and stored_matches(user.active_session_token, payload.login_token):
+            reason = expiry_reason(user) or "expired"
+        else:
+            reason = "logged_out"
+        message = {
+            "idle_timeout": "You were signed out after inactivity",
+            "expired": "Session has expired",
+        }.get(reason, "Session has been logged out")
+        return {"valid": False, "has_session": False, "reason": reason, "message": message}
+    if not user.active_session_token:
         # User has no active token (e.g. logged out from web), reject client session
-        return {"valid": False, "has_session": False, "message": "Session has been logged out"}
+        return {"valid": False, "has_session": False, "reason": "logged_out", "message": "Session has been logged out"}
 
+    # This endpoint is a passive poll (the desktop calls it every 30 s), so it does not count as
+    # activity for the idle limit; only authenticated API calls and live-session sockets do.
     is_valid = not payload.login_token or stored_matches(user.active_session_token, payload.login_token)
     if is_valid:
         user.last_active_at = datetime.utcnow()
@@ -382,6 +402,19 @@ async def check_session(
         "has_session": True,
         "active_device": user.active_device_type or "Another Device",
         "device": user.active_device_type or "Another Device"
+    }
+
+
+@router.post("/auth/activity")
+async def report_activity(current_user=Depends(get_current_user)):
+    """Activity heartbeat. The web and desktop clients call it (at most once a minute) while the user is
+    active or a live session is running. Authenticating the request is what slides the idle window
+    (deps.get_current_user_optional), so the body is empty and identity comes only from the token.
+    An idle-expired token gets 401 here like on every other endpoint."""
+    limit = idle_timeout()
+    return {
+        "ok": True,
+        "idle_timeout_seconds": int(limit.total_seconds()) if limit else None,
     }
 
 

@@ -58,7 +58,18 @@ services:
         sync: false
 
   # No separate Background Worker service (cost). Jobs run in-process in the web service
-  # (app/main.py lifespan -> job_queue.start_workers()). backend/worker.py stays runnable if one is added later.
+  # (app/main.py lifespan -> job_queue.start_workers()); document parsing inside them runs in a separate
+  # low-priority child process (app/services/cpu_pool.py), so it doesn't stall live answers.
+  # To move ingestion off the web instance entirely (a paid Render service), uncomment this block and set
+  # RUN_JOBS_IN_WEB=false on the web service. Needs REDIS_URL (the queue lives in Valkey).
+  # - type: worker
+  #   name: roundmate-worker
+  #   runtime: python
+  #   plan: starter
+  #   region: oregon
+  #   buildCommand: "pip install -r backend/requirements.txt"
+  #   startCommand: "cd backend && python worker.py"
+  #   envVars:   # copy the web service's DATABASE_URL, REDIS_URL, JWT secret and provider-key entries here
 
   # 2. Render Managed Key Value (Valkey/Redis for WS coordination, tickets, rate limits, jobs)
   - type: keyvalue
