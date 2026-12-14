@@ -63,22 +63,22 @@ def _collect(model):
 
 def test_rate_limited_model_is_recorded_then_skipped(registry, monkeypatch):
     calls: list = []
-    _fake_adapters(monkeypatch, {"gpt-6.1-terra": "429"}, calls)
-    assert _collect("gpt-6.1-terra") == ["answer from gpt-6-luna"]
-    assert calls == ["gpt-6.1-terra", "gpt-6-luna"]
-    assert not registry.is_model_healthy("openai", "gpt-6.1-terra")  # the 429 was recorded
+    _fake_adapters(monkeypatch, {"gpt-6-luna": "429"}, calls)
+    assert _collect("gpt-6-luna") == ["answer from gpt-6.1-terra"]
+    assert calls == ["gpt-6-luna", "gpt-6.1-terra"]
+    assert not registry.is_model_healthy("openai", "gpt-6-luna")  # the 429 was recorded
 
     calls.clear()
-    assert _collect("gpt-6.1-terra") == ["answer from gpt-6-luna"]
-    assert calls == ["gpt-6-luna"]  # second answer skips the cooling model: no wasted round trip
+    assert _collect("gpt-6-luna") == ["answer from gpt-6.1-terra"]
+    assert calls == ["gpt-6.1-terra"]  # second answer skips the cooling model: no wasted round trip
 
 
 def test_everything_cooling_still_tries(registry, monkeypatch):
     calls: list = []
     _fake_adapters(monkeypatch, {}, calls)
-    registry.record_failure("openai", "gpt-6.1-terra", error_code=429)
     registry.record_failure("openai", "gpt-6-luna", error_code=429)
-    assert _collect("gpt-6.1-terra") == ["answer from gpt-6.1-terra"]
+    registry.record_failure("openai", "gpt-6.1-terra", error_code=429)
+    assert _collect("gpt-6-luna") == ["answer from gpt-6-luna"]
 
 
 def test_speech_guidance_keeps_the_interviewers_words():
