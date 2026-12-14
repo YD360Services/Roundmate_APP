@@ -58,6 +58,7 @@ class ModelRegistry:
         self._probing: Dict[str, float] = {}     # key -> when its probe started
         self._live_eligible: Optional[set] = None   # B.11: real ids allowed in Auto live answers (None = in-code list)
         self._tier_priors: Dict[str, float] = {}    # B.11: quality tier per real id from the registry table
+        self._last_sync_fingerprint: Optional[tuple] = None   # last registry sync outcome (log only on change)
         self._init_default_models()
 
     def _init_default_models(self):
@@ -208,8 +209,15 @@ class ModelRegistry:
         # B.11: live_eligible set on any row = the registry decides Auto's live candidates; all NULL = in-code list.
         self._live_eligible = eligible if any_flag else None
         self._tier_priors = tiers
-        logger.info(f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored} "
-                    f"live_eligible={len(eligible) if any_flag else 'code'} tiers={len(tiers)}")
+        # The refresh loop runs every minute: log at INFO only on the first sync and when the outcome changed
+        # (counts, switched-off models, Auto's live list, tiers), so an unchanged table adds no log lines.
+        fingerprint = (seeded, applied, disabled, ignored, tuple(sorted(self._disabled)),
+                       tuple(sorted(eligible)) if any_flag else None, tuple(sorted(tiers.items())))
+        changed = fingerprint != self._last_sync_fingerprint
+        self._last_sync_fingerprint = fingerprint
+        (logger.info if changed else logger.debug)(
+            f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored} "
+            f"live_eligible={len(eligible) if any_flag else 'code'} tiers={len(tiers)}")
         return {"seeded": seeded, "applied": applied, "disabled": disabled, "ignored": ignored}
 
     # ── half-open circuits (B.8) ──────────────────────────────────────────────────────────────────────────

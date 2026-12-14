@@ -442,3 +442,55 @@ def test_golden_set_names_only():
     for bad in ("../.env", "evals/golden_answers.starter.jsonl", "x.txt", "missing.jsonl"):
         with pytest.raises(ValueError):
             golden_path(bad)
+
+
+def test_registry_sync_logs_at_info_only_when_something_changed():
+    import logging
+    from sqlalchemy import update
+    from app.db.models import LLMModelRegistryRecord
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.db.database import Base
+
+    records = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    log = logging.getLogger("roundmate.model_registry")
+    handler, old_level, old_disabled = Grab(level=logging.DEBUG), log.level, log.disabled
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    log.disabled = False
+
+    def infos():
+        n = sum(1 for r in records if r.levelno == logging.INFO and "synced" in r.getMessage())
+        records.clear()
+        return n
+
+    async def go():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        reg = ModelRegistry()
+        out = []
+        async with Session() as db:
+            for _ in range(3):                                   # first sync seeds, then two unchanged syncs
+                records.clear()
+                await reg.sync_with_db(db)
+                out.append(infos())
+            await db.execute(update(LLMModelRegistryRecord).where(LLMModelRegistryRecord.model_id == "claude-sonnet-5-5")
+                             .values(live_eligible=True))
+            await db.commit()
+            await reg.sync_with_db(db)                           # Auto's live list changed
+            out.append(infos())
+        await engine.dispose()
+        return out
+
+    try:
+        assert asyncio.run(go()) == [1, 1, 0, 1]
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(old_level)
+        log.disabled = old_disabled
