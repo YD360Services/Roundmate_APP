@@ -156,7 +156,7 @@ class Settings(BaseSettings):
     DEEPGRAM_MODEL: str = "nova-3"  # default streaming ASR model (LLD: Nova-3)
     OPENAI_MODEL: str = "gpt-6-luna"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
-    ANTHROPIC_MODEL: str = "claude-haiku-4-5-20251001"
+    ANTHROPIC_MODEL: str = "claude-haiku-5-5"
     XAI_API_KEY: str = ""
     XAI_MODEL: str = "grok-3"
     

@@ -313,7 +313,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         elif settings.OPENAI_API_KEY:
             return settings.OPENAI_MODEL or "gpt-6-luna"
         elif settings.ANTHROPIC_API_KEY:
-            return "claude-haiku-4-5-20251001"
+            return "claude-haiku-5-5"
         return ""
     elif is_screenshot:
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
