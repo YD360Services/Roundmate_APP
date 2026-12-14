@@ -56,6 +56,9 @@ async def lifespan(app: FastAPI):
     # R7: eval quality scores for the router, reloaded from model_quality every 10 minutes.
     from app.routing.quality import refresh_loop as _quality_refresh
     _quality_task = _asyncio.create_task(_quality_refresh())
+    # Router speed/error numbers survive restarts and free-plan sleeps: restored now, saved to Valkey every 30 s.
+    from app.routing import stats as _route_stats
+    _route_stats_task = _asyncio.create_task(_route_stats.persist_loop())
     
     # LLD #9/#50: bring the schema to this build's Alembic head before serving (no paid Pre-Deploy needed).
     # A failure stops startup, so Render keeps the previous deploy live.
@@ -104,6 +107,11 @@ async def lifespan(app: FastAPI):
     _cpu_pool.shutdown()
     _route_log_task.cancel()
     _quality_task.cancel()
+    _route_stats_task.cancel()
+    try:
+        await _asyncio.wait_for(_route_stats.save(), timeout=3.0)
+    except BaseException:
+        pass
     try:
         await _route_log_task
     except BaseException:
