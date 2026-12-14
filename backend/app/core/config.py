@@ -150,7 +150,7 @@ class Settings(BaseSettings):
     PAYU_SALT: str = ""
     
     # Standard Production Real Model Identifiers
-    GEMINI_MODEL: str = "gemini-3.8-flash-lite-tts"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     # Price per streamed ASR minute for ai_token_usage rows. 0 = not priced (set it on Render).
     ASR_COST_PER_MINUTE_USD: float = 0.0
     DEEPGRAM_MODEL: str = "nova-3"  # default streaming ASR model (LLD: Nova-3)

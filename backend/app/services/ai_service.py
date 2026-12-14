@@ -307,7 +307,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
     # 2. Fallbacks based on task types if model is not set
     if is_live_answer:
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
-            return "gemini-3.8-flash-lite-tts"
+            return "gemini-3.5-flash-lite"
         elif settings.GROQ_API_KEY:
             return settings.GROQ_MODEL or "openai/gpt-oss-120b"
         elif settings.OPENAI_API_KEY:
@@ -323,7 +323,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         return "gemini-3.6-flash"
     else:
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
-            return "gemini-3.8-flash-lite-tts"
+            return "gemini-3.5-flash-lite"
         elif settings.GROQ_API_KEY:
             return settings.GROQ_MODEL or "openai/gpt-oss-120b"
         elif settings.OPENAI_API_KEY:
