@@ -339,11 +339,10 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
             return settings.OPENAI_MODEL or "gpt-6-luna"
         return ""
 
-def failover_model_chain(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None,
-                         needs_vision: bool = False, route_ctx: Optional[Any] = None) -> List[str]:
-    """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
-    default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
-    output has reached the user yet, so switching models never splices two models into one answer."""
+def candidate_pool(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None) -> List[str]:
+    """Every model the router may choose from for this call, before routing: the requested/task model, one default
+    per configured provider and, for Auto live answers, the strong models (limited to the registry's live list when
+    one is set). De-duplicated real ids. The quality eval uses this to test the whole Auto pool."""
     if is_auto_model(requested):
         requested = None
     candidates: List[str] = []
@@ -384,6 +383,18 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
             if real_id not in chain and _provider_configured(provider_of(real_id)):
                 chain.append(real_id)
         chain = [m for m in chain if m in eligible] or chain
+    return chain
+
+
+def failover_model_chain(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None,
+                         needs_vision: bool = False, route_ctx: Optional[Any] = None) -> List[str]:
+    """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
+    default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
+    output has reached the user yet, so switching models never splices two models into one answer."""
+    if is_auto_model(requested):
+        requested = None
+    chain = candidate_pool(requested, system_prompt, task)
+    from app.core.model_registry import model_registry
     from app.routing import ModelChain, RouteFeatures, route, task_from_prompt
     # Explicit task from the caller (R7); the prompt-keyword guess is only the fallback for old call sites.
     task = task or task_from_prompt(system_prompt, requested or "")

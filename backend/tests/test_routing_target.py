@@ -494,3 +494,28 @@ def test_registry_sync_logs_at_info_only_when_something_changed():
         log.removeHandler(handler)
         log.setLevel(old_level)
         log.disabled = old_disabled
+
+
+def test_fixed_temperature_models_get_no_temperature():
+    from app.services.llm_adapter import LLMRequest, OpenAICompatibleAdapter, accepts_temperature
+    for m in ("gpt-6.1-terra", "gpt-6-luna", "gpt-5", "o3-mini", "o1"):
+        assert not accepts_temperature(m), m
+        assert "temperature" not in OpenAICompatibleAdapter._kwargs(LLMRequest(prompt="q", model_id=m), stream=True)
+    for m in ("gpt-4o", "gpt-4o-mini", "openai/gpt-oss-120b", "grok-3", "llama-3.3-70b"):
+        assert accepts_temperature(m), m
+        assert OpenAICompatibleAdapter._kwargs(LLMRequest(prompt="q", model_id=m), stream=True)["temperature"] == 0.3
+
+
+def test_eval_default_models_cover_the_whole_auto_pool(monkeypatch):
+    from app.core.config import settings
+    from app.services import ai_service
+    from app.routing.evals import default_models
+    for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY"):
+        monkeypatch.setattr(settings, k, "x", raising=False)
+    monkeypatch.setattr(ai_service, "is_gemini_disabled", lambda: False)
+    models = default_models()
+    chain = ai_service.failover_model_chain(None, "candidate interview", task="live_answer")
+    assert set(chain) <= set(models)
+    assert {"claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6-luna", "claude-haiku-5-5", "grok-3",
+            "openai/gpt-oss-120b", "gemini-3.8-flash"} <= set(models)
+    assert len(models) == len(set(models)) == 8          # the routed chain is only primary + backups

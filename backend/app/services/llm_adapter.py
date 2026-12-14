@@ -10,6 +10,7 @@ Clients come from ai_service.get_*_client at call time, so their timeouts / retr
 apply, and tests can patch them in one place. Which model a request uses is still decided by
 ai_service.resolve_model_by_task (model mappings and prices are LLD #42, on hold).
 """
+import re
 import asyncio
 import time
 from abc import ABC, abstractmethod
@@ -158,6 +159,16 @@ class _ProviderAdapter(BaseLLMAdapter):
         ...
 
 
+# OpenAI models that accept only the default temperature (1): the GPT-5+ families (GPT 6 Terra, GPT 6 Luna) and
+# the o-series. Sending any other value is a 400, so the adapter leaves temperature out for them. Groq ids such as
+# "openai/gpt-oss-120b" don't match and keep their temperature.
+_FIXED_TEMPERATURE = re.compile(r"^(gpt-(?:[5-9]|\d{2,})|o\d)", re.IGNORECASE)
+
+
+def accepts_temperature(model_id: str) -> bool:
+    return not _FIXED_TEMPERATURE.match((model_id or "").strip())
+
+
 def _usage_from_openai(resp: Any) -> LLMUsage:
     u = getattr(resp, "usage", None)
     if u is None:
@@ -185,7 +196,7 @@ class OpenAICompatibleAdapter(_ProviderAdapter):
                 {"role": "user", "content": req.prompt},
             ],
         }
-        if req.temperature is not None:
+        if req.temperature is not None and accepts_temperature(req.model_id):
             kwargs["temperature"] = req.temperature
         if req.response_json:
             kwargs["response_format"] = {"type": "json_object"}

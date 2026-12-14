@@ -143,8 +143,8 @@ async def write_scores(results: Dict[str, Dict[str, Any]], task: str, eval_set: 
 
 def default_models(task: str = "live_answer") -> List[str]:
     """Every model Auto may use for live answers (the candidate list with every key configured)."""
-    from app.services.ai_service import failover_model_chain
-    return [m for m in failover_model_chain(None, "candidate interview", task=task) if m]
+    from app.services.ai_service import candidate_pool
+    return [m for m in candidate_pool(None, "candidate interview", task=task) if m]
 
 
 def _provider_stream(prompt: str, system: str, model: str):
