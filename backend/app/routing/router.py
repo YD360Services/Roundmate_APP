@@ -14,13 +14,19 @@ Rules (LLD #10, #41, #43):
   every good model and each keeps being measured. A slow or failing model is never inside the margin.
 - Live answers get a hedge time: if the primary has no token by then, the first backup races it; the first
   stream to produce a token wins and the other is cancelled before anything from it is shown.
+- Target B.4: quality is looked up per question type (coding / design / behavioral / conceptual) and nudged by
+  online signals (B.5); a hard question is scored against 1.3x the speed budget.
+- Target B.9: the final answer of a question reuses the model that answered its provisional answer while that
+  model is healthy (sticky), so the provisional answer can be promoted.
+- Target B.12: a share of sessions (stable per session) can run a canary policy with its own version.
 """
 import random
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from app.routing.features import LIVE_ANSWER, LIVE_PROVISIONAL, RouteFeatures
-from app.routing.policy import POLICY_VERSION, W_STATIC, hedge_after_ms, passes_filters, score
+from app.routing.policy import (DEFAULT_POLICY, POLICY_VERSION, W_STATIC, Policy, hedge_after_ms, passes_filters,
+                                 policy_for, score)
 from app.routing.quality import QualityStore, quality_store
 from app.routing.stats import RouteStats, route_stats
 
@@ -59,10 +65,20 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
           is_healthy: Callable[[str, str], bool], stats: Optional[RouteStats] = None,
           quality: Optional[QualityStore] = None, cost_of: Optional[Callable[[str], Optional[float]]] = None,
           supports_vision: Optional[Callable[[str], bool]] = None, hedging: bool = False,
-          vary_margin: float = 0.0, rng: Optional[Callable[[], float]] = None) -> RoutePlan:
+          vary_margin: float = 0.0, rng: Optional[Callable[[], float]] = None,
+          policy: Optional[Policy] = None) -> RoutePlan:
     st = stats or route_stats
     qs = quality or quality_store
+    policy = policy or policy_for(features.bucket_key)
+    if policy.vary_margin is not None:
+        vary_margin = policy.vary_margin
     reasons: List[str] = [f"task:{features.task}"]
+    if features.question_type and features.question_type != "any":
+        reasons.append(f"qtype:{features.question_type}")
+    if features.complexity == "high":
+        reasons.append("complex:high")
+    if policy is not DEFAULT_POLICY:
+        reasons.append("policy:canary")
     seen: List[str] = []
     for m in features.candidates:
         if m and m not in seen:
@@ -73,7 +89,8 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
             reasons.append("vision_filter")
             seen = capable
     if not seen:
-        return RoutePlan(primary="", backups=(), reasons=(*reasons, "no_candidates"), task=features.task)
+        return RoutePlan(primary="", backups=(), reasons=(*reasons, "no_candidates"), task=features.task,
+                         policy_version=policy.version)
 
     healthy = [m for m in seen if passes_filters(m, provider_of(m), is_healthy)]
     unhealthy = [m for m in seen if m not in healthy]
@@ -82,14 +99,22 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
 
     requested = features.requested_model
     ordered: List[str]
+    sticky = features.sticky_model
     if requested and requested in healthy:
         reasons.append("user_choice")
         rest = [m for m in healthy if m != requested]
-        ordered = [requested, *_rank(rest, features, seen, st, qs, cost_of)]
+        ordered = [requested, *_rank(rest, features, seen, st, qs, cost_of, policy)]
+    elif sticky and sticky in healthy:
+        # Same model as this question's provisional answer, so that answer can be promoted (B.9).
+        reasons.append("sticky")
+        rest = [m for m in healthy if m != sticky]
+        ordered = [sticky, *_rank(rest, features, seen, st, qs, cost_of, policy)]
     else:
         if requested:
             reasons.append("user_choice_unavailable")
-        scored = _scored(healthy, features, seen, st, qs, cost_of)
+        if sticky:
+            reasons.append("sticky_unavailable")
+        scored = _scored(healthy, features, seen, st, qs, cost_of, policy)
         ranked = [m for _, m in scored]
         if ranked and seen and ranked[0] != next((m for m in seen if m in healthy), None):
             reasons.append("scored")
@@ -111,32 +136,49 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
         unhealthy = []
 
     primary = ordered[0]
+    if qs is not None:
+        reasons.append(f"quality:{qs.source(features.task, primary, features.question_type)}")
     backups = (_diversify(primary, ordered[1:], provider_of) + unhealthy)[:MAX_BACKUPS]
     hedge: Optional[int] = None
     if hedging and features.task == LIVE_ANSWER and backups and backups[0] not in unhealthy:
         hedge = hedge_after_ms(st.get(primary), st.get(backups[0]), features.latency_budget_ms)
         reasons.append(f"hedge:{hedge}" if hedge else "no_hedge:backup_slow_or_failing")
     return RoutePlan(primary=primary, backups=tuple(backups), reasons=tuple(reasons), hedge_after_ms=hedge,
-                     task=features.task)
+                     task=features.task, policy_version=policy.version)
 
 
 def _rank(models: List[str], features: RouteFeatures, static: List[str], st: RouteStats,
-          qs: Optional[QualityStore] = None, cost_of: Optional[Callable[[str], Optional[float]]] = None) -> List[str]:
+          qs: Optional[QualityStore] = None, cost_of: Optional[Callable[[str], Optional[float]]] = None,
+          policy: Policy = DEFAULT_POLICY) -> List[str]:
     """Models by score (lower first); ties keep the static order. Stable and deterministic."""
-    return [m for _, m in _scored(models, features, static, st, qs, cost_of)]
+    return [m for _, m in _scored(models, features, static, st, qs, cost_of, policy)]
+
+
+def _quality(qs: Optional[QualityStore], st: RouteStats, features: RouteFeatures, model: str) -> Optional[float]:
+    """Measured (per question type) or prior quality, nudged by online signals (B.5, at most +-0.05)."""
+    if qs is None:
+        return None
+    q = qs.get_or_prior(features.task, model, features.question_type)
+    if q is None:
+        return None
+    from app.core.config import settings
+    if not getattr(settings, "ROUTING_ONLINE_QUALITY", True):
+        return q
+    return max(0.0, min(1.0, q + st.quality_adjustment(model, features.question_type)))
 
 
 def _scored(models: List[str], features: RouteFeatures, static: List[str], st: RouteStats,
             qs: Optional[QualityStore] = None,
-            cost_of: Optional[Callable[[str], Optional[float]]] = None) -> List[Tuple[float, str]]:
+            cost_of: Optional[Callable[[str], Optional[float]]] = None,
+            policy: Policy = DEFAULT_POLICY) -> List[Tuple[float, str]]:
     """(score, model) pairs, best (lowest) first; ties keep the static order."""
-    budget = features.latency_budget_ms
+    budget = features.speed_budget_ms
     keyed = []
     for m in models:
-        q = qs.get_or_prior(features.task, m) if qs is not None else None
+        q = _quality(qs, st, features, m)
         c = cost_of(m) if (cost_of is not None and features.cost_weight) else None
         keyed.append((score(st.get(m), budget, static.index(m), quality=q, cost_per_m_out=c,
-                            cost_weight=features.cost_weight), static.index(m), m))
+                            cost_weight=features.cost_weight, policy=policy), static.index(m), m))
     keyed.sort()
     return [(sc, m) for sc, _, m in keyed]
 

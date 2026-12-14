@@ -1,9 +1,15 @@
 """Scoring for automatic model choice. Pure functions over numbers: deterministic and unit-testable."""
+import hashlib
+import json
+import logging
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 from app.routing.stats import MIN_OUTCOMES, MIN_SAMPLES, ModelStats
 
-POLICY_VERSION = "route-2026-12-14.2"
+logger = logging.getLogger(__name__)
+
+POLICY_VERSION = "route-2026-12-14.3"
 
 # Quality first, speed second (owner decision 2026-12-14). Lower total is better.
 # - Quality is the biggest term: (1 - quality) x W_QUALITY, quality from offline evals, else the built-in tier.
@@ -22,19 +28,67 @@ HEDGE_MIN_MS = 400
 HEDGE_DEFAULT_MS = 900      # used while the primary has too few samples to know its p95
 
 
+@dataclass(frozen=True)
+class Policy:
+    """One set of weights. The live policy is DEFAULT_POLICY; a canary (B.12) overrides some weights for a share
+    of sessions and carries its own version, so route_decisions rows tell the two apart."""
+    version: str = POLICY_VERSION
+    w_quality: float = W_QUALITY
+    w_latency: float = W_LATENCY
+    w_latency_over: float = W_LATENCY_OVER
+    w_errors: float = W_ERRORS
+    vary_margin: Optional[float] = None    # None = the ROUTING_VARIATION_MARGIN setting
+
+
+DEFAULT_POLICY = Policy()
+_CANARY_FIELDS = ("w_quality", "w_latency", "w_latency_over", "w_errors", "vary_margin")
+
+
+def canary_policy(overrides_json: str) -> Optional[Policy]:
+    """Policy from ROUTING_CANARY_WEIGHTS (JSON of weight overrides), or None when empty or invalid."""
+    if not (overrides_json or "").strip():
+        return None
+    try:
+        raw = json.loads(overrides_json)
+        values = {k: float(raw[k]) for k in _CANARY_FIELDS if k in raw}
+    except (ValueError, TypeError, AttributeError):
+        logger.warning("[Routing] ROUTING_CANARY_WEIGHTS ignored (not a JSON object of numbers)")
+        return None
+    if not values or any(v < 0 for v in values.values()):
+        return None
+    tag = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:6]
+    return replace(DEFAULT_POLICY, version=f"{POLICY_VERSION}+canary-{tag}", **values)
+
+
+def in_canary(bucket_key: str, percent: float) -> bool:
+    """Stable per key (a session never switches policy midway). percent 0..100."""
+    if not bucket_key or percent <= 0:
+        return False
+    return int(hashlib.sha256(bucket_key.encode()).hexdigest()[:8], 16) % 100 < min(100.0, percent)
+
+
+def policy_for(bucket_key: str) -> Policy:
+    from app.core.config import settings
+    percent = float(getattr(settings, "ROUTING_CANARY_PERCENT", 0) or 0)
+    if not in_canary(bucket_key, percent):
+        return DEFAULT_POLICY
+    return canary_policy(str(getattr(settings, "ROUTING_CANARY_WEIGHTS", "") or "")) or DEFAULT_POLICY
+
+
 def score(stats: ModelStats, budget_ms: int, static_index: int, quality: Optional[float] = None,
-          cost_per_m_out: Optional[float] = None, cost_weight: float = 0.0) -> float:
+          cost_per_m_out: Optional[float] = None, cost_weight: float = 0.0,
+          policy: Policy = DEFAULT_POLICY) -> float:
     """Lower is better. A model with too few samples is scored as neutral on speed (exactly on budget) and errors
     (none), so with no data the quality tiers decide, and a measured model's speed moves it a little within the
     budget and a lot once it goes over."""
     ratio = 1.0 if (stats.samples < MIN_SAMPLES or stats.ttft_p95_ms is None) else stats.ttft_p95_ms / max(1, budget_ms)
-    latency = W_LATENCY * min(ratio, 1.0) + W_LATENCY_OVER * max(0.0, ratio - 1.0)
+    latency = policy.w_latency * min(ratio, 1.0) + policy.w_latency_over * max(0.0, ratio - 1.0)
     # Error rate counts once there are a few outcomes, even with no first-token samples: a model that fails every
     # call never produces a TTFT, and must still sink.
     errors = stats.error_rate if stats.outcomes >= MIN_OUTCOMES else 0.0
-    total = latency + W_ERRORS * errors + W_STATIC * static_index
+    total = latency + policy.w_errors * errors + W_STATIC * static_index
     if quality is not None:
-        total += W_QUALITY * (1.0 - quality)
+        total += policy.w_quality * (1.0 - quality)
     if cost_weight and cost_per_m_out is not None:
         total += cost_weight * min(2.0, cost_per_m_out / COST_REF_PER_M_OUT)
     return total

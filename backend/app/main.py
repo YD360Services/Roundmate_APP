@@ -56,7 +56,8 @@ async def lifespan(app: FastAPI):
     # R7: eval quality scores for the router, reloaded from model_quality every 10 minutes.
     from app.routing.quality import refresh_loop as _quality_refresh
     _quality_task = _asyncio.create_task(_quality_refresh())
-    # Router speed/error numbers survive restarts and free-plan sleeps: restored now, saved to Valkey every 30 s.
+    # Router numbers are shared through Valkey (every 5 s) and survive restarts and free-plan sleeps; the same
+    # loop shares health cooldowns between instances.
     from app.routing import stats as _route_stats
     _route_stats_task = _asyncio.create_task(_route_stats.persist_loop())
     
@@ -78,6 +79,9 @@ async def lifespan(app: FastAPI):
                 await model_registry.sync_with_db(_db)
     except Exception as reg_err:
         logger.warning(f"Model registry DB sync skipped ({type(reg_err).__name__}); using built-in defaults")
+    # B.11: registry edits (is_active, live_eligible, tier_prior) apply within a minute, no restart.
+    from app.core.model_registry import registry_refresh_loop as _registry_refresh
+    _registry_task = _asyncio.create_task(_registry_refresh())
 
     # Notify live WebSocket clients on SIGTERM before uvicorn closes their sockets (LLD #55).
     from app.api.websockets import install_sigterm_drain_notice
@@ -107,6 +111,7 @@ async def lifespan(app: FastAPI):
     _cpu_pool.shutdown()
     _route_log_task.cancel()
     _quality_task.cancel()
+    _registry_task.cancel()
     _route_stats_task.cancel()
     try:
         await _asyncio.wait_for(_route_stats.save(), timeout=3.0)

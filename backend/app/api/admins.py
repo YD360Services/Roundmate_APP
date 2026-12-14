@@ -388,3 +388,77 @@ async def delete_public_source(source_id: str, admin: User = Depends(require_adm
                                                     SourceProvenance.access_scope == "public"))
     await db.commit()
     logger.info(f"[Admin] public source deleted admin_id={admin.id} source_id={source_id}")
+
+
+# ── Model routing (Intelligence Routing LLD, Part B) ────────────────────────────────────────────────────────────
+
+class RoutingEvalRequest(BaseModel):
+    golden: Optional[str] = None          # a .jsonl file name in backend/evals (default: the starter set)
+    models: Optional[List[str]] = None    # default: every model Auto may use for live answers
+    task: Optional[str] = None            # default: live_answer
+
+
+@router.post("/admins/routing/evals", status_code=status.HTTP_202_ACCEPTED)
+async def queue_routing_eval(body: RoutingEvalRequest, admin: User = Depends(require_admin_user)):
+    """B.3: measure answer quality per model and question type on the golden set. Real provider calls (costs
+    tokens), so it only runs when an admin starts it, and a failed run is not retried."""
+    from app.core.job_queue import job_queue
+    from app.routing import tasks as route_tasks
+    from app.routing.evals import DEFAULT_GOLDEN, golden_path
+    golden = body.golden or DEFAULT_GOLDEN
+    try:
+        golden_path(golden)
+    except ValueError as bad:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(bad))
+    task = body.task or route_tasks.LIVE_ANSWER
+    if task not in route_tasks.TASKS:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="unknown task")
+    models = [m.strip()[:120] for m in (body.models or []) if m and m.strip()][:20]
+    job_id = await job_queue.enqueue(
+        "model_quality_eval", {"golden": golden, "models": models, "task": task},
+        idempotency_key=f"quality_eval:{task}:{golden}:{datetime.utcnow():%Y%m%d%H}", max_retries=0,
+    )
+    logger.info(f"[Admin] routing eval queued admin_id={admin.id} job_id={job_id} task={task}")
+    return {"job_id": job_id, "golden": golden, "task": task, "models": models or "auto"}
+
+
+@router.get("/admins/routing/state")
+async def routing_state(admin: User = Depends(require_admin_user)):
+    """What the router is working from right now: policies, speed/error numbers, quality, circuits. Numbers and
+    model ids only."""
+    from app.core.model_registry import model_registry
+    from app.routing import quality_store, route_stats
+    from app.routing.policy import POLICY_VERSION, canary_policy
+    from app.services.ai_service import provider_of
+    canary = canary_policy(str(settings.ROUTING_CANARY_WEIGHTS or ""))
+    stats = route_stats.snapshot()
+    eligible = model_registry.live_eligible()
+    return {
+        "policy_version": POLICY_VERSION,
+        "canary": {"percent": float(settings.ROUTING_CANARY_PERCENT or 0),
+                   "version": canary.version if canary else None},
+        "switches": {k: getattr(settings, k) for k in (
+            "SMART_ROUTING_ENABLED", "LLM_HEDGING_ENABLED", "ROUTING_VARIATION_MARGIN", "ROUTING_QUALITY_SOURCE",
+            "ROUTING_QUESTION_AWARE", "ROUTING_ONLINE_QUALITY", "ROUTING_SHARED_STATE",
+            "ROUTING_STICKY_PER_QUESTION")},
+        "live_eligible": sorted(eligible) if eligible is not None else "code",
+        "stats": stats,
+        "quality": quality_store.snapshot(),
+        "circuits": {m: model_registry.circuit_state(provider_of(m), m) for m in stats},
+    }
+
+
+@router.get("/admins/routing/slo")
+async def routing_slo(hours: float = 24.0, admin: User = Depends(require_admin_user),
+                      db: AsyncSession = Depends(get_db)):
+    """B.12: routing SLOs measured from route_decisions over the last `hours` (1..720)."""
+    from app.db.models import RouteDecision
+    from app.routing import slo
+    hours = max(1.0, min(720.0, float(hours)))
+    since = datetime.utcnow() - timedelta(hours=hours)
+    rows = (await db.execute(select(
+        RouteDecision.task, RouteDecision.status, RouteDecision.failovers, RouteDecision.first_token_ms,
+        RouteDecision.hedged, RouteDecision.reasons, RouteDecision.model_used, RouteDecision.question_type,
+        RouteDecision.policy_version,
+    ).where(RouteDecision.created_at >= since))).mappings().all()
+    return {"hours": hours, **slo.compute(dict(r) for r in rows)}

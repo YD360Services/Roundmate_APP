@@ -875,3 +875,12 @@ async def execute_interview_experience_process(payload: Dict[str, Any]) -> Dict[
 
 
 job_queue.register_handler("interview_experience_process", execute_interview_experience_process)
+
+
+async def execute_model_quality_eval(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Routing B.3: run the golden set against each model and write model_quality (admin-started only)."""
+    from app.routing.evals import run_job
+    return await run_job(payload)
+
+
+job_queue.register_handler("model_quality_eval", execute_model_quality_eval)

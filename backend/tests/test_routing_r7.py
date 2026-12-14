@@ -297,7 +297,9 @@ def test_eval_model_quality_writes_scores_router_reads_them(monkeypatch):
         return res, n, n2, qs, loaded
     res, n, n2, qs, loaded = asyncio.run(go())
     assert res["good"]["score"] == 1.0 and res["bad"]["score"] == 0.0
-    assert n == n2 == 2 and loaded == 2
+    assert n == n2 == 2 and loaded == 4          # per model: an "any" row + one for the question type (design)
+    assert res["good"]["by_type"]["design"]["score"] == 1.0
+    assert qs.get("live_answer", "good", "design") == 1.0
     assert qs.get("live_answer", "good") == 1.0 and qs.get("mock_eval", "bad") == 0.0   # falls back to live_answer
     plan = route(RouteFeatures(task=tasks.LIVE_ANSWER, candidates=("bad", "good")), lambda m: "google", healthy,
                  stats=RouteStats(), quality=qs)

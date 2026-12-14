@@ -628,6 +628,10 @@ class LLMModelRegistryRecord(Base):
     output_cost_per_1m: Mapped[float] = mapped_column(Float, default=0.0)
     avg_ttft_ms: Mapped[int] = mapped_column(Integer, default=500)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # B.11: which models Auto may use for live answers, and their cold-start quality tier. live_eligible NULL on
+    # every row = the in-code candidate list; tier_prior NULL = the in-code QUALITY_PRIOR.
+    live_eligible: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    tier_prior: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -642,7 +646,7 @@ class RouteDecision(Base):
     trace_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     task: Mapped[str] = mapped_column(String(30), nullable=False)
     routing_mode: Mapped[str] = mapped_column(String(10), nullable=False)        # smart | legacy
-    policy_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    policy_version: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     requested_model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     chain: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)     # planned order, comma-separated
     reasons: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)   # reason codes, comma-separated
@@ -651,16 +655,19 @@ class RouteDecision(Base):
     failovers: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     first_token_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False)              # ok | error | cancelled
+    question_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)   # routing.profile type (B.4)
+    hedged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)     # a backup raced the primary
 
 
 class ModelQuality(Base):
     """R7 phase 4: offline eval score per (task, model), written by scripts/eval_model_quality.py and read by the
     router. Numbers and model ids only."""
     __tablename__ = "model_quality"
-    __table_args__ = (UniqueConstraint("task", "model_id", name="uq_model_quality_task_model"),)
+    __table_args__ = (UniqueConstraint("task", "question_type", "model_id", name="uq_model_quality_task_type_model"),)
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     task: Mapped[str] = mapped_column(String(30), nullable=False)
+    question_type: Mapped[str] = mapped_column(String(20), nullable=False, default="any")  # routing.profile type
     model_id: Mapped[str] = mapped_column(String(120), nullable=False)
     score: Mapped[float] = mapped_column(Float, nullable=False)             # 0..1, rule pass rate
     samples: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

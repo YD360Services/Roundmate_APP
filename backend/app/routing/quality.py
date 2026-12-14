@@ -1,4 +1,4 @@
-"""Answer quality per (task, model), from offline evals (R7 phase 4). In-memory copy of the model_quality table.
+"""Answer quality per (task, question type, model), from offline evals (R7 phase 4, target B.3). In-memory copy of the model_quality table.
 
 Filled by scripts/eval_model_quality.py, which runs the golden answer set against each configured model and
 writes the rule pass rate. The app reloads the table every few minutes; the router reads it from memory, so a
@@ -7,6 +7,7 @@ routing decision never waits on the database. No data = no quality term, so a co
 import asyncio
 import logging
 import threading
+from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -28,31 +29,102 @@ QUALITY_PRIOR: Dict[str, float] = {
 }
 
 
+ANY = "any"
+STALE_AFTER_DAYS = 30.0     # a measured score older than this starts fading back toward the prior
+FORGET_AFTER_DAYS = 90.0    # ... and is fully back on the prior at this age
+DROP_ALERT = 0.10           # a re-measured score this much lower than before logs a warning
+
+
+def _measured_enabled() -> bool:
+    try:
+        from app.core.config import settings
+        return str(getattr(settings, "ROUTING_QUALITY_SOURCE", "measured") or "measured").lower() != "prior"
+    except Exception:
+        return True
+
+
+def prior_for(model: str) -> Optional[float]:
+    """Cold-start quality: the tier set in llm_model_registry (B.11) if any, else the in-code QUALITY_PRIOR."""
+    try:
+        from app.core.model_registry import model_registry
+        tier = model_registry.tier_prior(model)
+        if tier is not None:
+            return tier
+    except Exception:
+        pass
+    return QUALITY_PRIOR.get(model)
+
+
+def _age_weight(updated_at: Optional[datetime], now: Optional[datetime] = None) -> float:
+    """1.0 for a fresh score, falling linearly to 0.0 between STALE_AFTER_DAYS and FORGET_AFTER_DAYS."""
+    if updated_at is None:
+        return 1.0
+    now = now or datetime.now(timezone.utc)
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    days = (now - updated_at).total_seconds() / 86400.0
+    if days <= STALE_AFTER_DAYS:
+        return 1.0
+    if days >= FORGET_AFTER_DAYS:
+        return 0.0
+    return 1.0 - (days - STALE_AFTER_DAYS) / (FORGET_AFTER_DAYS - STALE_AFTER_DAYS)
+
+
 class QualityStore:
+    """Measured quality per (task, question_type, model). question_type "any" is the all-questions score."""
+
     def __init__(self) -> None:
-        self._scores: Dict[Tuple[str, str], Tuple[float, int]] = {}
+        self._scores: Dict[Tuple[str, str, str], Tuple[float, int, Optional[datetime]]] = {}
         self._lock = threading.Lock()
 
-    def set(self, task: str, model: str, score: float, samples: int) -> None:
+    def set(self, task: str, model: str, score: float, samples: int, question_type: str = ANY,
+            updated_at: Optional[datetime] = None) -> None:
         with self._lock:
-            self._scores[(task, model)] = (max(0.0, min(1.0, float(score))), int(samples))
+            self._scores[(task, question_type or ANY, model)] = (max(0.0, min(1.0, float(score))), int(samples),
+                                                                 updated_at)
 
-    def get(self, task: str, model: str) -> Optional[float]:
-        """Quality 0..1 for this task, else the model's live_answer score, else None (unknown)."""
+    def _lookup(self, task: str, model: str, question_type: str) -> Optional[Tuple[float, int, Optional[datetime]]]:
+        """Most specific measurement with enough items: (task, type), (task, any), (live_answer, type),
+        (live_answer, any)."""
+        qt = question_type or ANY
+        keys = [(task, qt, model), (task, ANY, model), ("live_answer", qt, model), ("live_answer", ANY, model)]
         with self._lock:
-            hit = self._scores.get((task, model)) or self._scores.get(("live_answer", model))
-        if hit is None or hit[1] < MIN_QUALITY_SAMPLES:
+            for key in keys:
+                hit = self._scores.get(key)
+                if hit is not None and hit[1] >= MIN_QUALITY_SAMPLES:
+                    return hit
+        return None
+
+    def get(self, task: str, model: str, question_type: str = ANY) -> Optional[float]:
+        """Measured quality 0..1 (most specific first), else None. Stale scores fade toward the prior."""
+        if not _measured_enabled():
             return None
-        return hit[0]
+        hit = self._lookup(task, model, question_type)
+        if hit is None:
+            return None
+        weight = _age_weight(hit[2])
+        prior = prior_for(model)
+        if weight >= 1.0 or prior is None:
+            return hit[0] if weight > 0 or prior is None else prior
+        return weight * hit[0] + (1.0 - weight) * prior
 
-    def get_or_prior(self, task: str, model: str) -> Optional[float]:
+    def source(self, task: str, model: str, question_type: str = ANY) -> str:
+        """"measured" | "prior" | "none", for the decision log."""
+        hit = self._lookup(task, model, question_type) if _measured_enabled() else None
+        if hit is not None and _age_weight(hit[2]) > 0:
+            return "measured"
+        return "prior" if prior_for(model) is not None else "none"
+
+    def get_or_prior(self, task: str, model: str, question_type: str = ANY) -> Optional[float]:
         """Measured quality when there is enough of it, else the built-in tier, else None."""
-        measured = self.get(task, model)
-        return measured if measured is not None else QUALITY_PRIOR.get(model)
+        measured = self.get(task, model, question_type)
+        return measured if measured is not None else prior_for(model)
 
-    def snapshot(self) -> Dict[str, Dict[str, float]]:
+    def snapshot(self) -> Dict[str, Dict[str, object]]:
         with self._lock:
-            return {f"{t}|{m}": {"score": s, "samples": n} for (t, m), (s, n) in sorted(self._scores.items())}
+            return {f"{t}|{q}|{m}": {"score": s, "samples": n,
+                                     "updated_at": u.isoformat() if u else None}
+                    for (t, q, m), (s, n, u) in sorted(self._scores.items())}
 
     def reset(self) -> None:
         with self._lock:
@@ -66,7 +138,9 @@ class QualityStore:
         from app.db.models import ModelQuality
         async with database.SessionLocal() as db:
             rows = (await db.execute(select(ModelQuality))).scalars().all()
-        fresh = {(r.task, r.model_id): (float(r.score), int(r.samples)) for r in rows}
+        fresh: Dict[Tuple[str, str, str], Tuple[float, int, Optional[datetime]]] = {
+            (str(r.task), str(getattr(r, "question_type", None) or ANY), str(r.model_id)):
+            (float(r.score), int(r.samples), r.updated_at) for r in rows}
         with self._lock:
             self._scores = fresh
         return len(fresh)
