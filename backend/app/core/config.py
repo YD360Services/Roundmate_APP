@@ -32,8 +32,9 @@ class Settings(BaseSettings):
     # routing). Costs a second provider call on slow answers only; nothing from the loser is ever shown.
     LLM_HEDGING_ENABLED: bool = True
     # Auto mode (no model picked): live answers draw their model at random among the healthy models scoring within
-    # this share of the best score (0.10 = 10%), weighted toward the best. 0 = always the top-scored model.
-    ROUTING_VARIATION_MARGIN: float = 0.10
+    # this share of the best score (0.20 = 20%), weighted toward the best. Scoring is quality-first, so this pool is
+    # the top-quality models that answer in time. 0 = always the top-scored model.
+    ROUTING_VARIATION_MARGIN: float = 0.20
     # A question asked again in the same session goes to the model with its earlier answer and an instruction to
     # improve on it. The earlier answer is kept in Valkey (session + normalized question) this many seconds. 0 = off.
     REPEAT_ANSWER_TTL_S: int = 14400

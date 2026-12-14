@@ -13,6 +13,20 @@ logger = logging.getLogger(__name__)
 
 MIN_QUALITY_SAMPLES = 10   # fewer eval items than this and the score is ignored
 
+# Built-in quality tiers (0..1) per real API model id, used until offline evals measure a model
+# (scripts/eval_model_quality.py --write). A judgment of relative strength for interview answers, not a
+# measurement: any eval score with enough items replaces it. Unknown models get no quality term.
+QUALITY_PRIOR: Dict[str, float] = {
+    "claude-sonnet-5-5": 0.95,
+    "gpt-6.1-terra": 0.93,
+    "gemini-3.8-flash": 0.88,
+    "gpt-6-luna": 0.82,
+    "claude-haiku-5-5": 0.80,
+    "openai/gpt-oss-120b": 0.78,
+    "grok-3": 0.76,
+    "gemini-3.5-flash-lite": 0.72,
+}
+
 
 class QualityStore:
     def __init__(self) -> None:
@@ -30,6 +44,11 @@ class QualityStore:
         if hit is None or hit[1] < MIN_QUALITY_SAMPLES:
             return None
         return hit[0]
+
+    def get_or_prior(self, task: str, model: str) -> Optional[float]:
+        """Measured quality when there is enough of it, else the built-in tier, else None."""
+        measured = self.get(task, model)
+        return measured if measured is not None else QUALITY_PRIOR.get(model)
 
     def snapshot(self) -> Dict[str, Dict[str, float]]:
         with self._lock:

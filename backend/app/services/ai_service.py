@@ -360,6 +360,15 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
         candidates.append("claude-haiku-5-5")
     if getattr(settings, "XAI_API_KEY", ""):
         candidates.append("grok-3")
+    if not requested and (task or "") in ("live_answer", "live_provisional"):
+        # Auto mode, live answers: the strong models are candidates too, so quality can win (the router scores
+        # quality first; one over the time budget still sinks). Not added when the user picked a model.
+        if settings.ANTHROPIC_API_KEY:
+            candidates.append("claude-sonnet-5-5")
+        if settings.OPENAI_API_KEY:
+            candidates.append("gpt-6.1-terra")
+        if settings.GEMINI_API_KEY and not is_gemini_disabled():
+            candidates.append("gemini-4-carbon")     # alias that resolves to the real gemini-3.8-flash
     chain: List[str] = []
     for cand in candidates:
         resolved = resolve_model_by_task(cand, system_prompt)

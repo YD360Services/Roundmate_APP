@@ -165,3 +165,94 @@ def test_improve_instruction_carries_the_earlier_answer_and_asks_for_better():
     assert "asked this question again" in text and "better answer" in text.lower()
     long = repeat_answers.improve_instruction("Z" * 10000)
     assert long.count("Z") == repeat_answers.MAX_PREVIOUS_CHARS
+
+
+# ── Quality first, speed second ──────────────────────────────────────────────────────────────────
+
+from app.routing.quality import QUALITY_PRIOR, QualityStore   # noqa: E402
+
+REAL = {"claude-sonnet-5-5": "anthropic", "gpt-6.1-terra": "openai", "gemini-3.8-flash": "google",
+        "gemini-3.5-flash-lite": "google", "openai/gpt-oss-120b": "groq"}
+
+
+def real_prov(m):
+    return REAL.get(m, "other")
+
+
+def _warm_real(latencies):
+    st = RouteStats()
+    for m, ms in latencies.items():
+        fill(st, m, ms)
+    return st
+
+
+def test_quality_beats_speed_within_budget():
+    st = _warm_real({"gemini-3.5-flash-lite": 450, "openai/gpt-oss-120b": 350, "claude-sonnet-5-5": 1300})
+    plan = route(feats(["gemini-3.5-flash-lite", "openai/gpt-oss-120b", "claude-sonnet-5-5"]), real_prov,
+                 healthy_all, st, QualityStore())
+    assert plan.primary == "claude-sonnet-5-5"
+
+
+def test_speed_still_breaks_near_ties():
+    st = _warm_real({"gpt-6.1-terra": 1400, "claude-sonnet-5-5": 300})
+    plan = route(feats(["gpt-6.1-terra", "claude-sonnet-5-5"]), real_prov, healthy_all, st, QualityStore())
+    assert plan.primary == "claude-sonnet-5-5"
+    st = _warm_real({"gpt-6.1-terra": 300, "claude-sonnet-5-5": 1450})
+    plan = route(feats(["claude-sonnet-5-5", "gpt-6.1-terra"]), real_prov, healthy_all, st, QualityStore())
+    assert plan.primary == "gpt-6.1-terra"           # 0.02 quality apart: the much faster one wins
+
+
+def test_over_budget_sinks_even_the_best_quality_model():
+    st = _warm_real({"claude-sonnet-5-5": 2100, "gemini-3.8-flash": 600})
+    plan = route(feats(["claude-sonnet-5-5", "gemini-3.8-flash"]), real_prov, healthy_all, st, QualityStore())
+    assert plan.primary == "gemini-3.8-flash"
+
+
+def test_measured_eval_quality_replaces_the_built_in_tier():
+    qs = QualityStore()
+    qs.set("live_answer", "gemini-3.5-flash-lite", 0.99, 50)
+    st = _warm_real({"gemini-3.5-flash-lite": 450, "claude-sonnet-5-5": 1300})
+    plan = route(feats(["claude-sonnet-5-5", "gemini-3.5-flash-lite"]), real_prov, healthy_all, st, qs)
+    assert plan.primary == "gemini-3.5-flash-lite"
+    assert qs.get_or_prior("live_answer", "claude-sonnet-5-5") == QUALITY_PRIOR["claude-sonnet-5-5"]
+    assert qs.get_or_prior("live_answer", "unknown-model") is None
+
+
+def test_auto_varies_among_the_top_quality_models_only():
+    st = _warm_real({"claude-sonnet-5-5": 1300, "gpt-6.1-terra": 1250, "gemini-3.8-flash": 600,
+                     "gemini-3.5-flash-lite": 450, "openai/gpt-oss-120b": 350})
+    picks = set()
+    for x in range(40):
+        plan = route(feats(list(REAL)), real_prov, healthy_all, st, QualityStore(), vary_margin=0.20,
+                     rng=lambda: x / 40)
+        picks.add(plan.primary)
+    assert picks == {"claude-sonnet-5-5", "gpt-6.1-terra", "gemini-3.8-flash"}
+
+
+def test_strong_models_join_the_auto_live_chain_only(monkeypatch):
+    monkeypatch.setattr(settings, "SMART_ROUTING_ENABLED", True)
+    for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.setattr(settings, key, "test-key")
+    monkeypatch.setattr(settings, "XAI_API_KEY", "")
+    monkeypatch.setattr(ai_service, "is_gemini_disabled", lambda: False)
+    from app.routing import route_stats
+    route_stats.reset()
+
+    def candidates(requested, task):
+        seen = []
+        orig = ai_service.resolve_model_by_task
+
+        def spy(m, sp=""):
+            r = orig(m, sp)
+            seen.append(r)
+            return r
+        monkeypatch.setattr(ai_service, "resolve_model_by_task", spy)
+        ai_service.failover_model_chain(requested, "candidate interview", task=task)
+        monkeypatch.setattr(ai_service, "resolve_model_by_task", orig)
+        return set(seen)
+
+    strong = {"claude-sonnet-5-5", "gpt-6.1-terra", "gemini-3.8-flash"}
+    assert strong <= candidates("auto", "live_answer")
+    assert strong <= candidates(None, "live_provisional")
+    assert not ({"claude-sonnet-5-5", "gpt-6.1-terra"} & candidates("gemini-3.8-flash", "live_answer"))
+    assert not ({"claude-sonnet-5-5", "gpt-6.1-terra"} & candidates(None, "summary"))

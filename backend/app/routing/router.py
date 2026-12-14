@@ -7,7 +7,8 @@ Rules (LLD #10, #41, #43):
 - Backups prefer a different provider than the primary, so one provider outage can't take out the whole plan.
 - Unhealthy models go last, only tried if every healthy one failed.
 - Backups are only ever used before the first visible token (enforced by the callers).
-- Quality (offline eval pass rate per task) and, for non-live tasks, price also count once measured (R7).
+- Quality comes first: offline eval pass rate per task, else a built-in tier per model (quality.QUALITY_PRIOR).
+  Speed gives a small edge within the budget and a large penalty beyond it; price counts for non-live tasks.
 - Auto mode (no model picked, live answers only): the primary is drawn at random among the healthy models
   scoring within `vary_margin` of the best, weighted toward the better score, so questions are spread over
   every good model and each keeps being measured. A slow or failing model is never inside the margin.
@@ -132,7 +133,7 @@ def _scored(models: List[str], features: RouteFeatures, static: List[str], st: R
     budget = features.latency_budget_ms
     keyed = []
     for m in models:
-        q = qs.get(features.task, m) if qs is not None else None
+        q = qs.get_or_prior(features.task, m) if qs is not None else None
         c = cost_of(m) if (cost_of is not None and features.cost_weight) else None
         keyed.append((score(st.get(m), budget, static.index(m), quality=q, cost_per_m_out=c,
                             cost_weight=features.cost_weight), static.index(m), m))
