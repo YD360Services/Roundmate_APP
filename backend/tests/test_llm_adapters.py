@@ -167,4 +167,4 @@ def test_stream_runs_through_adapters_with_failover_before_first_token(monkeypat
         return [c async for c in ai.stream_llm("q", "sys", model="openai/gpt-oss-120b")]
     assert asyncio.run(collect()) == ["a", "b"]
     assert len(groq_calls) == 1
-    assert openai_calls[0]["model"] == "gpt-4o-mini" and openai_calls[0]["stream"] is True
+    assert openai_calls[0]["model"] == "gpt-6-luna" and openai_calls[0]["stream"] is True

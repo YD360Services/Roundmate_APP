@@ -15,7 +15,8 @@ async def generate_session_summary_if_needed(session_id: uuid.UUID, db: AsyncSes
     try:
         from app.cache.redis import redis_cache
         from app.db.repositories import TranscriptRepository, QARepository
-        from app.services.ai_service import call_llm
+        from app.routing.features import SUMMARY
+        from app.services.ai_service import call_llm, failover_model_chain, record_model_outcome
 
         db_session = await repo.get_by_id(session_id)
         if not db_session:
@@ -80,11 +81,21 @@ Please format the summary with the following clear markdown structure:
 - Constructive feedback on edge cases to cover, clearer explanations, and areas for improvement in future rounds.
 """
         system_prompt = "You are a Principal Software Engineer and hiring manager. Generate an actionable, structured, professional markdown summary of this interview session."
-        summary_text = await call_llm(
-            prompt=summary_prompt,
-            system_prompt=system_prompt,
-            temperature=0.3
-        )
+        # Routed like live answers: scored chain (speed, errors, eval quality, price), circuit breakers, and each
+        # outcome feeds the router's stats. Nothing canned: if every model fails, there is no summary.
+        summary_text = ""
+        for model in failover_model_chain(None, system_prompt, task=SUMMARY):
+            try:
+                summary_text = await call_llm(prompt=summary_prompt, system_prompt=system_prompt, model=model,
+                                              throw_on_error=True, temperature=0.3)
+            except Exception as exc:
+                record_model_outcome(model, ok=False, exc=exc)
+                logger.warning(f"[Summary] model={model} failed ({type(exc).__name__}); trying next model")
+                continue
+            record_model_outcome(model, ok=True)
+            break
+        if not summary_text:
+            logger.error(f"No model produced a summary for session {session_id}")
         if summary_text and summary_text.strip():
             await repo.update(session_id, summary=summary_text.strip())
             await db.commit()

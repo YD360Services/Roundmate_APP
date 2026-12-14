@@ -654,12 +654,17 @@ class _AttemptPlan:
     reraise_primary: bool = False      # throw_on_error re-raises the primary's own error instead
 
 
+def _openai_default() -> str:
+    """The OpenAI model every OpenAI backup uses: the configured default (gpt-6-luna)."""
+    return settings.OPENAI_MODEL or "gpt-6-luna"
+
+
 def _openai_fallback_for(model_lower: str, provider: str) -> str:
     if provider == "anthropic":
-        return "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else "gpt-4o-mini"
+        return "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else _openai_default()
     if provider == "xai":
-        return "gpt-4o" if "mini" not in model_lower else "gpt-4o-mini"
-    return "gpt-4o-mini"
+        return "gpt-4o" if "mini" not in model_lower else _openai_default()
+    return _openai_default()
 
 
 def _attempt_plan(model: str, response_json: bool, temperature: float, streaming: bool) -> _AttemptPlan:
@@ -674,7 +679,7 @@ def _attempt_plan(model: str, response_json: bool, temperature: float, streaming
     if provider == "groq":
         return _AttemptPlan([
             _Attempt("groq", model, t, response_json, primary=True),
-            _Attempt("openai", "gpt-4o-mini", t, response_json and not streaming),
+            _Attempt("openai", _openai_default(), t, response_json and not streaming),
         ], "Groq API not available and failover exhausted.")
 
     if provider == "anthropic":
@@ -693,7 +698,7 @@ def _attempt_plan(model: str, response_json: bool, temperature: float, streaming
     if provider == "openai":
         primary_t = None if ml.startswith("o") else t
         attempts = [_Attempt("openai", model, primary_t, response_json, primary=True)]
-        fallback_m = "gpt-4o-mini" if (streaming or "luna" in ml or "mini" in ml) else "gpt-4o"
+        fallback_m = _openai_default() if (streaming or "luna" in ml or "mini" in ml) else "gpt-4o"
         if model != fallback_m:
             attempts.append(_Attempt("openai", fallback_m, t, response_json and not streaming))
         return _AttemptPlan(attempts, "OpenAI API Key or Client not configured.", reraise_primary=True)
@@ -704,13 +709,13 @@ def _attempt_plan(model: str, response_json: bool, temperature: float, streaming
     if streaming and is_gemini_disabled():
         return _AttemptPlan([
             _Attempt("groq", groq_default, t, False),
-            _Attempt("openai", "gpt-4o-mini", t, False),
+            _Attempt("openai", _openai_default(), t, False),
         ], "Gemini Client not configured (no key).")
     after = not streaming or get_gemini_client() is not None
     return _AttemptPlan([
         _Attempt("google", gemini_model, t, response_json, primary=True),
         _Attempt("groq", groq_default, t, rj_fb, after_primary_error=after),
-        _Attempt("openai", "gpt-4o-mini", t, rj_fb, after_primary_error=after),
+        _Attempt("openai", _openai_default(), t, rj_fb, after_primary_error=after),
     ], "Gemini Client not configured (no key).", reraise_primary=True)
 
 
@@ -946,7 +951,7 @@ async def extract_latest_question(text: str, model: Optional[str] = None) -> str
     )
     try:
         # Use a fast model for this extraction task
-        model_to_use = model if model else "gpt-4o-mini"
+        model_to_use = model if model else _openai_default()
         extracted = await call_llm(
             prompt=text_clean,
             system_prompt=system_prompt,
