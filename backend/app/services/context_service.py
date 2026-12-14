@@ -70,12 +70,15 @@ async def _build_session_context(
 
     context["role_info"] = role_info_for(session)
 
-    # Resolve pronouns first, so retrieval searches for what the question is about ("how did you scale it?").
+    # Link follow-ups first ("how do you use it?" after "do you know encapsulation?"), so retrieval searches for
+    # what the question is about. Every question asked so far in the session also goes to the model.
     import hashlib
     conv_state = await context_orchestrator.get_conversation_state(str(session_id)) if session_id else {"entities": []}
-    pronoun_res = context_orchestrator.resolve_pronoun_reference(
-        latest_question, active_entities=conv_state.get("entities", [])
+    asked = await context_orchestrator.get_questions(str(session_id)) if session_id else []
+    pronoun_res = context_orchestrator.link_followup(
+        latest_question, asked, active_entities=conv_state.get("entities", [])
     )
+    context["questions_so_far"] = context_orchestrator.format_questions(asked)
     # Structured, provenance-tagged project evidence (LLD #13). Falls back to raw resume text.
     if user_id:
         try:
@@ -105,7 +108,7 @@ async def _build_session_context(
                 {
                     "hybrid": rag_service.retrieve_hybrid(
                         db=db,
-                        query=pronoun_res["resolved_question"] or latest_question,
+                        query=pronoun_res.get("search_query") or latest_question,
                         user_id=str(user_id),
                         top_k=int(getattr(settings, "RAG_CONTEXT_CANDIDATES", 5) or 5),
                     )
@@ -191,7 +194,7 @@ async def _build_session_context(
     # if the question, every context section, the answer mode and the retrieved sources are all the same.
     fp_parts = [pronoun_res["resolved_question"] or "", answerability["mode"]]
     fp_parts += [str(context.get(k) or "") for k in ("resume_context", "jd_context", "knowledge_context",
-                                                       "previous_context", "role_info")]
+                                                       "previous_context", "role_info", "questions_so_far")]
     fp_parts.append(",".join(sorted(str(src.get("id")) for src in retrieval_manifest.get("sources", []))))
     fp_raw = "\x1f".join(fp_parts)
     context["answerability"] = answerability

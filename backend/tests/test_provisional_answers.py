@@ -155,6 +155,29 @@ def test_context_change_rejects_promotion_and_runs_a_fresh_final(env):
     assert final and not final[0]["payload"].get("promoted") and len(llm_calls) == 2
 
 
+def test_repeated_question_is_regenerated_with_the_earlier_answer_to_improve_on(env):
+    """LLD #1 holds: a repeat is a new model call; the first answer only goes in as context to improve on."""
+    sid, events, llm_calls, state = env
+
+    async def ask(answer_id):
+        req = dict(question="How do Kafka partitions work?", model=None, question_id="default",
+                   prediction_id=None, answer_id=answer_id, echoed_prediction_id=None, source_type="transcript")
+        await ws._promote_or_start_final(FakeWS(), sid, req)
+        await ws._active_generation_tasks[sid]
+        await asyncio.sleep(0)                                 # let the background store finish
+
+    async def run():
+        await ask("a1")
+        state["chunks"] = ["Partitions split a topic ", "so consumers share the load."]
+        await ask("a2")
+    asyncio.run(run())
+    finals = [e["payload"]["full_text"] for e in events if e.get("event") == "answer.final.completed"]
+    assert finals == ["Partitions spread load.", "Partitions split a topic so consumers share the load."]
+    assert len(llm_calls) == 2
+    assert "Earlier answer" not in llm_calls[0]
+    assert "asked this question again" in llm_calls[1] and "Partitions spread load." in llm_calls[1]
+
+
 def test_different_question_rejects_promotion(env):
     sid, events, llm_calls, _ = env
 

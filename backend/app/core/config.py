@@ -31,6 +31,14 @@ class Settings(BaseSettings):
     # R7 phase 4: race the first backup when a live answer's primary has no token by the hedge time (needs smart
     # routing). Costs a second provider call on slow answers only; nothing from the loser is ever shown.
     LLM_HEDGING_ENABLED: bool = True
+    # Auto mode (no model picked): live answers draw their model at random among the healthy models scoring within
+    # this share of the best score (0.10 = 10%), weighted toward the best. 0 = always the top-scored model.
+    ROUTING_VARIATION_MARGIN: float = 0.10
+    # A question asked again in the same session goes to the model with its earlier answer and an instruction to
+    # improve on it. The earlier answer is kept in Valkey (session + normalized question) this many seconds. 0 = off.
+    REPEAT_ANSWER_TTL_S: int = 14400
+    # How much of the interview transcript (the most recent end, in characters) goes into each answer's prompt.
+    LIVE_TRANSCRIPT_CHARS: int = 3000
     # R7 phase 3: answer paths route by an explicit task (live_answer / live_provisional / screenshot) through
     # app/pipeline/answer.py instead of guessing the task from prompt words.
     ANSWER_PIPELINE_V2: bool = True

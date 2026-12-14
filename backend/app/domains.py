@@ -118,6 +118,7 @@ MODULE_OWNERS: Dict[str, str] = {
     # llm: providers, registry, prompt policy, context assembly
     "app.core.model_registry": "llm",
     "app.services.ai_service": "llm",
+    "app.services.repeat_answers": "llm",
     "app.services.context_orchestrator": "llm",
     "app.services.llm_adapter": "llm",
     "app.services.agent": "llm",

@@ -329,8 +329,8 @@ def followup_cache_key(session_id: str) -> str:
 
 # Trim order when over budget (LLD #39): lowest value per token goes first. Conversation history
 # keeps its most recent end; documents keep their beginning. Tokens are estimated by app.core.tokens.
-_TRIM_ORDER = ("followups", "transcript", "history", "knowledge", "jd", "resume")
-_KEEP_TAIL = {"transcript", "history"}
+_TRIM_ORDER = ("followups", "transcript", "questions", "history", "knowledge", "jd", "resume")
+_KEEP_TAIL = {"transcript", "history", "questions"}
 
 
 def fit_context_to_budget(parts: Dict[str, str], token_budget: int) -> Dict[str, str]:
@@ -372,11 +372,13 @@ def build_context_message(
     token_budget: Optional[int] = None,
     followup_prep: str = "",
     now: Optional[datetime] = None,
+    questions_so_far: str = "",
 ) -> str:
     """User message: today's date and the candidate's background as tagged plain data, then the question.
     No instructions. The question, date and role line are never trimmed; the other sections are fitted to
     `token_budget` (default settings.CONTEXT_TOKEN_BUDGET), lowest-priority first (LLD #39).
-    `followup_prep` is the note the previous answer prepared for likely follow-ups: context only, never the answer."""
+    `followup_prep` is the note the previous answer prepared for likely follow-ups: context only, never the answer.
+    `questions_so_far` is every question asked earlier in the session (numbered), so a follow-up's "it" has context."""
     from app.core.config import settings
     parts = {
         "jd": "" if _is_empty(jd_context) else jd_context.strip(),
@@ -385,6 +387,7 @@ def build_context_message(
         "history": "" if _is_empty(history) else history.strip(),
         "transcript": "" if _is_empty(transcript) else transcript.strip(),
         "followups": "" if _is_empty(followup_prep) else followup_prep.strip(),
+        "questions": "" if _is_empty(questions_so_far) else questions_so_far.strip(),
     }
     from app.core.tokens import count_tokens
     fixed_tokens = count_tokens(question or "") + (0 if _is_empty(role_info) else count_tokens(role_info)) + 10
@@ -397,6 +400,7 @@ def build_context_message(
         ("job_description", "jd"),
         ("resume", "resume"),
         ("prepared_notes", "knowledge"),
+        ("questions_asked_so_far", "questions"),
         ("already_answered", "history"),
         ("conversation_so_far", "transcript"),
         ("followup_prep", "followups"),

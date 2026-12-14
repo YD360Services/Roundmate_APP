@@ -3,7 +3,7 @@ from typing import Callable, Optional
 
 from app.routing.stats import MIN_OUTCOMES, MIN_SAMPLES, ModelStats
 
-POLICY_VERSION = "route-2026-12-12.3"
+POLICY_VERSION = "route-2026-12-14.1"
 
 # Weights: a model that errors often, misses the latency budget or scores badly on evals sinks; ties keep the
 # static order. Lower total is better.

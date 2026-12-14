@@ -157,4 +157,9 @@ def test_stream_ends_at_the_marker_and_caches_the_notes(monkeypatch):
     shown = asyncio.run(run())
     assert shown.rstrip() == "Q: What is X?\n\nX is a thing."
     key = pb.followup_cache_key("11111111-1111-1111-1111-111111111111")
-    assert cached == {key: "What is Y?\n- Y is big"}
+    # The clean answer is also kept so a repeat of the question can improve on it (app/services/repeat_answers.py).
+    other = {k: v for k, v in cached.items() if ":repeat:" not in k and not k.endswith(":questions")}
+    assert other == {key: "What is Y?\n- Y is big"}
+    assert [v for k, v in cached.items() if ":repeat:" in k] == ["X is a thing."]
+    # The clean headline question joins the session's question list (for linking later follow-ups).
+    assert [v for k, v in cached.items() if k.endswith(":questions")] == ['["What is X?"]']

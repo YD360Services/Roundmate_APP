@@ -319,7 +319,8 @@ async def _prepare_answer_context(
         if mode == "general" and q_class.get("primary_label") in ("behavioral", "system_design", "coding"):
             mode = q_class["primary_label"]
         resolved_q = context.get("resolved_question") or latest_question
-        bounded_transcript = raw_transcript[-1200:] if raw_transcript else ""
+        transcript_chars = int(getattr(settings, "LIVE_TRANSCRIPT_CHARS", 3000) or 0)
+        bounded_transcript = raw_transcript[-transcript_chars:] if (raw_transcript and transcript_chars > 0) else ""
         if payload.session_id and context.get("source_manifest"):
             try:
                 await redis_cache.set_cached_item(
@@ -346,6 +347,7 @@ async def _prepare_answer_context(
             history=history,
             transcript=bounded_transcript,
             followup_prep=followup_prep,
+            questions_so_far=context.get("questions_so_far", ""),
         )
 
     ans_meta = context.get("answerability") or {}
@@ -570,16 +572,24 @@ async def generate_answer_stream(
     import time as _time
     stream_t0 = _time.perf_counter()
     from app.pipeline import answer as answer_pipeline
+    from app.services import repeat_answers
+    # Asked again in this session: give the model the earlier answer and ask for a better one.
+    # Screenshots are left out: the same words can come with a different image.
+    repeat_sid = str(payload.session_id) if (payload.session_id and ctx.mode != "screenshot") else None
+    user_message = ctx.context_message
+    previous = await repeat_answers.previous_answer(repeat_sid, ctx.latest_question)
+    if previous:
+        user_message = user_message + repeat_answers.improve_instruction(previous)
     if answer_pipeline.enabled():
         # R7 phase 3: explicit routing task (live_answer / screenshot), one plan up front, hedging for live answers.
         a_state = answer_pipeline.AnswerState(question=ctx.latest_question or "", mode=ctx.mode,
                                               requested_model=payload.model)
         answer_pipeline.route(answer_pipeline.classify(a_state), sys_prompt)
-        llm_stream = answer_pipeline.generate(a_state, ctx.context_message, sys_prompt,
+        llm_stream = answer_pipeline.generate(a_state, user_message, sys_prompt,
                                               stream_fn=stream_llm_with_failover)
     else:
         llm_stream = stream_llm_with_failover(
-            prompt=ctx.context_message,
+            prompt=user_message,
             system_prompt=sys_prompt,
             model=payload.model,
             response_json=False,  # plain-text stream (sub-1s TTFT)
@@ -676,6 +686,13 @@ async def generate_answer_stream(
                 answer   = data.get("answer", full_response).strip()
             except Exception as e:
                 logger.warning(f"Failed to parse stream response as JSON: {e}. Raw: {full_response}")
+
+        # Kept so a repeat of this question in the session can improve on it, and so later follow-ups
+        # ("how do you use it?") can be linked to it.
+        await repeat_answers.store(repeat_sid, ctx.latest_question, answer)
+        if repeat_sid:
+            from app.services.context_orchestrator import context_orchestrator
+            await context_orchestrator.record_question(repeat_sid, question or ctx.latest_question)
 
         # Save after the stream has closed, so the client gets its end-of-answer at once instead of
         # waiting for the QA row, token ledger, provenance and cache writes (several DB round trips).

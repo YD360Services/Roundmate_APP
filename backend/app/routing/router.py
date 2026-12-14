@@ -8,18 +8,23 @@ Rules (LLD #10, #41, #43):
 - Unhealthy models go last, only tried if every healthy one failed.
 - Backups are only ever used before the first visible token (enforced by the callers).
 - Quality (offline eval pass rate per task) and, for non-live tasks, price also count once measured (R7).
+- Auto mode (no model picked, live answers only): the primary is drawn at random among the healthy models
+  scoring within `vary_margin` of the best, weighted toward the better score, so questions are spread over
+  every good model and each keeps being measured. A slow or failing model is never inside the margin.
 - Live answers get a hedge time: if the primary has no token by then, the first backup races it; the first
   stream to produce a token wins and the other is cancelled before anything from it is shown.
 """
+import random
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
-from app.routing.features import LIVE_ANSWER, RouteFeatures
-from app.routing.policy import POLICY_VERSION, hedge_after_ms, passes_filters, score
+from app.routing.features import LIVE_ANSWER, LIVE_PROVISIONAL, RouteFeatures
+from app.routing.policy import POLICY_VERSION, W_STATIC, hedge_after_ms, passes_filters, score
 from app.routing.quality import QualityStore, quality_store
 from app.routing.stats import RouteStats, route_stats
 
 MAX_BACKUPS = 3   # primary + 3: enough to cover one provider outage plus a rate-limited second
+VARIED_TASKS = (LIVE_ANSWER, LIVE_PROVISIONAL)   # tasks where auto mode spreads questions over good models
 
 
 class ModelChain(list):
@@ -52,7 +57,8 @@ class RoutePlan:
 def route(features: RouteFeatures, provider_of: Callable[[str], str],
           is_healthy: Callable[[str, str], bool], stats: Optional[RouteStats] = None,
           quality: Optional[QualityStore] = None, cost_of: Optional[Callable[[str], Optional[float]]] = None,
-          supports_vision: Optional[Callable[[str], bool]] = None, hedging: bool = False) -> RoutePlan:
+          supports_vision: Optional[Callable[[str], bool]] = None, hedging: bool = False,
+          vary_margin: float = 0.0, rng: Optional[Callable[[], float]] = None) -> RoutePlan:
     st = stats or route_stats
     qs = quality or quality_store
     reasons: List[str] = [f"task:{features.task}"]
@@ -82,12 +88,20 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
     else:
         if requested:
             reasons.append("user_choice_unavailable")
-        ranked = _rank(healthy, features, seen, st, qs, cost_of)
+        scored = _scored(healthy, features, seen, st, qs, cost_of)
+        ranked = [m for _, m in scored]
         if ranked and seen and ranked[0] != next((m for m in seen if m in healthy), None):
             reasons.append("scored")
         else:
             reasons.append("static_order")
         ordered = ranked
+        if vary_margin > 0 and features.task in VARIED_TASKS and len(scored) > 1:
+            # Compare merit only: the static-order tie-break would otherwise push equally good models out.
+            merit = sorted(((sc - W_STATIC * seen.index(m), m) for sc, m in scored), key=lambda t: (t[0], seen.index(t[1])))
+            pick, pool = _vary(merit, vary_margin, rng or random.random)
+            if pool > 1:
+                reasons.append(f"varied:{pool}")
+                ordered = [pick, *[m for m in ranked if m != pick]]
 
     if not ordered:
         # Every model is cooling down: still try them (static order) rather than fail without a call.
@@ -108,6 +122,13 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
 def _rank(models: List[str], features: RouteFeatures, static: List[str], st: RouteStats,
           qs: Optional[QualityStore] = None, cost_of: Optional[Callable[[str], Optional[float]]] = None) -> List[str]:
     """Models by score (lower first); ties keep the static order. Stable and deterministic."""
+    return [m for _, m in _scored(models, features, static, st, qs, cost_of)]
+
+
+def _scored(models: List[str], features: RouteFeatures, static: List[str], st: RouteStats,
+            qs: Optional[QualityStore] = None,
+            cost_of: Optional[Callable[[str], Optional[float]]] = None) -> List[Tuple[float, str]]:
+    """(score, model) pairs, best (lowest) first; ties keep the static order."""
     budget = features.latency_budget_ms
     keyed = []
     for m in models:
@@ -116,7 +137,22 @@ def _rank(models: List[str], features: RouteFeatures, static: List[str], st: Rou
         keyed.append((score(st.get(m), budget, static.index(m), quality=q, cost_per_m_out=c,
                             cost_weight=features.cost_weight), static.index(m), m))
     keyed.sort()
-    return [m for _, _, m in keyed]
+    return [(sc, m) for sc, _, m in keyed]
+
+
+def _vary(scored: List[Tuple[float, str]], margin: float, rng: Callable[[], float]) -> Tuple[str, int]:
+    """Weighted draw among the models scoring within `margin` (a share, 0.1 = 10%) of the best score.
+    Weight = 1/score, so the best model stays the most likely pick. Returns (model, size of the pool)."""
+    best = scored[0][0]
+    limit = best + margin * abs(best) + 1e-9
+    pool = [(sc, m) for sc, m in scored if sc <= limit]
+    weights = [1.0 / max(sc, 1e-3) for sc, _ in pool]
+    point = rng() * sum(weights)
+    for w, (_, m) in zip(weights, pool):
+        point -= w
+        if point < 0:
+            return m, len(pool)
+    return pool[-1][1], len(pool)
 
 
 def _diversify(primary: str, rest: List[str], provider_of: Callable[[str], str]) -> List[str]:

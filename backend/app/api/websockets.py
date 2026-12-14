@@ -260,15 +260,32 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
     mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
     sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False,
                                      has_candidate_background=has_candidate_background(ctx_dict))
-    context_prompt = build_context_message(
-        question=ctx_dict.get("resolved_question") or question,
-        role_info=ctx_dict.get("role_info", ""),
-        jd_context=ctx_dict.get("jd_context", ""),
-        resume_context=ctx_dict.get("resume_context", ""),
-        knowledge_context=ctx_dict.get("knowledge_context", ""),
-        history=ctx_dict.get("previous_context", ""),
-        transcript="",
-    )
+    # The most recent end of the interview transcript goes in too (same cap as the REST path).
+    from app.cache.redis import redis_cache as _rc
+    transcript_chars = int(getattr(settings, "LIVE_TRANSCRIPT_CHARS", 3000) or 0)
+    transcript_tail = ""
+    if transcript_chars > 0:
+        try:
+            transcript_tail = ((await _rc.get_transcript(session_id)) or "")[-transcript_chars:]
+        except Exception:
+            transcript_tail = ""
+
+    def _message(transcript: str) -> str:
+        return build_context_message(
+            question=ctx_dict.get("resolved_question") or question,
+            role_info=ctx_dict.get("role_info", ""),
+            jd_context=ctx_dict.get("jd_context", ""),
+            resume_context=ctx_dict.get("resume_context", ""),
+            knowledge_context=ctx_dict.get("knowledge_context", ""),
+            history=ctx_dict.get("previous_context", ""),
+            transcript=transcript,
+            questions_so_far=ctx_dict.get("questions_so_far", ""),
+        )
+    context_prompt = _message(transcript_tail)
+    # The fingerprint leaves the raw transcript out: it grows with every word the interviewer says, so a
+    # provisional started mid-question could never match its final. The question itself, the resolved follow-up,
+    # the questions so far and every other section are still covered (LLD #27).
+    fingerprint_prompt = _message("") if transcript_tail else context_prompt
     resolved_model = model or ctx_dict.get("model") or "gemini-3.8-flash"
     return {
         "sys_prompt": sys_prompt,
@@ -281,7 +298,7 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
         "resolution": ctx_dict.get("pronoun_resolution"),
         "manifest": (ctx_dict.get("source_manifest") or {}).get("retrieval") or None,
         "fingerprint": _hashlib.sha256(
-            "\x1f".join([resolved_model, sys_prompt, context_prompt]).encode("utf-8")
+            "\x1f".join([resolved_model, sys_prompt, fingerprint_prompt]).encode("utf-8")
         ).hexdigest(),
     }
 
@@ -444,6 +461,11 @@ async def _stream_answer_over_websocket(
         }, client_ws=client_ws)
 
         from app.pipeline import answer as answer_pipeline
+        from app.services import repeat_answers
+        # Asked again in this session: give the model the earlier answer and ask for a better one.
+        previous = await repeat_answers.previous_answer(session_id, question)
+        if previous:
+            context_prompt = context_prompt + repeat_answers.improve_instruction(previous)
         if answer_pipeline.enabled():
             # R7 phase 3: provisional answers route as live_provisional (no hedging), finals as live_answer.
             a_state = answer_pipeline.AnswerState(question=question, is_provisional=is_provisional,
@@ -572,6 +594,10 @@ async def _stream_answer_over_websocket(
 
         # Decoupled persistence of the finalized Q/A, guarded by the distributed generation version.
         if full_answer and not is_provisional:
+            # Kept so a repeat of this question can improve on it, and so later follow-ups can be linked to it
+            # (a provisional is kept when promoted).
+            asyncio.create_task(repeat_answers.store(session_id, question, full_answer))
+            asyncio.create_task(context_orchestrator.record_question(session_id, question))
             asyncio.create_task(_persist_final_turn(
                 session_id, question, full_answer, source_type, question_id, answer_id, version,
                 gen_meta, int(duration_ms),
@@ -1110,6 +1136,9 @@ async def try_promote_provisional(client_ws: WebSocket, session_id: str, questio
     asyncio.create_task(_record_question_event(session_id, question_id, curr_ver, question, "finalized"))
     asyncio.create_task(_mark_prediction_promoted(session_id, rec["prediction_id"], question_id))
     gen_id, full = rec["generation_id"], rec["full_answer"]
+    from app.services import repeat_answers
+    asyncio.create_task(repeat_answers.store(session_id, question, full))
+    asyncio.create_task(context_orchestrator.record_question(session_id, question))
     base = {"protocol_version": 1, "session_id": session_id, "question_id": question_id,
             "question_version": curr_ver, "prediction_id": rec["prediction_id"], "generation_id": gen_id,
             "answer_id": gen_id, "generation_version": curr_ver}

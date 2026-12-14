@@ -226,7 +226,16 @@ def fallback_answer(question: str) -> str:
     LLM-generated, so this never returns canned or "degraded" text. It always raises."""
     raise LLMUnavailableError("All configured LLM providers are unavailable")
 
+AUTO_MODEL = "auto"   # the model picker's "Auto" choice: no model picked, the router chooses per question
+
+
+def is_auto_model(model: Optional[str]) -> bool:
+    return (model or "").strip().lower() == AUTO_MODEL
+
+
 def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") -> str:
+    if is_auto_model(model):
+        model = None
     sys_lower = system_prompt.lower() if system_prompt else ""
     model_lower = model.lower() if model else ""
 
@@ -335,6 +344,8 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
     """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
     default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
     output has reached the user yet, so switching models never splices two models into one answer."""
+    if is_auto_model(requested):
+        requested = None
     candidates: List[str] = []
     if requested:
         candidates.append(requested)
@@ -383,7 +394,8 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
 
         return route(features, provider_of=provider_of, is_healthy=model_registry.is_model_healthy,
                      cost_of=_cost, supports_vision=_vision,
-                     hedging=bool(getattr(settings, "LLM_HEDGING_ENABLED", False))).models
+                     hedging=bool(getattr(settings, "LLM_HEDGING_ENABLED", False)),
+                     vary_margin=float(getattr(settings, "ROUTING_VARIATION_MARGIN", 0.0) or 0.0)).models
     # Health-aware (LLD #43): models whose provider/model circuit is open move to the back,
     # so they are only tried if every healthy option already failed.
     healthy = [m for m in chain if model_registry.is_model_healthy(provider_of(m), m)]
@@ -951,7 +963,7 @@ async def extract_latest_question(text: str, model: Optional[str] = None) -> str
     )
     try:
         # Use a fast model for this extraction task
-        model_to_use = model if model else (settings.OPENAI_MODEL or "gpt-6-luna")
+        model_to_use = model if (model and not is_auto_model(model)) else (settings.OPENAI_MODEL or "gpt-6-luna")
         extracted = await call_llm(
             prompt=text_clean,
             system_prompt=system_prompt,

@@ -546,6 +546,89 @@ class ContextOrchestrator:
         return {"resolved": False, "resolved_question": question, "bound_entity": None,
                 "confidence": 0.3, "evidence": "no_active_entities_ambiguous"}
 
+    # ── Follow-ups: link to the previous question, keep every question asked (so "it" is never guessed) ──
+    _FOLLOWUP_WORDS = {"it", "its", "that", "this", "they", "them", "those", "these"}
+    _FOLLOWUP_STARTS = ("why", "how so", "and ", "what about", "so how", "so what", "then how", "then what",
+                        "can you elaborate", "elaborate", "go deeper", "tell me more", "explain more", "what else",
+                        "anything else", "for example", "such as", "like what")
+    _FOLLOWUP_PHRASES = ("give an example", "give me an example", "an example of", "real world", "real time example",
+                         "in practice", "use case", "how do you use", "how would you use", "where do you use",
+                         "where would you use", "when would you use", "when do you use", "how did you use",
+                         "more about", "more detail", "in your project", "in your last project")
+    _BARE_FOLLOWUPS = {"how", "why", "example", "examples", "really", "meaning", "means", "and", "so", "then"}
+    MAX_QUESTIONS_KEPT = 40
+    MAX_QUESTION_CHARS = 160
+
+    @staticmethod
+    def _words(text: Optional[str]) -> List[str]:
+        return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+    def is_followup(self, question: str) -> bool:
+        """Rules only (no LLM): a pronoun, a follow-up phrase, or a bare "how?" / "why?" / "example?"."""
+        words = self._words(question)
+        if not words:
+            return False
+        if any(w in self._FOLLOWUP_WORDS for w in words):
+            return True
+        joined = " ".join(words)
+        if joined.startswith(self._FOLLOWUP_STARTS) or any(p in joined for p in self._FOLLOWUP_PHRASES):
+            return True
+        return len(words) <= 2 and words[0] in self._BARE_FOLLOWUPS
+
+    def link_followup(self, question: str, asked: List[str], active_entities: Optional[List[str]] = None
+                      ) -> Dict[str, Any]:
+        """Tie a follow-up to the previous question asked in this session, not to a guessed keyword: in an
+        interview "it" nearly always means what was just discussed. The hint is soft ("possibly"), so a new
+        question that happens to contain "it" still reads as itself. With no earlier question yet, falls back to
+        the active-entity rule. Returns the resolution plus `search_query` for retrieval."""
+        norm = " ".join(self._words(question))
+        previous = next((q for q in reversed(asked or []) if " ".join(self._words(q)) != norm), None)
+        if not asked:
+            res = self.resolve_pronoun_reference(question, active_entities=active_entities or [])
+            res["search_query"] = question
+            return res
+        if previous is None or not self.is_followup(question):
+            return {"resolved": False, "resolved_question": question, "bound_entity": None, "confidence": 1.0,
+                    "evidence": "not_a_followup" if previous else "no_previous_question", "search_query": question}
+        return {
+            "resolved": True,
+            "resolved_question": (f'{question}\n[Possibly a follow-up to the previous question: "{previous}". '
+                                  f'If so, "it", "that" and "this" refer to that topic.]'),
+            "bound_entity": None,
+            "confidence": 0.7,
+            "evidence": "previous_question",
+            "search_query": f"{previous} {question}",
+        }
+
+    async def record_question(self, session_id: Optional[str], question: Optional[str]) -> None:
+        """Append a question that got a final answer to this session's list (consecutive repeats kept once)."""
+        q = re.sub(r"\s+", " ", (question or "").strip())[: self.MAX_QUESTION_CHARS]
+        if not session_id or not q:
+            return
+        key = f"rm:session:{session_id}:questions"
+        try:
+            raw = await redis_cache.get_cached_item(key)
+            asked: List[str] = json.loads(raw) if raw else []
+            if not asked or self._words(asked[-1]) != self._words(q):
+                asked.append(q)
+            await redis_cache.set_cached_item(key, json.dumps(asked[-self.MAX_QUESTIONS_KEPT:]), expire_seconds=14400)
+        except Exception as exc:
+            logger.debug(f"[Context] question list update skipped ({type(exc).__name__})")
+
+    async def get_questions(self, session_id: Optional[str]) -> List[str]:
+        if not session_id:
+            return []
+        try:
+            raw = await redis_cache.get_cached_item(f"rm:session:{session_id}:questions")
+            asked = json.loads(raw) if raw else []
+            return [str(q) for q in asked if q] if isinstance(asked, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def format_questions(asked: List[str]) -> str:
+        return "\n".join(f"{i}. {q}" for i, q in enumerate(asked, 1))
+
     async def update_conversation_state(
         self,
         session_id: str,

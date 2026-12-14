@@ -40,6 +40,7 @@ _BASE: Dict[str, MetricDef] = {
     # ── answers / LLM ────────────────────────────────────────────────────────────────────────
     "answers.completed": MetricDef(_C, "count", "REST answers completed"),
     "answers.stream_completed": MetricDef(_C, "count", "Streamed REST answers completed"),
+    "answers.repeat_improved": MetricDef(_C, "count", "Repeated questions sent to the model with the earlier answer to improve on"),
     "answers.latency_ms": MetricDef(_H, "ms", "REST answer total latency"),
     "answers.stream_latency_ms": MetricDef(_H, "ms", "Streamed answer total latency"),
     "answers.claim_guard_flagged": MetricDef(_C, "count", "Answers with an unsupported first-person claim"),
