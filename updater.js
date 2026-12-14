@@ -1,12 +1,23 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const PRIMARY_MANIFEST_URL = 'https://www.roundmateai.com/manifest.json';
 const FALLBACK_MANIFEST_URL = 'https://roundmateai.com/downloads/manifest.json';
+
+// Security: the manifest and the installer are fetched over HTTPS only (redirects included, at most a few
+// hops), and an installer is never written or run unless its SHA-256 matches the manifest's.
+const MAX_REDIRECTS = 5;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+
+function httpsOnly(url, base) {
+  let parsed;
+  try { parsed = new URL(url, base); } catch { throw new Error('Invalid update URL'); }
+  if (parsed.protocol !== 'https:') throw new Error('Refusing non-HTTPS update URL');
+  return parsed.href;
+}
 
 class AppUpdater {
   constructor(currentVersion, manifestUrl = PRIMARY_MANIFEST_URL) {
@@ -31,6 +42,14 @@ class AppUpdater {
 
       const release = manifest.releases && (manifest.releases['windows-x64'] || manifest.releases['win64']);
       if (!release || !release.url) return { hasUpdate: false };
+      if (!SHA256_RE.test(String(release.sha256 || ''))) {
+        console.warn('[AppUpdater] Manifest release has no valid SHA-256; ignoring the update.');
+        return { hasUpdate: false };
+      }
+      try { httpsOnly(release.url); } catch (e) {
+        console.warn('[AppUpdater] Manifest release URL rejected:', e.message);
+        return { hasUpdate: false };
+      }
 
       return {
         hasUpdate: true,
@@ -47,12 +66,17 @@ class AppUpdater {
     }
   }
 
-  fetchManifest(url) {
+  fetchManifest(url, hops = 0) {
     return new Promise((resolve, reject) => {
-      const client = url.startsWith('https://') ? https : http;
-      client.get(url, (res) => {
+      let safeUrl;
+      try { safeUrl = httpsOnly(url); } catch (e) { return reject(e); }
+      https.get(safeUrl, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return this.fetchManifest(res.headers.location).then(resolve).catch(reject);
+          res.resume();
+          if (hops >= MAX_REDIRECTS) return reject(new Error('Too many redirects'));
+          let next;
+          try { next = httpsOnly(res.headers.location, safeUrl); } catch (e) { return reject(e); }
+          return this.fetchManifest(next, hops + 1).then(resolve).catch(reject);
         }
         if (res.statusCode !== 200) {
           return reject(new Error(`HTTP status ${res.statusCode}`));
@@ -98,18 +122,26 @@ class AppUpdater {
     });
   }
 
-  downloadUpdate(downloadUrl, targetPath, expectedSha256, onProgress) {
+  downloadUpdate(downloadUrl, targetPath, expectedSha256, onProgress, hops = 0) {
     return new Promise((resolve, reject) => {
+      let safeUrl;
+      try { safeUrl = httpsOnly(downloadUrl); } catch (e) { return reject(e); }
+      if (!SHA256_RE.test(String(expectedSha256 || ''))) {
+        return reject(new Error('No valid SHA-256 for the installer; refusing to download.'));
+      }
       const tempPath = targetPath + '.downloading';
       const fileStream = fs.createWriteStream(tempPath);
       let downloadedBytes = 0;
 
-      const client = downloadUrl.startsWith('https://') ? https : http;
-      client.get(downloadUrl, (response) => {
+      https.get(safeUrl, (response) => {
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+          response.resume();
           fileStream.close();
           fs.unlink(tempPath, () => {});
-          return this.downloadUpdate(response.headers.location, targetPath, expectedSha256, onProgress)
+          if (hops >= MAX_REDIRECTS) return reject(new Error('Too many redirects'));
+          let next;
+          try { next = httpsOnly(response.headers.location, safeUrl); } catch (e) { return reject(e); }
+          return this.downloadUpdate(next, targetPath, expectedSha256, onProgress, hops + 1)
             .then(resolve)
             .catch(reject);
         }
@@ -136,12 +168,11 @@ class AppUpdater {
 
         response.on('end', async () => {
           fileStream.end(async () => {
-            if (expectedSha256) {
-              const matches = await this.verifySha256(tempPath, expectedSha256);
-              if (!matches) {
-                fs.unlink(tempPath, () => {});
-                return reject(new Error('Downloaded installer failed SHA-256 integrity verification.'));
-              }
+            // Always verified: downloadUpdate refuses to start without a valid expected hash.
+            const matches = await this.verifySha256(tempPath, expectedSha256);
+            if (!matches) {
+              fs.unlink(tempPath, () => {});
+              return reject(new Error('Downloaded installer failed SHA-256 integrity verification.'));
             }
             if (fs.existsSync(targetPath)) {
               try { fs.unlinkSync(targetPath); } catch {}

@@ -4,6 +4,39 @@ app.name = 'RM';
 
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
+
+// ── IPC sender validation (security review #47) ─────────────────────────────────────────────────────────
+// Every IPC message must come from the app's own bundled pages (file:// under this app's directory). A remote
+// page that somehow ends up in a window (navigation, window.open, XSS on a linked site) can't drive the
+// handlers. Applied once here by wrapping ipcMain.handle/on, so it covers every handler registered below.
+const APP_FILE_ROOT = pathToFileURL(__dirname).href.toLowerCase().replace(/\/?$/, '/');
+function isTrustedIpcSender(event) {
+  try {
+    const url = String((event && event.senderFrame && event.senderFrame.url) || '').toLowerCase();
+    return url.startsWith(APP_FILE_ROOT);
+  } catch (_) {
+    return false;
+  }
+}
+{
+  const rawHandle = ipcMain.handle.bind(ipcMain);
+  const rawOn = ipcMain.on.bind(ipcMain);
+  ipcMain.handle = (channel, listener) => rawHandle(channel, (event, ...args) => {
+    if (!isTrustedIpcSender(event)) {
+      console.warn(`[Security] Rejected IPC "${channel}" from an untrusted sender`);
+      throw new Error('Untrusted IPC sender');
+    }
+    return listener(event, ...args);
+  });
+  ipcMain.on = (channel, listener) => rawOn(channel, (event, ...args) => {
+    if (!isTrustedIpcSender(event)) {
+      console.warn(`[Security] Rejected IPC "${channel}" from an untrusted sender`);
+      return;
+    }
+    return listener(event, ...args);
+  });
+}
 
 // Ensure development moode shares identical userData path with installed production app
 if (!app.isPackaged) {
@@ -526,9 +559,25 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       webSecurity: true,
-      sandbox: false,
+      // Sandboxed renderer (security review #47). preload.js only uses contextBridge/ipcRenderer/webFrame,
+      // which are available to sandboxed preloads.
+      sandbox: true,
       allowRunningInsecureContent: false,
     },
+  });
+
+  // The window only ever shows the bundled app. Links and window.open go to the system browser (https/http
+  // only); any attempt to navigate this window elsewhere is blocked, so remote content never gets the preload API.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    launchExternalBrowser(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!String(url || '').toLowerCase().startsWith(APP_FILE_ROOT)) {
+      event.preventDefault();
+      console.warn('[Security] Blocked in-window navigation away from the app');
+      launchExternalBrowser(url);
+    }
   });
 
   // Keep window visible on top of applications
@@ -721,24 +770,22 @@ function createWindow() {
 
   // Helper to safely launch external URLs in default system browser
   function launchExternalBrowser(targetUrl) {
+    let parsed;
     try {
-      const parsed = new URL(targetUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        shell.openExternal(targetUrl).catch(err => {
-          console.warn('[Security] shell.openExternal failed, using system shell fallback:', err.message);
-          const cmd = process.platform === 'win32'
-            ? `start "" "${targetUrl}"`
-            : (process.platform === 'darwin' ? `open "${targetUrl}"` : `xdg-open "${targetUrl}"`);
-          exec(cmd, (execErr) => {
-            if (execErr) console.error('[Security] System shell open failed:', execErr.message);
-          });
-        });
-      } else {
-        console.warn('[Security] Blocked external URL with disallowed protocol:', parsed.protocol);
-      }
+      parsed = new URL(String(targetUrl));
     } catch (e) {
-      console.warn('[Security] Invalid URL passed to launchExternalBrowser:', targetUrl);
+      console.warn('[Security] Invalid URL passed to launchExternalBrowser');
+      return;
     }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      console.warn('[Security] Blocked external URL with disallowed protocol:', parsed.protocol);
+      return;
+    }
+    // parsed.href is the normalised URL (quotes and spaces percent-encoded). There is deliberately no shell
+    // fallback: building a "start" / "open" command from a URL allowed command injection.
+    shell.openExternal(parsed.href).catch(err => {
+      console.error('[Security] shell.openExternal failed:', err.message);
+    });
   }
 
   // Handle open external URL — active via both event and invoke

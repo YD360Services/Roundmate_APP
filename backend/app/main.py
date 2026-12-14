@@ -154,7 +154,7 @@ async def root():
     return {
         "message": "Welcome to the Roundmate AI Modular Realtime API",
         "health_check": "/health",
-        "documentation": "/docs"
+        "documentation": None if (settings.ENVIRONMENT or "local").lower() in ("production", "staging") else "/docs"
     }
 
 
@@ -174,10 +174,15 @@ async def _llm_unavailable_handler(request: Request, exc: Exception):
 
 def create_app() -> FastAPI:
     """App factory (LLD #5): builds a fully wired app; tests may call it for an isolated instance."""
+    # No interactive API console (/docs, /redoc) in production/staging. /openapi.json stays: the prod smoke
+    # check and client type generation read it, and the routes are public in the repo anyway.
+    _public_env = (settings.ENVIRONMENT or "local").lower() in ("production", "staging")
     application = FastAPI(
         title=settings.PROJECT_NAME,
         version="1.0.0",
-        lifespan=lifespan
+        lifespan=lifespan,
+        docs_url=None if _public_env else "/docs",
+        redoc_url=None if _public_env else "/redoc",
     )
 
     # Idempotency-Key + legacy-path deprecation headers (LLD #8). Added before CORS so it sits inside
