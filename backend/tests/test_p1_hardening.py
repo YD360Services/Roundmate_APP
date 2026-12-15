@@ -158,6 +158,10 @@ def test_parse_deadline(monkeypatch):
         time.sleep(0.5)
         raise AssertionError("should have timed out first")
 
+    # Run the parser in a thread: the patched `slow` can't be pickled into the parser process, which would fail at
+    # once (not time out) and make the result depend on test order.
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "DOCUMENT_PARSE_ISOLATION", "thread", raising=False)
     monkeypatch.setattr(document_text, "extract_document", slow)
     monkeypatch.setattr(document_text, "PARSE_TIMEOUT_S", 0.05)
     text, report = asyncio.run(document_text.read_upload_text(b"%PDF-1.4 x", "a.pdf", "resume"))

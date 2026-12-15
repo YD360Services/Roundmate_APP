@@ -122,9 +122,9 @@ def test_check_session_reports_idle_timeout_only_to_token_holder_and_is_not_acti
         r = await c.post("/api/auth/check-session", json={"user_id": str(UID), "login_token": TOKEN})
         body = r.json()
         assert body["valid"] is False and body["reason"] == "idle_timeout"
-        # someone who only knows the user id learns nothing about why
+        # someone who only knows the user id learns nothing: without a token the endpoint doesn't look the user up
         r = await c.post("/api/auth/check-session", json={"user_id": str(UID)})
-        assert r.json()["valid"] is False and r.json()["reason"] == "logged_out"
+        assert r.json() == {"valid": True, "has_session": False}
     _run(t, _ago(45))
 
     async def t2(c, Session):
