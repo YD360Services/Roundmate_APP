@@ -462,18 +462,22 @@ async def _stream_answer_over_websocket(
 
         from app.pipeline import answer as answer_pipeline
         from app.services import repeat_answers
+        from app.routing import live as route_live
         # Asked again in this session: give the model the earlier answer and ask for a better one.
         previous = await repeat_answers.previous_answer(session_id, question)
         if previous:
             context_prompt = context_prompt + repeat_answers.improve_instruction(previous)
+        # Routing target: question type, the provisional answer's model for the final (sticky), canary bucket.
+        route_ctx = await route_live.route_context(session_id, question, is_provisional=is_provisional)
         if answer_pipeline.enabled():
             # R7 phase 3: provisional answers route as live_provisional (no hedging), finals as live_answer.
             a_state = answer_pipeline.AnswerState(question=question, is_provisional=is_provisional,
-                                                  requested_model=resolved_model)
+                                                  requested_model=resolved_model, route_ctx=route_ctx)
             answer_pipeline.route(answer_pipeline.classify(a_state), sys_prompt)
             llm_iter = answer_pipeline.generate(a_state, context_prompt, sys_prompt)
         else:
-            llm_iter = stream_llm_with_failover(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model)
+            llm_iter = stream_llm_with_failover(prompt=context_prompt, system_prompt=sys_prompt, model=resolved_model,
+                                                route_ctx=route_ctx)
         async for chunk in llm_iter:
             # STALE TOKEN GUARD: if prediction or generation was superseded/cancelled mid-stream, abort immediately
             chk_q_v, chk_g_v = await ValkeySessionCoordinator.get_state(session_id, question_id=question_id)
@@ -552,9 +556,16 @@ async def _stream_answer_over_websocket(
             metrics_registry.incr("answers.relevance_flagged")
         _record_gen("completed", full_answer, checks["status"])
         _record_usage(int(duration_ms), full_answer)
+        answer_valid = bool(claim["valid"]) and bool(relevance["relevant"])
         if record is not None:
             record.update(status="completed", full_answer=full_answer, validation=validation,
-                          duration_ms=duration_ms, question_version=active_q_v)
+                          duration_ms=duration_ms, question_version=active_q_v,
+                          model_used=route_ctx.model_used, policy_version=route_ctx.policy_version,
+                          route_ctx=route_ctx, answer_valid=answer_valid)
+        # Remember which model answered, so the final can reuse it (B.9) and a quick re-ask counts against it (B.5).
+        asyncio.create_task(route_live.remember(session_id, question, route_ctx, final=not is_provisional))
+        if not is_provisional:
+            route_live.answer_finished(route_ctx, answer_valid)
 
         if is_provisional:
             await send_ws_event(session_id, {
@@ -1087,6 +1098,23 @@ async def maybe_start_provisional(client_ws: WebSocket, session_id: str, predict
     return True
 
 
+def _route_mismatch(session_id: str, rec: Dict[str, Any]) -> Optional[str]:
+    """B.9 / parent LLD #5: the policy fingerprint includes the routing decision. A provisional answer is promoted
+    only if the final answer would come from the same model under the same policy: the model that answered it is
+    still healthy (the final would reuse it, sticky) and the session's policy version hasn't changed."""
+    model = rec.get("model_used")
+    if not model:
+        return None   # nothing recorded (older record or routing off): the other fingerprints decide
+    from app.core.model_registry import model_registry
+    from app.routing.policy import policy_for
+    from app.services.ai_service import provider_of
+    if rec.get("policy_version") and rec["policy_version"] != policy_for(session_id).version:
+        return "policy_changed"
+    if not model_registry.is_model_healthy(provider_of(model), model):
+        return "route_changed"
+    return None
+
+
 async def try_promote_provisional(client_ws: WebSocket, session_id: str, question: str, model: Optional[str],
                                   prediction_id: Optional[str], question_id: str, answer_id: str,
                                   source_type: str, fresh_final_follows: bool = True,
@@ -1121,6 +1149,8 @@ async def try_promote_provisional(client_ws: WebSocket, session_id: str, questio
             reason = "context_unavailable"
     if reason is None and built is not None and built["fingerprint"] != rec.get("fingerprint"):
         reason = "fingerprint_mismatch"
+    if reason is None:
+        reason = _route_mismatch(session_id, rec)
     if reason is not None:
         metrics_registry.incr("prediction.rejected")
         # Linked to the fresh final answer that follows; with promote_only no final follows here (the client
@@ -1139,6 +1169,12 @@ async def try_promote_provisional(client_ws: WebSocket, session_id: str, questio
     from app.services import repeat_answers
     asyncio.create_task(repeat_answers.store(session_id, question, full))
     asyncio.create_task(context_orchestrator.record_question(session_id, question))
+    route_ctx = rec.get("route_ctx")
+    if route_ctx is not None:
+        # The promoted provisional is now the final answer: same routing bookkeeping as a fresh final.
+        from app.routing import live as route_live
+        asyncio.create_task(route_live.remember(session_id, question, route_ctx, final=True))
+        route_live.answer_finished(route_ctx, bool(rec.get("answer_valid", True)))
     base = {"protocol_version": 1, "session_id": session_id, "question_id": question_id,
             "question_version": curr_ver, "prediction_id": rec["prediction_id"], "generation_id": gen_id,
             "answer_id": gen_id, "generation_version": curr_ver}

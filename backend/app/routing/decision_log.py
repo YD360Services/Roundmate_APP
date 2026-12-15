@@ -13,9 +13,9 @@ MAX_BUFFER = 2000
 BATCH = 200
 
 _ALLOWED = {"trace_id", "task", "routing_mode", "policy_version", "requested_model", "chain", "reasons",
-            "model_used", "provider", "failovers", "first_token_ms", "status"}
-_LIMITS = {"trace_id": 64, "task": 30, "routing_mode": 10, "policy_version": 40, "requested_model": 120,
-           "chain": 500, "reasons": 500, "model_used": 120, "provider": 30, "status": 20}
+            "model_used", "provider", "failovers", "first_token_ms", "status", "question_type", "hedged"}
+_LIMITS = {"trace_id": 64, "task": 30, "routing_mode": 10, "policy_version": 60, "requested_model": 120,
+           "chain": 500, "reasons": 500, "model_used": 120, "provider": 30, "status": 20, "question_type": 20}
 
 _buffer: Deque[Dict[str, Any]] = deque(maxlen=MAX_BUFFER)
 

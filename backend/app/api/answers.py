@@ -580,10 +580,15 @@ async def generate_answer_stream(
     previous = await repeat_answers.previous_answer(repeat_sid, ctx.latest_question)
     if previous:
         user_message = user_message + repeat_answers.improve_instruction(previous)
+    # Routing target: question type (a follow-up takes the previous question's), canary bucket; screenshots route
+    # by vision, not by question type.
+    from app.routing import live as route_live
+    route_ctx = (await route_live.route_context(repeat_sid, ctx.latest_question)
+                 if ctx.mode != "screenshot" else None)
     if answer_pipeline.enabled():
         # R7 phase 3: explicit routing task (live_answer / screenshot), one plan up front, hedging for live answers.
         a_state = answer_pipeline.AnswerState(question=ctx.latest_question or "", mode=ctx.mode,
-                                              requested_model=payload.model)
+                                              requested_model=payload.model, route_ctx=route_ctx)
         answer_pipeline.route(answer_pipeline.classify(a_state), sys_prompt)
         llm_stream = answer_pipeline.generate(a_state, user_message, sys_prompt,
                                               stream_fn=stream_llm_with_failover)
@@ -593,6 +598,7 @@ async def generate_answer_stream(
             system_prompt=sys_prompt,
             model=payload.model,
             response_json=False,  # plain-text stream (sub-1s TTFT)
+            route_ctx=route_ctx,
         )
     # Pull the first chunk before the response starts so "no provider available" becomes a
     # 503 problem response (handled in main.py) instead of a half-open stream. Never canned text.
@@ -690,6 +696,17 @@ async def generate_answer_stream(
         # Kept so a repeat of this question in the session can improve on it, and so later follow-ups
         # ("how do you use it?") can be linked to it.
         await repeat_answers.store(repeat_sid, ctx.latest_question, answer)
+        if route_ctx is not None and answer:
+            # B.5 / B.9: which model answered, and whether the answer passed the deterministic checks.
+            try:
+                from app.services.response_validator import ResponseValidator
+                checks = ResponseValidator.validate_completed_answer(ctx.latest_question or "", answer,
+                                                                     ctx.allow_first_person_claims)
+                route_live.answer_finished(route_ctx, bool(checks["claim"]["valid"])
+                                           and bool(checks["relevance"]["relevant"]))
+            except Exception as sig_err:
+                logger.debug(f"[AnswerStream] routing signal skipped ({type(sig_err).__name__})")
+            await route_live.remember(repeat_sid, ctx.latest_question, route_ctx, final=True)
         if repeat_sid:
             from app.services.context_orchestrator import context_orchestrator
             await context_orchestrator.record_question(repeat_sid, question or ctx.latest_question)

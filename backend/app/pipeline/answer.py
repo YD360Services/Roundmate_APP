@@ -48,6 +48,7 @@ class AnswerState:
     chunks: int = 0
     stopped_stale: bool = False
     validation: Dict[str, Any] = field(default_factory=dict)
+    route_ctx: Optional[Any] = None    # routing.RouteContext: question type, sticky model; gets model_used back
 
 
 def classify(state: AnswerState) -> AnswerState:
@@ -60,7 +61,7 @@ def route(state: AnswerState, system_prompt: str) -> AnswerState:
     if not state.task:
         classify(state)
     chain = failover_model_chain(state.requested_model, system_prompt, task=state.task,
-                                 needs_vision=state.mode == "screenshot")
+                                 needs_vision=state.mode == "screenshot", route_ctx=state.route_ctx)
     state.chain = chain
     state.hedge_after_ms = getattr(chain, "hedge_after_ms", None)
     state.reasons = tuple(getattr(chain, "reasons", ()) or ())
@@ -77,8 +78,9 @@ async def generate(state: AnswerState, prompt: str, system_prompt: str, response
         stream_fn = ai_service.stream_llm_with_failover
     if not state.chain:
         route(state, system_prompt)
+    extra: Dict[str, Any] = {"route_ctx": state.route_ctx} if state.route_ctx is not None else {}
     stream = stream_fn(prompt=prompt, system_prompt=system_prompt, model=state.requested_model,
-                       response_json=response_json, task=state.task, chain=state.chain)
+                       response_json=response_json, task=state.task, chain=state.chain, **extra)
     try:
         async for chunk in stream:
             if is_stale is not None and await is_stale():

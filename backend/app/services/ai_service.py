@@ -339,11 +339,10 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
             return settings.OPENAI_MODEL or "gpt-6-luna"
         return ""
 
-def failover_model_chain(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None,
-                         needs_vision: bool = False) -> List[str]:
-    """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
-    default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
-    output has reached the user yet, so switching models never splices two models into one answer."""
+def candidate_pool(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None) -> List[str]:
+    """Every model the router may choose from for this call, before routing: the requested/task model, one default
+    per configured provider and, for Auto live answers, the strong models (limited to the registry's live list when
+    one is set). De-duplicated real ids. The quality eval uses this to test the whole Auto pool."""
     if is_auto_model(requested):
         requested = None
     candidates: List[str] = []
@@ -360,7 +359,8 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
         candidates.append("claude-haiku-5-5")
     if getattr(settings, "XAI_API_KEY", ""):
         candidates.append("grok-3")
-    if not requested and (task or "") in ("live_answer", "live_provisional"):
+    auto_live = not requested and (task or "") in ("live_answer", "live_provisional")
+    if auto_live:
         # Auto mode, live answers: the strong models are candidates too, so quality can win (the router scores
         # quality first; one over the time budget still sinks). Not added when the user picked a model.
         if settings.ANTHROPIC_API_KEY:
@@ -375,6 +375,26 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
         if resolved and resolved not in chain:
             chain.append(resolved)
     from app.core.model_registry import model_registry
+    eligible = model_registry.live_eligible() if auto_live else None
+    if eligible:
+        # B.11: the registry lists which models Auto may use for live answers; only those (with a configured key).
+        # Real API ids from the table, appended as they are (model-name mappings are unchanged).
+        for real_id in sorted(eligible):
+            if real_id not in chain and _provider_configured(provider_of(real_id)):
+                chain.append(real_id)
+        chain = [m for m in chain if m in eligible] or chain
+    return chain
+
+
+def failover_model_chain(requested: Optional[str], system_prompt: str = "", task: Optional[str] = None,
+                         needs_vision: bool = False, route_ctx: Optional[Any] = None) -> List[str]:
+    """Ordered, de-duplicated models for NON-streaming calls: the requested/task model first, then one
+    default per other configured provider. Rules-based (no LLM picks the LLM). Only use this where no
+    output has reached the user yet, so switching models never splices two models into one answer."""
+    if is_auto_model(requested):
+        requested = None
+    chain = candidate_pool(requested, system_prompt, task)
+    from app.core.model_registry import model_registry
     from app.routing import ModelChain, RouteFeatures, route, task_from_prompt
     # Explicit task from the caller (R7); the prompt-keyword guess is only the fallback for old call sites.
     task = task or task_from_prompt(system_prompt, requested or "")
@@ -387,6 +407,10 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
             requested_model=resolve_model_by_task(requested, system_prompt) if requested else "",
             needs_vision=needs_vision,
             candidates=tuple(chain),
+            question_type=getattr(route_ctx, "question_type", "any") or "any",
+            complexity=getattr(route_ctx, "complexity", "normal") or "normal",
+            sticky_model=getattr(route_ctx, "sticky_model", "") or "",
+            bucket_key=getattr(route_ctx, "bucket_key", "") or "",
         )
 
         def _cost(m: str) -> Optional[float]:
@@ -401,10 +425,16 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
                 return True
             return provider_of(m) != "groq" and "tts" not in m.lower()
 
-        return route(features, provider_of=provider_of, is_healthy=model_registry.is_model_healthy,
+        from app.core.telemetry import metrics_registry
+        t_route = time.perf_counter()
+        plan = route(features, provider_of=provider_of, is_healthy=model_registry.is_model_healthy,
                      cost_of=_cost, supports_vision=_vision,
                      hedging=bool(getattr(settings, "LLM_HEDGING_ENABLED", False)),
-                     vary_margin=float(getattr(settings, "ROUTING_VARIATION_MARGIN", 0.0) or 0.0)).models
+                     vary_margin=float(getattr(settings, "ROUTING_VARIATION_MARGIN", 0.0) or 0.0))
+        metrics_registry.observe("routing.decide_ms", (time.perf_counter() - t_route) * 1000.0)
+        if route_ctx is not None:
+            route_ctx.policy_version = plan.policy_version
+        return plan.models
     # Health-aware (LLD #43): models whose provider/model circuit is open move to the back,
     # so they are only tried if every healthy option already failed.
     healthy = [m for m in chain if model_registry.is_model_healthy(provider_of(m), m)]
@@ -412,6 +442,14 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
     legacy.reasons = (f"task:{task}", "legacy")
     legacy.task = task
     return legacy
+
+
+def _provider_configured(provider: str) -> bool:
+    keys = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY", "xai": "XAI_API_KEY"}
+    if provider == "google" and is_gemini_disabled():
+        return False
+    return bool(getattr(settings, keys.get(provider, ""), "") or "")
 
 
 def provider_of(model: str) -> str:
@@ -542,7 +580,7 @@ def _filter_by_context(models: List[str], prompt: str, system_prompt: str) -> Li
 
 async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optional[str] = None,
                                    response_json: bool = False, task: Optional[str] = None,
-                                   chain: Optional[List[str]] = None):
+                                   chain: Optional[List[str]] = None, route_ctx: Optional[Any] = None):
     """Like stream_llm, but if a model fails BEFORE its first token, the next healthy provider's model
     starts the answer instead. Once a token has been yielded the model is fixed for this generation;
     a later failure raises LLMStreamInterruptedError (never splices a second model into one answer).
@@ -559,17 +597,32 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
     status = "error"
     try:
         if not chain:
-            chain = (failover_model_chain(model, system_prompt, task=task) if task
-                     else failover_model_chain(model, system_prompt)) or [model or ""]
+            extra: Dict[str, Any] = {"route_ctx": route_ctx} if route_ctx is not None else {}
+            chain = (failover_model_chain(model, system_prompt, task=task, **extra) if task
+                     else failover_model_chain(model, system_prompt, **extra)) or [model or ""]
+        from app.core.model_registry import model_registry as _registry
         remaining = _filter_by_context(list(chain), prompt, system_prompt)
         if not remaining:
             metrics_registry.incr("llm.prompt_too_large")
             attrs["llm.error"] = "PromptTooLarge"
             raise LLMUnavailableError("The prompt is larger than every available model's context window")
         hedge_ms = getattr(chain, "hedge_after_ms", None)
+
+        def _claim_next() -> None:
+            # B.8: skip (without counting a failure) a model whose half-open probe is already running elsewhere.
+            while remaining and remaining[0] and not _registry.begin_attempt(provider_of(remaining[0]), remaining[0]):
+                metrics_registry.incr("routing.probe_skipped")
+                remaining.pop(0)
+
         while remaining:
-            if hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedged" not in attrs:
+            _claim_next()
+            if not remaining:
+                break
+            if (hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedged" not in attrs
+                    and (not remaining[1] or _registry.begin_attempt(provider_of(remaining[1]), remaining[1]))):
                 attrs["llm.hedged"] = True
+                if route_ctx is not None:
+                    route_ctx.hedged = True
                 primary, backup = remaining[0], remaining[1]
                 remaining = remaining[2:]
                 winner, stream, first, cand_ms, failures = await _hedged_first_token(
@@ -595,6 +648,8 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
                     continue
             attrs["llm.model"] = candidate
             attrs["llm.provider"] = provider_of(candidate) if candidate else ""
+            if route_ctx is not None:
+                route_ctx.model_used = candidate
             if first is None:
                 record_model_outcome(candidate, ok=True)
                 status = "ok"
@@ -624,15 +679,24 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
         raise
     except BaseException as exc:
         attrs.setdefault("llm.error", type(exc).__name__)
+        if attrs.get("llm.first_token_ms") is not None and attrs.get("llm.model"):
+            # B.5: a stream that broke after its first token is a bad answer for that model.
+            if route_ctx is not None:
+                route_ctx.interrupted = True
+            from app.routing import route_stats
+            from app.routing.stats import SIGNAL_BAD
+            route_stats.record_signal(attrs["llm.model"], getattr(route_ctx, "question_type", "any") or "any",
+                                      SIGNAL_BAD)
         raise
     finally:
         span_tracer.record_span("llm.stream", start_ns, time.time_ns(), status=status, attributes=attrs,
                                 parent_span_id=parent, trace_id=trace)
-        _log_route_decision(chain or [], model, system_prompt, attrs, status, trace)
+        _log_route_decision(chain or [], model, system_prompt, attrs, status, trace, route_ctx)
 
 
 def _log_route_decision(chain: List[str], requested: Optional[str], system_prompt: str,
-                        attrs: Dict[str, Any], status: str, trace_id: Optional[str]) -> None:
+                        attrs: Dict[str, Any], status: str, trace_id: Optional[str],
+                        route_ctx: Optional[Any] = None) -> None:
     """Queue one route_decisions row (model ids, reason codes and timings only; never content)."""
     try:
         from app.routing import decision_log, task_from_prompt
@@ -651,6 +715,8 @@ def _log_route_decision(chain: List[str], requested: Optional[str], system_promp
             failovers=int(attrs.get("llm.failovers") or 0),
             first_token_ms=attrs.get("llm.first_token_ms"),
             status=status,
+            question_type=getattr(route_ctx, "question_type", None) or None,
+            hedged=bool(attrs.get("llm.hedged")),
         )
     except Exception as exc:   # logging must never break an answer
         logger.debug(f"[Routing] decision not logged ({type(exc).__name__})")

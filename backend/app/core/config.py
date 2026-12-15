@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     # this share of the best score (0.20 = 20%), weighted toward the best. Scoring is quality-first, so this pool is
     # the top-quality models that answer in time. 0 = always the top-scored model.
     ROUTING_VARIATION_MARGIN: float = 0.20
+    # Routing target design (Intelligence Routing LLD Part B). Each is a kill switch for one target item.
+    ROUTING_QUALITY_SOURCE: str = "measured"      # B.3: "measured" = eval scores when present; "prior" = tiers only
+    ROUTING_QUESTION_AWARE: bool = True           # B.4: quality per question type, longer speed budget for hard ones
+    ROUTING_ONLINE_QUALITY: bool = True           # B.5: live-answer signals nudge quality by at most +-0.05
+    ROUTING_SHARED_STATE: bool = True             # B.7: share speed numbers and cooldowns between instances
+    ROUTING_SYNC_INTERVAL_S: float = 5.0          # B.7: how often instances exchange them (Valkey)
+    ROUTING_STICKY_PER_QUESTION: bool = True      # B.9: final answer reuses the provisional answer's model
+    ROUTING_STICKY_TTL_S: int = 600               # B.9: how long that choice is remembered
+    ROUTING_CANARY_PERCENT: float = 0.0           # B.12: share of sessions (0..100) on the canary policy
+    ROUTING_CANARY_WEIGHTS: str = ""              # B.12: JSON weight overrides, e.g. {"w_quality": 4.0}
     # A question asked again in the same session goes to the model with its earlier answer and an instruction to
     # improve on it. The earlier answer is kept in Valkey (session + normalized question) this many seconds. 0 = off.
     REPEAT_ANSWER_TTL_S: int = 14400

@@ -10,6 +10,9 @@ logger = logging.getLogger("roundmate.model_registry")
 
 _KNOWN_PROVIDERS = {"openai", "google", "anthropic", "groq", "xai"}
 
+COOLDOWNS_KEY = "rm:routing:cooldowns:v1"   # shared across instances (B.7): {"p:<provider>"|"m:<provider>:<model>": until}
+PROBE_TIMEOUT_S = 60.0                      # a half-open probe that never reports back frees the slot after this
+
 @dataclass
 class ModelMetadata:
     id: str
@@ -49,6 +52,13 @@ class ModelRegistry:
         self._rate_limit_streak: Dict[str, int] = {}
         self._max_rate_limit_cooldown_seconds = 900.0
         self._disabled: set = set()  # real_api_model ids switched off in llm_model_registry (is_active=false)
+        # B.8 half-open circuits. A key ("p:<provider>" or "m:<provider>:<model>") stays in _tripped after its
+        # cooldown ends until a probe succeeds; meanwhile only one real request at a time may go through.
+        self._tripped: Dict[str, float] = {}     # key -> last cooldown length (s)
+        self._probing: Dict[str, float] = {}     # key -> when its probe started
+        self._live_eligible: Optional[set] = None   # B.11: real ids allowed in Auto live answers (None = in-code list)
+        self._tier_priors: Dict[str, float] = {}    # B.11: quality tier per real id from the registry table
+        self._last_sync_fingerprint: Optional[tuple] = None   # last registry sync outcome (log only on change)
         self._init_default_models()
 
     def _init_default_models(self):
@@ -168,10 +178,21 @@ class ModelRegistry:
 
         applied = disabled = ignored = 0
         self._disabled = set()
+        eligible: set = set()
+        any_flag = False
+        tiers: Dict[str, float] = {}
         for r in rows:
             if not r.model_id or r.provider not in _KNOWN_PROVIDERS:
                 ignored += 1
                 continue
+            flag = getattr(r, "live_eligible", None)
+            if flag is not None:
+                any_flag = True
+                if flag and r.is_active:
+                    eligible.add(r.model_id)
+            tier = getattr(r, "tier_prior", None)
+            if tier is not None and 0.0 <= float(tier) <= 1.0:
+                tiers[r.model_id] = float(tier)
             if not r.is_active:
                 self._disabled.add(r.model_id)
                 disabled += 1
@@ -185,15 +206,122 @@ class ModelRegistry:
             meta.cost_per_m_in = r.input_cost_per_1m
             meta.cost_per_m_out = r.output_cost_per_1m
             applied += 1
-        logger.info(f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored}")
+        # B.11: live_eligible set on any row = the registry decides Auto's live candidates; all NULL = in-code list.
+        self._live_eligible = eligible if any_flag else None
+        self._tier_priors = tiers
+        # The refresh loop runs every minute: log at INFO only on the first sync and when the outcome changed
+        # (counts, switched-off models, Auto's live list, tiers), so an unchanged table adds no log lines.
+        fingerprint = (seeded, applied, disabled, ignored, tuple(sorted(self._disabled)),
+                       tuple(sorted(eligible)) if any_flag else None, tuple(sorted(tiers.items())))
+        changed = fingerprint != self._last_sync_fingerprint
+        self._last_sync_fingerprint = fingerprint
+        (logger.info if changed else logger.debug)(
+            f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored} "
+            f"live_eligible={len(eligible) if any_flag else 'code'} tiers={len(tiers)}")
         return {"seeded": seeded, "applied": applied, "disabled": disabled, "ignored": ignored}
+
+    # ── half-open circuits (B.8) ──────────────────────────────────────────────────────────────────────────
+    def _cool(self, key: str, seconds: float) -> None:
+        """Open a circuit. If its probe just failed, the cooldown doubles (capped), so a still-broken provider
+        isn't retried by every request when the cooldown ends."""
+        if key in self._probing and seconds < 86400.0:
+            seconds = min(max(seconds, 2.0 * self._tripped.get(key, seconds)), self._max_rate_limit_cooldown_seconds)
+        self._probing.pop(key, None)
+        self._tripped[key] = seconds
+        until = time.time() + seconds
+        if key.startswith("p:"):
+            self._provider_cooldowns[key[2:]] = until
+        else:
+            self._model_cooldowns[key[2:]] = until
+
+    def _probe_busy(self, key: str, now: float) -> bool:
+        started = self._probing.get(key)
+        return started is not None and now - started < PROBE_TIMEOUT_S
+
+    def circuit_state(self, provider: str, model_id: str) -> str:
+        """closed | open | half_open (cooldown over, waiting for a successful probe)."""
+        now = time.time()
+        if now < self._provider_cooldowns.get(provider, 0.0) or now < self._model_cooldowns.get(f"{provider}:{model_id}", 0.0):
+            return "open"
+        if f"p:{provider}" in self._tripped or f"m:{provider}:{model_id}" in self._tripped:
+            return "half_open"
+        return "closed"
+
+    def begin_attempt(self, provider: str, model_id: str) -> bool:
+        """Claim the right to call this model now. False only for a half-open circuit whose single probe is
+        already in flight: the caller skips the model (not a failure) and tries the next one."""
+        now = time.time()
+        keys = [k for k in (f"p:{provider}", f"m:{provider}:{model_id}") if k in self._tripped]
+        if any(self._probe_busy(k, now) for k in keys):
+            return False
+        for k in keys:
+            self._probing[k] = now
+        return True
+
+    def export_cooldowns(self) -> Dict[str, float]:
+        now = time.time()
+        out = {f"p:{p}": u for p, u in self._provider_cooldowns.items() if u > now}
+        out.update({f"m:{m}": u for m, u in self._model_cooldowns.items() if u > now})
+        return out
+
+    def import_cooldowns(self, remote: Any) -> int:
+        """Adopt cooldowns another instance saw (only ones that end later than ours). Returns how many."""
+        if not isinstance(remote, dict):
+            return 0
+        now, n = time.time(), 0
+        for key, until in remote.items():
+            try:
+                until = float(until)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(key, str) or until <= now or key[:2] not in ("p:", "m:") or len(key) < 3:
+                continue
+            table = self._provider_cooldowns if key.startswith("p:") else self._model_cooldowns
+            if until > table.get(key[2:], 0.0):
+                table[key[2:]] = min(until, now + 86400.0)
+                self._tripped[key] = max(self._tripped.get(key, 0.0), until - now)
+                n += 1
+        return n
+
+    async def sync_cooldowns(self) -> bool:
+        """B.7: exchange open circuits with the other instances through Valkey. Never raises."""
+        try:
+            from app.cache.redis import redis_cache
+            import json as _json
+            raw = await redis_cache.get_cached_item(COOLDOWNS_KEY)
+            remote = _json.loads(raw) if raw else {}
+            self.import_cooldowns(remote)
+            mine = self.export_cooldowns()
+            now = time.time()
+            live_remote = {k: float(v) for k, v in (remote or {}).items()
+                           if isinstance(v, (int, float)) and float(v) > now}
+            if any(u > live_remote.get(k, 0.0) + 0.5 for k, u in mine.items()) or len(live_remote) != len(remote or {}):
+                merged = {**live_remote, **{k: max(u, live_remote.get(k, 0.0)) for k, u in mine.items()}}
+                ttl = int(max([60.0] + [u - now for u in merged.values()]))
+                await redis_cache.set_cached_item(COOLDOWNS_KEY, _json.dumps(merged, separators=(",", ":")),
+                                                  expire_seconds=min(ttl, 86400))
+            return True
+        except Exception as exc:
+            logger.debug(f"[CircuitBreaker] cooldown sync skipped ({type(exc).__name__})")
+            return False
+
+    def live_eligible(self) -> Optional[set]:
+        """B.11: real model ids the registry allows in Auto live answers, or None (use the in-code list)."""
+        return self._live_eligible
+
+    def tier_prior(self, model_id: str) -> Optional[float]:
+        return self._tier_priors.get(model_id)
 
     def is_model_healthy(self, provider: str, model_id: str) -> bool:
         """
         Checks if a model or its upstream provider is currently healthy.
         Separates model-specific quota rate-limits from whole-provider outages.
+        A half-open circuit counts as healthy unless its one probe is already in flight (B.8).
         """
         if model_id in self._disabled:
+            return False
+        now = time.time()
+        if any(self._probe_busy(k, now) for k in (f"p:{provider}", f"m:{provider}:{model_id}") if k in self._tripped):
             return False
         # 1. Check if the entire provider is cooling down (e.g. 503 outage or 401 auth failure)
         prov_cooldown = self._provider_cooldowns.get(provider, 0.0)
@@ -217,6 +345,9 @@ class ModelRegistry:
         self._provider_failures[provider] = 0
         self._model_cooldowns.pop(model_key, None)
         self._rate_limit_streak.pop(model_key, None)
+        for k in (f"p:{provider}", f"m:{model_key}"):   # a successful probe closes the circuit
+            self._tripped.pop(k, None)
+            self._probing.pop(k, None)
 
     def record_failure(
         self,
@@ -237,7 +368,7 @@ class ModelRegistry:
 
         if error_code == 429 and quota_exhausted:
             # The account is out of quota: every model on this key fails the same way until it is topped up.
-            self._provider_cooldowns[provider] = time.time() + max(cooldown_duration, self._max_rate_limit_cooldown_seconds)
+            self._cool(f"p:{provider}", max(cooldown_duration, self._max_rate_limit_cooldown_seconds))
             logger.warning(f"[CircuitBreaker] Quota exhausted for provider '{provider}'. All its models cooling down.")
         elif error_code == 429:
             # Model-specific quota or rate-limit: cool down ONLY this model, longer each time in a row
@@ -246,25 +377,29 @@ class ModelRegistry:
             if not retry_after:
                 cooldown_duration = min(self._default_cooldown_seconds * (2 ** (streak - 1)),
                                         self._max_rate_limit_cooldown_seconds)
-            self._model_cooldowns[model_key] = time.time() + cooldown_duration
+            self._cool(f"m:{model_key}", cooldown_duration)
             logger.warning(
                 f"[CircuitBreaker] Model-level 429 rate limit on '{model_key}'. "
                 f"Isolated cooldown for {cooldown_duration}s. Other '{provider}' models remain healthy."
             )
         elif error_code == 401:
             # Authentication failure: disable provider
-            self._provider_cooldowns[provider] = time.time() + 86400.0
+            self._cool(f"p:{provider}", 86400.0)
             logger.error(f"[CircuitBreaker] 401 Unauthorized for provider '{provider}'. Disabled for 24h.")
         else:
             # 5xx Server Error or Connection Timeout: track provider-level failures
             prov_fails = self._provider_failures.get(provider, 0) + 1
             self._provider_failures[provider] = prov_fails
             if prov_fails >= self._failure_threshold:
-                self._provider_cooldowns[provider] = time.time() + cooldown_duration
+                self._cool(f"p:{provider}", cooldown_duration)
+                cooldown_duration = self._tripped[f"p:{provider}"]
                 logger.error(
                     f"[CircuitBreaker] Provider-wide circuit TRIPPED for '{provider}' after {prov_fails} consecutive errors. "
                     f"All models under '{provider}' cooling down for {cooldown_duration}s."
                 )
+        # A failed probe that didn't re-open the circuit frees the probe slot for the next request.
+        for k in (f"p:{provider}", f"m:{model_key}"):
+            self._probing.pop(k, None)
 
     def get_healthiest_alternative(
         self,
@@ -348,3 +483,18 @@ class ModelRegistry:
         return bool(visible_output_started)
 
 model_registry = ModelRegistry()
+
+
+async def registry_refresh_loop(interval_s: float = 60.0) -> None:
+    """B.11: re-read llm_model_registry every minute, so switching a model's is_active / live_eligible / tier_prior
+    in the table takes effect without a deploy. Never raises; keeps the last good copy on error."""
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            from app.db import database
+            if database.SessionLocal is None:
+                continue
+            async with database.SessionLocal() as db:
+                await model_registry.sync_with_db(db)
+        except Exception as exc:
+            logger.debug(f"[ModelRegistry] refresh skipped ({type(exc).__name__})")
