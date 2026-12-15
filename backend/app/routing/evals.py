@@ -147,9 +147,36 @@ def default_models(task: str = "live_answer") -> List[str]:
     return [m for m in candidate_pool(None, "candidate interview", task=task) if m]
 
 
-def _provider_stream(prompt: str, system: str, model: str):
-    from app.services.ai_service import stream_llm
-    return stream_llm(prompt, system, model=model)
+async def _provider_stream(prompt: str, system: str, model: str):
+    """The model itself, with no fallback: a backup answering for a failed or rate-limited model would be scored
+    (and timed) as that model. A failure is an error row instead, which doesn't count against quality."""
+    from app.services import ai_service
+    from app.services.llm_adapter import get_llm_adapter
+    real = ai_service.resolve_model_by_task(model, system) or model
+    plan = ai_service._attempt_plan(real, False, 0.3, streaming=True)
+    att = next((a for a in plan.attempts if a.primary), plan.attempts[0])
+    adapter = get_llm_adapter(att.provider)
+    req = ai_service._request(prompt, system, att)
+    if att.stream:
+        async for chunk in adapter.stream(req):
+            yield chunk
+    else:
+        yield (await adapter.generate(req)).text
+
+
+def record_speed(results: Dict[str, Dict[str, Any]]) -> int:
+    """Feed the eval's first-token times to the router's speed stats (B.4), so hedge timing and the speed part of
+    the score start from real numbers instead of defaults after a deploy with no live traffic. Same server, same
+    prompt shape as live answers. Returns how many samples were recorded."""
+    from app.routing import route_stats
+    n = 0
+    for model, r in results.items():
+        for row in r.get("rows") or []:
+            ms = row.get("first_token_ms")
+            if not row.get("error") and ms is not None:
+                route_stats.record_ttft(model, float(ms))
+                n += 1
+    return n
 
 
 async def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -161,10 +188,13 @@ async def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     models = [m for m in (payload.get("models") or []) if isinstance(m, str) and m] or default_models(task)
     results = await evaluate(golden, models, _provider_stream, int(payload.get("concurrency") or 3))
     written = await write_scores(results, task, golden_name)
+    speed_samples = record_speed(results)
     from app.routing.quality import quality_store
     await quality_store.refresh()
     summary = {m: {"score": round(r["score"], 3), "samples": r["samples"], "errors": r["errors"],
                    "by_type": {qt: round(v["score"], 3) for qt, v in r["by_type"].items()}}
                for m, r in results.items()}
-    logger.info("[Routing] quality eval done: %d model(s), %d item(s), task=%s", written, len(golden), task)
-    return {"models_written": written, "items": len(golden), "task": task, "results": summary}
+    logger.info("[Routing] quality eval done: %d model(s), %d item(s), %d speed sample(s), task=%s",
+                written, len(golden), speed_samples, task)
+    return {"models_written": written, "items": len(golden), "task": task, "speed_samples": speed_samples,
+            "results": summary}

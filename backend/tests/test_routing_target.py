@@ -519,3 +519,87 @@ def test_eval_default_models_cover_the_whole_auto_pool(monkeypatch):
     assert {"claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6-luna", "claude-haiku-5-5", "grok-3",
             "openai/gpt-oss-120b", "gemini-3.8-flash"} <= set(models)
     assert len(models) == len(set(models)) == 8          # the routed chain is only primary + backups
+
+
+# ── hedge rate counts real races; labels; eval speed and no-fallback ─────────────────────────────────────────────
+
+def _hedge_run(monkeypatch, primary_delay):
+    from app.routing import RouteContext
+    from app.routing.router import ModelChain
+    from app.services import ai_service
+
+    async def fake(prompt, system_prompt, model=None, response_json=False):
+        await asyncio.sleep(primary_delay if model == "g1" else 0.0)
+        yield f"{model}-a"
+    monkeypatch.setattr(ai_service, "stream_llm", fake)
+    chain = ModelChain(["g1", "o1"])
+    chain.hedge_after_ms, chain.task = 100, "live_answer"
+    ctx = RouteContext()
+
+    async def go():
+        return [c async for c in ai_service.stream_llm_with_failover("p", "candidate", model="g1", chain=chain,
+                                                                     route_ctx=ctx)]
+    return asyncio.run(go()), ctx
+
+
+def test_fast_primary_is_not_counted_as_hedged(monkeypatch):
+    out, ctx = _hedge_run(monkeypatch, 0.0)
+    assert out == ["g1-a"] and ctx.hedged is False      # the backup was armed but never called
+
+
+def test_slow_primary_is_counted_as_hedged(monkeypatch):
+    out, ctx = _hedge_run(monkeypatch, 0.5)
+    assert out == ["o1-a"] and ctx.hedged is True
+
+
+def test_scored_label_when_measured_quality_keeps_the_static_winner():
+    from app.routing.stats import RouteStats
+    q = QualityStore()
+    for m, s in (("g1", 1.0), ("o1", 0.5)):
+        q.set("live_answer", m, s, 30)
+    plan = route(RouteFeatures(task="live_answer", candidates=("g1", "o1")), lambda m: m, lambda p, m: True,
+                 stats=RouteStats(), quality=q)
+    assert plan.primary == "g1" and "scored" in plan.reasons and "static_order" not in plan.reasons
+
+
+def test_eval_feeds_first_token_times_to_router_stats():
+    from app.routing import route_stats
+    from app.routing.evals import record_speed
+    model = "eval-speed-test-model"
+    before = route_stats.get(model).samples
+    n = record_speed({model: {"rows": [{"error": None, "first_token_ms": 400.0},
+                                       {"error": "RateLimitError", "first_token_ms": None},
+                                       {"error": None, "first_token_ms": 600.0}]}})
+    assert n == 2 and route_stats.get(model).samples == before + 2
+
+
+def test_eval_calls_the_model_itself_without_fallback(monkeypatch):
+    from app.routing import evals
+    from app.services import llm_adapter
+    calls = []
+
+    class Failing:
+        def stream(self, req):
+            calls.append(req.model_id)
+
+            async def gen():
+                raise RuntimeError("rate limited")
+                yield ""                                   # pragma: no cover
+            return gen()
+    monkeypatch.setattr(llm_adapter, "get_llm_adapter", lambda provider: Failing())
+
+    async def go():
+        return await evals.answer_one(evals._provider_stream, "openai/gpt-oss-120b", "What is a primary key?")
+    got = asyncio.run(go())
+    assert got["error"] == "RuntimeError" and calls == ["openai/gpt-oss-120b"]   # no backup answered for it
+
+
+def test_slo_counts_routing_reasons():
+    from app.routing import slo
+    rows = [{"task": "live_answer", "status": "ok", "failovers": 0, "first_token_ms": 700,
+             "reasons": "task:live_answer,qtype:coding,sticky,quality:measured,hedge:900"},
+            {"task": "live_answer", "status": "ok", "failovers": 0, "first_token_ms": 800,
+             "reasons": "task:live_answer,scored,quality:measured,no_hedge:backup_slow_or_failing"}]
+    got = slo.compute(rows)["by_reason"]
+    assert got["sticky"] == 1 and got["scored"] == 1 and got["quality:measured"] == 2
+    assert got["hedge"] == 1 and got["no_hedge"] == 1 and got["sticky_unavailable"] == 0

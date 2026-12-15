@@ -75,4 +75,22 @@ def compute(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "by_model": _group("model_used"),
         "by_question_type": _group("question_type"),
         "by_policy": _group("policy_version"),
+        "by_reason": _reasons(live),
     }
+
+
+# Routing reasons worth counting in production: same model per question (sticky), scored vs cold-start order,
+# hedge armed, quality source. Prefix before ":" for the parameterised ones (hedge:900 -> hedge).
+REASON_KEYS = ("sticky", "sticky_unavailable", "scored", "static_order", "user_choice", "hedge", "no_hedge",
+               "quality:measured", "quality:prior", "all_cooling")
+
+
+def _reasons(live: List[Dict[str, Any]]) -> Dict[str, int]:
+    """How many live answers carried each key routing reason (codes only, no content)."""
+    counts = {k: 0 for k in REASON_KEYS}
+    for r in live:
+        codes = {c.strip() for c in str(r.get("reasons") or "").split(",") if c.strip()}
+        for k in REASON_KEYS:
+            if k in codes or (":" not in k and any(c.startswith(k + ":") for c in codes)):
+                counts[k] += 1
+    return counts

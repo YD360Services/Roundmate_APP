@@ -512,14 +512,16 @@ async def _hedged_first_token(prompt: str, system_prompt: str, primary: str, bac
                               response_json: bool):
     """R7 hedging, before any visible output: start the primary; if it has no first token by hedge_ms, start the
     backup too. The first to produce a token wins; the other is cancelled and never shown.
-    Returns (winner, stream, first, ms, failures) where failures lists (model, exc) for attempts that raised;
-    winner is None when both failed."""
+    Returns (winner, stream, first, ms, failures, started) where failures lists (model, exc) for attempts that
+    raised, winner is None when both failed, and started says whether the backup was actually called."""
     from app.core.telemetry import metrics_registry
     tasks = {asyncio.ensure_future(_first_token(prompt, system_prompt, primary, response_json)): primary}
     failures: List[Tuple[str, BaseException]] = []
     done, _ = await asyncio.wait(set(tasks), timeout=hedge_ms / 1000.0)
+    started = False
     if not done:
         metrics_registry.incr("llm.hedge_started")
+        started = True
         tasks[asyncio.ensure_future(_first_token(prompt, system_prompt, backup, response_json))] = backup
     elif next(iter(done)).exception() is not None:
         # The primary failed before the hedge time: the backup is simply the next failover, start it now.
@@ -542,8 +544,8 @@ async def _hedged_first_token(prompt: str, system_prompt: str, primary: str, bac
                         await _close_quietly(other)
                 if model == backup:
                     metrics_registry.incr("llm.hedge_won")
-                return model, stream, first, ms, failures
-        return None, None, None, 0.0, failures
+                return model, stream, first, ms, failures, started
+        return None, None, None, 0.0, failures, started
     except BaseException:
         for t in tasks:
             await _close_quietly(t)
@@ -618,15 +620,18 @@ async def stream_llm_with_failover(prompt: str, system_prompt: str, model: Optio
             _claim_next()
             if not remaining:
                 break
-            if (hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedged" not in attrs
+            if (hedge_ms and len(remaining) >= 2 and attrs["llm.failovers"] == 0 and "llm.hedge_armed" not in attrs
                     and (not remaining[1] or _registry.begin_attempt(provider_of(remaining[1]), remaining[1]))):
-                attrs["llm.hedged"] = True
-                if route_ctx is not None:
-                    route_ctx.hedged = True
+                attrs["llm.hedge_armed"] = True
                 primary, backup = remaining[0], remaining[1]
                 remaining = remaining[2:]
-                winner, stream, first, cand_ms, failures = await _hedged_first_token(
+                winner, stream, first, cand_ms, failures, started = await _hedged_first_token(
                     prompt, system_prompt, primary, backup, int(hedge_ms), response_json)
+                if started:
+                    # "hedged" = the backup really raced the primary (the SLO's hedge rate), not just armed.
+                    attrs["llm.hedged"] = True
+                    if route_ctx is not None:
+                        route_ctx.hedged = True
                 for failed_model, exc in failures:
                     last_exc = exc
                     record_model_outcome(failed_model, ok=False, exc=exc)

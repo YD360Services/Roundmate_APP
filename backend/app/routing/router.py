@@ -28,7 +28,7 @@ from app.routing.features import LIVE_ANSWER, LIVE_PROVISIONAL, RouteFeatures
 from app.routing.policy import (DEFAULT_POLICY, POLICY_VERSION, W_STATIC, Policy, hedge_after_ms, passes_filters,
                                  policy_for, score)
 from app.routing.quality import QualityStore, quality_store
-from app.routing.stats import RouteStats, route_stats
+from app.routing.stats import MIN_SAMPLES, RouteStats, route_stats
 
 MAX_BACKUPS = 3   # primary + 3: enough to cover one provider outage plus a rate-limited second
 VARIED_TASKS = (LIVE_ANSWER, LIVE_PROVISIONAL)   # tasks where auto mode spreads questions over good models
@@ -116,10 +116,12 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
             reasons.append("sticky_unavailable")
         scored = _scored(healthy, features, seen, st, qs, cost_of, policy)
         ranked = [m for _, m in scored]
-        if ranked and seen and ranked[0] != next((m for m in seen if m in healthy), None):
-            reasons.append("scored")
-        else:
-            reasons.append("static_order")
+        reordered = bool(ranked and seen and ranked[0] != next((m for m in seen if m in healthy), None))
+        # "static_order" only when nothing was measured yet (cold start). With measured speed or quality the
+        # pick was scored, even when the winner happens to be first in the built-in list.
+        measured = any(st.get(m).samples >= MIN_SAMPLES for m in healthy) or (
+            qs is not None and any(qs.source(features.task, m, features.question_type) == "measured" for m in healthy))
+        reasons.append("scored" if (reordered or measured) else "static_order")
         ordered = ranked
         if vary_margin > 0 and features.task in VARIED_TASKS and len(scored) > 1:
             # Compare merit only: the static-order tie-break would otherwise push equally good models out.
