@@ -517,7 +517,7 @@ def test_eval_default_models_cover_the_whole_auto_pool(monkeypatch):
     assert set(chain) <= set(models)
     assert {"claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6-luna", "claude-haiku-5-5",
             "openai/gpt-oss-120b", "gemini-3.8-flash"} <= set(models)
-    assert len(models) == len(set(models)) == 8          # the routed chain is only primary + backups
+    assert len(models) == len(set(models)) == 7          # 7 since xAI (Grok) was removed; the routed chain is only primary + backups
 
 
 # ── hedge rate counts real races; labels; eval speed and no-fallback ─────────────────────────────────────────────

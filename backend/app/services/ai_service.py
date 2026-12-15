@@ -281,6 +281,10 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         if "3.8" in ml or "3.5" in ml:
             return "gemini-3.5-flash-lite"
 
+        # xAI (Grok) was removed: an old saved "grok…" pick falls back to the task default below.
+        if "grok" in ml:
+            return ""
+
         # ── 6. Pass through all other model strings unchanged ──
         return m
 
