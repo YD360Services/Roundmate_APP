@@ -63,6 +63,8 @@ class User(Base):
     subscription_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     active_device_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    # Default model for new sessions on every device: 'auto' or a model_catalog alias (migration 0022).
+    default_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

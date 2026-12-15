@@ -99,7 +99,8 @@ async def verify_and_initialize_db():
         user_cols = [
             ("active_session_token", "TEXT"),
             ("active_device_type", "TEXT"),
-            ("last_active_at", "TIMESTAMP")
+            ("last_active_at", "TIMESTAMP"),
+            ("default_model", "VARCHAR(100)")
         ]
         for col_name, col_type in user_cols:
             try:

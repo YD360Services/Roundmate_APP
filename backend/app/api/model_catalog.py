@@ -1,6 +1,8 @@
 """Model catalog: the models the apps offer (Auto / Manual picker), managed by admins.
 
 - GET  /models                          public list for the pickers (active models: name, display name, caption)
+- GET/PUT /models/default               the signed-in user's default model ('auto' or an offered model),
+                                        shared by web Settings and the desktop app
 - GET  /admins/models                   every catalog row, with the provider model id
 - GET  /admins/models/providers         provider dropdown (and whether the backend has a key for each)
 - GET  /admins/models/provider-models   the provider's own model list (suggestions + the accuracy check)
@@ -22,7 +24,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import require_admin_user
+from app.core.deps import get_current_user, require_admin_user
 from app.core.rate_limiter import rate_limit
 from app.db.database import get_db
 from app.db.models import ModelCatalogEntry, User
@@ -218,6 +220,40 @@ async def list_models(db: AsyncSession = Depends(get_db)):
     return {"models": [{"value": r.alias, "label": r.display_name, "caption": r.caption or "",
                         "provider": r.provider, "provider_label": PROVIDERS.get(r.provider, r.provider)}
                        for r in rows]}
+
+
+class DefaultModelIn(BaseModel):
+    model: str = Field(..., min_length=1, max_length=100)
+
+
+async def _offered(db: AsyncSession, value: Optional[str]) -> bool:
+    if not value:
+        return False
+    if value == "auto":
+        return True
+    row = (await db.execute(select(ModelCatalogEntry.id).where(
+        ModelCatalogEntry.alias == value, ModelCatalogEntry.is_active.is_(True)))).first()
+    return row is not None
+
+
+@router.get("/models/default")
+async def get_default_model(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """The account's default model, or null when none is set or it is no longer offered (clients then use Auto)."""
+    value = user.default_model
+    return {"model": value if await _offered(db, value) else None}
+
+
+@router.put("/models/default")
+async def set_default_model(body: DefaultModelIn, user: User = Depends(get_current_user),
+                            db: AsyncSession = Depends(get_db)):
+    value = body.model.strip()
+    if not await _offered(db, value):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="That model is not offered. Pick Auto or a model from the list.")
+    user.default_model = value
+    await db.commit()
+    logger.info("[Models] default model set user_id=%s model=%s", user.id, value)
+    return {"model": value}
 
 
 # ── admin ────────────────────────────────────────────────────────────────────────────────────────────────────

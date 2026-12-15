@@ -241,3 +241,37 @@ def test_order_stays_one_two_three(monkeypatch):
         r = await c.patch(f"/api/admins/models/{new_id}", headers=_auth(), json={"sort_order": 0})
         assert r.status_code in (404, 422)
     _run(t, monkeypatch)
+
+
+def test_default_model_is_saved_on_the_account(monkeypatch):
+    """Web Settings saves it; the desktop app (same account, any device) reads the same value."""
+    async def t(c, _):
+        assert (await c.get("/api/models/default")).status_code == 401
+        assert (await c.get("/api/models/default", headers=_auth(USER_TOKEN))).json() == {"model": None}
+
+        r = await c.put("/api/models/default", headers=_auth(USER_TOKEN), json={"model": "claude-fable-5.2"})
+        assert r.status_code == 200, r.text
+        assert (await c.get("/api/models/default", headers=_auth(USER_TOKEN))).json() == {"model": "claude-fable-5.2"}
+        # Per account: another user is unaffected.
+        assert (await c.get("/api/models/default", headers=_auth(ADMIN_TOKEN))).json() == {"model": None}
+
+        assert (await c.put("/api/models/default", headers=_auth(USER_TOKEN), json={"model": "auto"})).status_code == 200
+        assert (await c.get("/api/models/default", headers=_auth(USER_TOKEN))).json() == {"model": "auto"}
+
+        # Unknown or hidden models are refused and change nothing.
+        for bad in ("gpt-typo", "old-model"):
+            r = await c.put("/api/models/default", headers=_auth(USER_TOKEN), json={"model": bad})
+            assert r.status_code == 422, bad
+        assert (await c.get("/api/models/default", headers=_auth(USER_TOKEN))).json() == {"model": "auto"}
+    _run(t, monkeypatch)
+
+
+def test_default_model_no_longer_offered_reads_as_none(monkeypatch):
+    async def t(c, _):
+        await c.put("/api/models/default", headers=_auth(USER_TOKEN), json={"model": "gemini-4-carbon"})
+        rows = (await c.get("/api/admins/models", headers=_auth())).json()["models"]
+        row = next(m for m in rows if m["alias"] == "gemini-4-carbon")
+        assert (await c.patch(f"/api/admins/models/{row['id']}", headers=_auth(),
+                              json={"is_active": False})).status_code == 200
+        assert (await c.get("/api/models/default", headers=_auth(USER_TOKEN))).json() == {"model": None}
+    _run(t, monkeypatch)

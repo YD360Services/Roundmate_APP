@@ -53,6 +53,20 @@ _GENERATION_OUTCOMES_MAX = 2000
 REJECT_CLOSE_DELAY_S = 0.25
 # Per-session last transcript timestamp for pause duration detection
 _last_transcript_time: dict = {}
+# Open live sockets per session in this process, so the inactivity cleanup can close them when it ends a session.
+_session_sockets: Dict[str, set] = {}
+INACTIVE_CLOSE_CODE = 4404   # clients treat 44xx as final: "This session has ended", no reconnect
+
+
+def last_live_activity(session_id: str) -> Optional[float]:
+    """Unix time of the last transcript a live socket of this session received here, or None."""
+    return _last_transcript_time.get(session_id)
+
+
+async def close_ended_session_sockets(session_id: str) -> None:
+    """The session was ended server-side (no activity): tell each open socket and close it with 4404."""
+    for ws in list(_session_sockets.get(session_id, ())):
+        await reject_ws(ws, INACTIVE_CLOSE_CODE, "Session ended after 10 minutes with no activity.")
 
 async def _close_slow_client(client_ws, session_id: str) -> None:
     try:
@@ -1814,6 +1828,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     _outbound_queues[session_id] = outbound_queue
     _session_queue_stack.setdefault(session_id, []).append(outbound_queue)
     _socket_queues[id(client_ws)] = outbound_queue
+    _session_sockets.setdefault(session_id, set()).add(client_ws)
 
     async def dedicated_writer_loop():
         """Single writer: frames go out in order, each write bounded by WS_WRITE_DEADLINE_S (LLD #18)."""
@@ -2472,6 +2487,11 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
         if _socket_queues.get(id(client_ws)) is outbound_queue:
             _socket_queues.pop(id(client_ws), None)
         _detach_outbound_queue(session_id, outbound_queue)
+        socks = _session_sockets.get(session_id)
+        if socks is not None:
+            socks.discard(client_ws)
+            if not socks:
+                _session_sockets.pop(session_id, None)
         await redis_cache.track_websocket(session_id, client_id, register=False)
         await _release_session_state(session_id)
 
