@@ -30,7 +30,8 @@ def _classify(question: str) -> Tuple[str, str, bool]:
     from app.services.transcript_intelligence import transcript_engine as te
     result = te.classify_multi_label_question(question)
     labels = [lbl["label"] for lbl in result.get("labels", [])]
-    primary = next((lbl for lbl in labels if lbl != "follow_up"), "technical")
+    # Most confident phrase-matched type; "technical" (a technology was named) only when nothing else matched.
+    primary = next((lbl for lbl in labels if lbl not in ("follow_up", "technical")), "technical")
     norm = te.normalize(question)
     difficulty = te.estimate_difficulty(result.get("technologies") or [], te.detect_intent(norm),
                                         te.extract_keywords(norm))

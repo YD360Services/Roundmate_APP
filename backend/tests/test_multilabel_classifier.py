@@ -23,7 +23,9 @@ def test_primary_label_is_most_confident_not_first_matched():
     res = transcript_engine.classify_multi_label_question("Have you used Redis? Explain eviction.")
     confs = [lbl["confidence"] for lbl in res["labels"]]
     assert confs == sorted(confs, reverse=True)
-    assert res["primary_label"] == res["labels"][0]["label"]
+    # The primary is the most confident phrase-matched type; "technical" (Redis was named) is background only.
+    assert res["primary_label"] == next(lbl["label"] for lbl in res["labels"] if lbl["label"] != "technical")
+    assert res["primary_label"] == "experience_based"
 
 
 def test_multiple_domains_and_word_boundaries():

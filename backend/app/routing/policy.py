@@ -9,15 +9,17 @@ from app.routing.stats import MIN_OUTCOMES, MIN_SAMPLES, ModelStats
 
 logger = logging.getLogger(__name__)
 
-POLICY_VERSION = "route-2026-12-14.3"
+POLICY_VERSION = "route-2026-12-15.1"
 
 # Quality first, speed second (owner decision 2026-12-14). Lower total is better.
 # - Quality is the biggest term: (1 - quality) x W_QUALITY, quality from offline evals, else the built-in tier.
-# - Speed still counts, but gently while a model is within the task's budget (a fast model gets a small edge,
-#   not a win), and steeply once its p95 first-token time goes over the budget (missing it is a real failure).
+# - Speed is a tie-breaker: at most W_LATENCY (0.5) from the p95 first-token time within the budget, so a quality
+#   gap of 0.1 or more always beats a speed gap. Only a model whose *typical* (p50) first token misses the budget
+#   is pushed down steeply. A slow tail (p95 over budget, p50 within) is not a reason to give a worse answer:
+#   hedging covers it by starting the backup when the primary is late.
 # - Errors stay heavy: a failing model sinks whatever its quality.
-W_LATENCY = 0.5       # p95 first-token time as a share of the budget, up to the budget (0..0.5)
-W_LATENCY_OVER = 2.0  # per budget-share beyond the budget (p95 = 1.5x budget adds 1.0)
+W_LATENCY = 0.5       # p95 first-token time as a share of the budget, capped at the budget (0..0.5)
+W_LATENCY_OVER = 2.0  # per budget-share the p50 is beyond the budget (p50 = 1.5x budget adds 1.0)
 W_ERRORS = 2.0        # recent error rate (0..1)
 W_QUALITY = 5.0       # (1 - quality): 0.95 vs 0.72 quality = 1.15 apart, more than any within-budget speed gap
 W_STATIC = 0.05       # per place in the static order, so a scored model only moves past a clearly worse one
@@ -79,10 +81,12 @@ def score(stats: ModelStats, budget_ms: int, static_index: int, quality: Optiona
           cost_per_m_out: Optional[float] = None, cost_weight: float = 0.0,
           policy: Policy = DEFAULT_POLICY) -> float:
     """Lower is better. A model with too few samples is scored as neutral on speed (exactly on budget) and errors
-    (none), so with no data the quality tiers decide, and a measured model's speed moves it a little within the
-    budget and a lot once it goes over."""
-    ratio = 1.0 if (stats.samples < MIN_SAMPLES or stats.ttft_p95_ms is None) else stats.ttft_p95_ms / max(1, budget_ms)
-    latency = policy.w_latency * min(ratio, 1.0) + policy.w_latency_over * max(0.0, ratio - 1.0)
+    (none), so with no data the quality tiers decide. A measured model's speed moves it a little (p95, capped at
+    the budget), and a lot only when its typical first token (p50) is over the budget."""
+    measured = stats.samples >= MIN_SAMPLES and stats.ttft_p95_ms is not None
+    tail = stats.ttft_p95_ms / max(1, budget_ms) if measured and stats.ttft_p95_ms is not None else 1.0
+    typical = stats.ttft_p50_ms / max(1, budget_ms) if measured and stats.ttft_p50_ms is not None else 1.0
+    latency = policy.w_latency * min(tail, 1.0) + policy.w_latency_over * max(0.0, typical - 1.0)
     # Error rate counts once there are a few outcomes, even with no first-token samples: a model that fails every
     # call never produces a TTFT, and must still sink.
     errors = stats.error_rate if stats.outcomes >= MIN_OUTCOMES else 0.0

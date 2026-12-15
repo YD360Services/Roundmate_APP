@@ -256,3 +256,19 @@ def test_strong_models_join_the_auto_live_chain_only(monkeypatch):
     assert strong <= candidates(None, "live_provisional")
     assert not ({"claude-sonnet-5-5", "gpt-6.1-terra"} & candidates("gemini-3.8-flash", "live_answer"))
     assert not ({"claude-sonnet-5-5", "gpt-6.1-terra"} & candidates(None, "summary"))
+
+
+def test_slow_tail_does_not_beat_quality():
+    """Owner rule: answer quality outranks speed. A model that is usually fast (p50 within budget) but has a slow
+    tail (p95 over) keeps its place over a clearly weaker fast model; hedging handles the slow tail."""
+    st = RouteStats()
+    fill(st, "claude-sonnet-5-5", 600, n=60)
+    fill(st, "claude-sonnet-5-5", 3000, n=8)          # p95 about 3 s, p50 0.6 s
+    fill(st, "gemini-3.8-flash", 600, n=68)
+    qs = QualityStore()
+    qs.set("live_answer", "claude-sonnet-5-5", 0.77, 13, question_type="behavioral")
+    qs.set("live_answer", "gemini-3.8-flash", 0.54, 13, question_type="behavioral")
+    f = RouteFeatures(task="live_answer", candidates=("gemini-3.8-flash", "claude-sonnet-5-5"),
+                      question_type="behavioral")
+    plan = route(f, real_prov, healthy_all, st, qs)
+    assert plan.primary == "claude-sonnet-5-5"

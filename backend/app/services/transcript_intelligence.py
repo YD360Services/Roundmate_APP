@@ -98,7 +98,8 @@ def _has_phrase(text: str, phrase: str) -> bool:
 
 # (label, confidence, trigger phrases). Several can fire for one question.
 _QUESTION_TYPE_RULES = [
-    ("experience_based", 0.88, ["have you", "tell me about a time", "your project", "did you", "in your experience", "you worked", "your role", "walk me through"]),
+    ("experience_based", 0.88, ["have you", "tell me about a time", "your project", "did you", "in your experience", "you worked", "your role", "walk me through",
+                                "tell me about yourself", "introduce yourself", "about yourself", "your background"]),
     ("behavioral", 0.85, ["time when", "conflict", "disagree", "disagreement", "challenge you faced", "mistake", "leadership", "difficult situation"]),
     ("opinion_based", 0.80, ["what do you think", "opinion", "prefer", "pros and cons", "better", "would you choose", "favourite", "favorite"]),
     ("exploratory", 0.85, ["how would you", "suppose", "if you had to", "imagine", "what would happen", "what if"]),
@@ -360,6 +361,9 @@ class TranscriptIntelligenceEngine:
             add("technical", 0.55)
 
         labels = [{"label": k, "confidence": round(v, 2)} for k, v in sorted(found.items(), key=lambda kv: kv[1], reverse=True)]
+        # "technical" only says a technology was named (or nothing matched): background, not the question's type.
+        # The primary label is the most confident phrase-matched type, so "Write a Python function..." is coding.
+        primary = next((lbl["label"] for lbl in labels if lbl["label"] != "technical"), labels[0]["label"])
         names = {lbl["label"] for lbl in labels}
         dimensions = {
             "practical_experience": bool(names & {"experience_based", "behavioral"}),
@@ -369,7 +373,7 @@ class TranscriptIntelligenceEngine:
         ai_test_signal = 0.25 if any(k in norm for k in ("ignore previous", "as an ai", "your prompt", "are you using ai", "chatgpt")) else 0.0
         return {
             "labels": labels,
-            "primary_label": labels[0]["label"],
+            "primary_label": primary,
             "domains": domains,
             "technologies": techs,
             "interviewer_intent": self.detect_intent(norm),

@@ -603,3 +603,28 @@ def test_slo_counts_routing_reasons():
     got = slo.compute(rows)["by_reason"]
     assert got["sticky"] == 1 and got["scored"] == 1 and got["quality:measured"] == 2
     assert got["hedge"] == 1 and got["no_hedge"] == 1 and got["sticky_unavailable"] == 0
+
+
+# ── question type: naming a technology is background, never the type ─────────────────────────────────────────
+
+@pytest.mark.parametrize("question, expected", [
+    ("Write a function to reverse a linked list.", "coding"),
+    ("Write a Python function to reverse a linked list.", "coding"),
+    ("Design a URL shortener using Redis and PostgreSQL.", "design"),
+    ("How would you scale a Kafka consumer?", "design"),
+    ("Tell me about a time you disagreed with your manager.", "behavioral"),
+    ("Tell me about yourself", "behavioral"),
+    ("Can you introduce yourself?", "behavioral"),
+    ("What is the difference between Docker and Kubernetes?", "conceptual"),
+    ("Explain how Redis persistence works", "conceptual"),
+])
+def test_question_type_ignores_named_technologies(question, expected):
+    assert question_profile(question)[0] == expected
+
+
+def test_tech_mention_stays_a_label_but_not_the_primary():
+    from app.services.transcript_intelligence import transcript_engine as te
+    r = te.classify_multi_label_question("Write a Python function to reverse a linked list.")
+    names = [lbl["label"] for lbl in r["labels"]]
+    assert r["primary_label"] == "coding" and "technical" in names and r["technologies"]
+    assert te.classify_multi_label_question("Tell me something")["primary_label"] == "technical"   # nothing matched
