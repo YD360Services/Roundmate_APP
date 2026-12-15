@@ -369,14 +369,22 @@ def candidate_pool(requested: Optional[str], system_prompt: str = "", task: Opti
             candidates.append("gpt-6.1-terra")
         if settings.GEMINI_API_KEY and not is_gemini_disabled():
             candidates.append("gemini-4-carbon")     # alias that resolves to the real gemini-3.8-flash
+    from app.core.model_registry import model_registry
     chain: List[str] = []
     for cand in candidates:
         resolved = resolve_model_by_task(cand, system_prompt)
         if resolved and resolved not in chain:
             chain.append(resolved)
-    from app.core.model_registry import model_registry
+    if auto_live:
+        # Models the admin catalog lets Auto use (with a configured key), as provider model ids (not re-resolved:
+        # a provider id can also be an app-facing name, e.g. "gemini-3.8-flash"). Unmeasured ones get a cautious
+        # quality until the eval scores them (routing.quality.UNKNOWN_QUALITY), so they never jump ahead.
+        for real_id in sorted(model_registry.catalog_auto_models()):
+            if real_id not in chain and _provider_configured(provider_of(real_id)):
+                chain.append(real_id)
     eligible = model_registry.live_eligible() if auto_live else None
     if eligible:
+        eligible = set(eligible) | model_registry.catalog_auto_models()
         # B.11: the registry lists which models Auto may use for live answers; only those (with a configured key).
         # Real API ids from the table, appended as they are (model-name mappings are unchanged).
         for real_id in sorted(eligible):
@@ -453,7 +461,12 @@ def _provider_configured(provider: str) -> bool:
 
 
 def provider_of(model: str) -> str:
-    """Provider family for a resolved model id (same dispatch rules as call_llm/stream_llm)."""
+    """Provider family for a resolved model id (same dispatch rules as call_llm/stream_llm). A provider an admin
+    set for this model id in the model catalog wins; otherwise the provider is decided by the name."""
+    from app.core.model_registry import model_registry
+    declared = model_registry.catalog_provider(model or "")
+    if declared:
+        return declared
     ml = (model or "").lower()
     if "llama" in ml or "mixtral" in ml or "gemma2" in ml or "groq" in ml or "qwen" in ml or "oss" in ml or "/" in ml:
         return "groq"

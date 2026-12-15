@@ -59,6 +59,9 @@ class ModelRegistry:
         self._live_eligible: Optional[set] = None   # B.11: real ids allowed in Auto live answers (None = in-code list)
         self._tier_priors: Dict[str, float] = {}    # B.11: quality tier per real id from the registry table
         self._last_sync_fingerprint: Optional[tuple] = None   # last registry sync outcome (log only on change)
+        # Admin model catalog (model_catalog table): provider per real model id, and which real ids Auto may use.
+        self._catalog_providers: Dict[str, str] = {}
+        self._catalog_auto: set = set()
         self._init_default_models()
 
     def _init_default_models(self):
@@ -142,6 +145,49 @@ class ModelRegistry:
             (m for m in self._registry.values() if m.real_api_model == model_id), None
         )
 
+    def apply_catalog(self, rows: List[Any]) -> int:
+        """Admin model catalog -> registry. Each active row registers its alias (the name the apps send) as a
+        mapping to the provider's model id, records that model's provider, and (in_auto) lets Auto use it.
+        Inactive rows are only hidden from the pickers: their alias keeps resolving, so saved choices still work.
+        Rows with an unknown provider or empty ids are ignored. Returns how many rows were applied."""
+        providers: Dict[str, str] = {}
+        auto: set = set()
+        applied = 0
+        for r in rows:
+            alias = (getattr(r, "alias", "") or "").strip()
+            real = (getattr(r, "real_model_id", "") or "").strip()
+            provider = (getattr(r, "provider", "") or "").strip()
+            if not alias or not real or provider not in _KNOWN_PROVIDERS:
+                continue
+            if not getattr(r, "is_active", True):
+                continue
+            base = self.get_model(real)
+            self._registry[alias] = ModelMetadata(
+                id=alias, provider=provider, real_api_model=real,
+                display_name=getattr(r, "display_name", "") or alias,
+                context_window=base.context_window if base else 128000,
+                supports_streaming=base.supports_streaming if base else True,
+                supports_vision=base.supports_vision if base else False,
+                cost_per_m_in=base.cost_per_m_in if base else 0.15,
+                cost_per_m_out=base.cost_per_m_out if base else 0.60,
+                recommended_rank=int(getattr(r, "sort_order", 99) or 99),
+            )
+            providers[real] = provider
+            if getattr(r, "in_auto", False):
+                auto.add(real)
+            applied += 1
+        self._catalog_providers = providers
+        self._catalog_auto = auto
+        return applied
+
+    def catalog_provider(self, real_model_id: str) -> Optional[str]:
+        """Provider an admin set for this provider model id in the catalog, if any."""
+        return self._catalog_providers.get(real_model_id)
+
+    def catalog_auto_models(self) -> set:
+        """Provider model ids the catalog lets Auto route to."""
+        return set(self._catalog_auto)
+
     def estimate_cost(self, model_id: str, prompt_tokens: int, completion_tokens: int) -> Optional[float]:
         """USD cost from registry pricing (DB-backed when synced). None if the model is unknown."""
         meta = self.get_model(model_id)
@@ -206,18 +252,26 @@ class ModelRegistry:
             meta.cost_per_m_in = r.input_cost_per_1m
             meta.cost_per_m_out = r.output_cost_per_1m
             applied += 1
+        catalog_applied = 0
+        try:
+            from app.db.models import ModelCatalogEntry
+            catalog_rows = (await db.execute(select(ModelCatalogEntry))).scalars().all()
+            catalog_applied = self.apply_catalog(list(catalog_rows))
+        except Exception as exc:     # table missing on an old database: keep the in-code names
+            logger.debug(f"[ModelRegistry] model catalog not loaded ({type(exc).__name__})")
         # B.11: live_eligible set on any row = the registry decides Auto's live candidates; all NULL = in-code list.
         self._live_eligible = eligible if any_flag else None
         self._tier_priors = tiers
         # The refresh loop runs every minute: log at INFO only on the first sync and when the outcome changed
         # (counts, switched-off models, Auto's live list, tiers), so an unchanged table adds no log lines.
-        fingerprint = (seeded, applied, disabled, ignored, tuple(sorted(self._disabled)),
+        fingerprint = (seeded, applied, disabled, ignored, catalog_applied, tuple(sorted(self._catalog_providers.items())),
+                       tuple(sorted(self._catalog_auto)), tuple(sorted(self._disabled)),
                        tuple(sorted(eligible)) if any_flag else None, tuple(sorted(tiers.items())))
         changed = fingerprint != self._last_sync_fingerprint
         self._last_sync_fingerprint = fingerprint
         (logger.info if changed else logger.debug)(
             f"[ModelRegistry] synced with DB: seeded={seeded} applied={applied} disabled={disabled} ignored={ignored} "
-            f"live_eligible={len(eligible) if any_flag else 'code'} tiers={len(tiers)}")
+            f"live_eligible={len(eligible) if any_flag else 'code'} tiers={len(tiers)} catalog={catalog_applied}")
         return {"seeded": seeded, "applied": applied, "disabled": disabled, "ignored": ignored}
 
     # ── half-open circuits (B.8) ──────────────────────────────────────────────────────────────────────────

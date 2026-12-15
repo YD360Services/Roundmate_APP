@@ -27,7 +27,7 @@ from typing import Callable, List, Optional, Tuple
 from app.routing.features import LIVE_ANSWER, LIVE_PROVISIONAL, RouteFeatures
 from app.routing.policy import (DEFAULT_POLICY, POLICY_VERSION, W_STATIC, Policy, hedge_after_ms, passes_filters,
                                  policy_for, score)
-from app.routing.quality import QualityStore, quality_store
+from app.routing.quality import UNKNOWN_QUALITY, QualityStore, quality_store
 from app.routing.stats import MIN_SAMPLES, RouteStats, route_stats
 
 MAX_BACKUPS = 3   # primary + 3: enough to cover one provider outage plus a rate-limited second
@@ -162,7 +162,8 @@ def _quality(qs: Optional[QualityStore], st: RouteStats, features: RouteFeatures
         return None
     q = qs.get_or_prior(features.task, model, features.question_type)
     if q is None:
-        return None
+        q = UNKNOWN_QUALITY      # never measured and no tier: cautious, not free
+    q = float(q)
     from app.core.config import settings
     if not getattr(settings, "ROUTING_ONLINE_QUALITY", True):
         return q

@@ -636,6 +636,24 @@ class LLMModelRegistryRecord(Base):
 
 
 
+class ModelCatalogEntry(Base):
+    """One model the apps can offer (admin-managed): the name the apps send, the provider and the provider's own
+    model id it maps to, and the text the picker shows. in_auto lets Auto route to it; is_active hides it."""
+    __tablename__ = "model_catalog"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    alias: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    real_model_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    caption: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    in_auto: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class RouteDecision(Base):
     """One row per streamed LLM generation: which models the router planned, which answered, and how fast.
     IDs, model ids, timings and reason codes only; never prompts, answers or transcripts (LLD #9)."""

@@ -29,6 +29,11 @@ QUALITY_PRIOR: Dict[str, float] = {
 }
 
 
+# A model with neither measured quality nor a built-in tier (e.g. just added in the admin model catalog) is scored as
+# this, below the measured models, until the eval measures it. Without it the model would get no quality term at
+# all and beat every measured model.
+UNKNOWN_QUALITY = 0.70
+
 ANY = "any"
 STALE_AFTER_DAYS = 30.0     # a measured score older than this starts fading back toward the prior
 FORGET_AFTER_DAYS = 90.0    # ... and is fully back on the prior at this age

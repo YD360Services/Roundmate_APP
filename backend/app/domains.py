@@ -119,6 +119,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.services.near_duplicates": "knowledge",
     # llm: providers, registry, prompt policy, context assembly
     "app.core.model_registry": "llm",
+    "app.api.model_catalog": "llm",
     "app.services.ai_service": "llm",
     "app.services.repeat_answers": "llm",
     "app.services.context_orchestrator": "llm",

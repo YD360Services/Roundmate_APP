@@ -486,6 +486,229 @@ function setSessionType(typeStr) {
   selectedSessionType = matchedBadge.getAttribute('data-type') || 'Interview+Coding';
 }
 
+// ── Model picker: Auto / Manual ─────────────────────────────────────────────────────────────────────────────
+// Auto = the backend picks the best-quality model per question. Manual = one model from the admin-managed catalog
+// (GET /api/models), cached so the list shows at once. #setup-model-select stays the single source of the value.
+const MODEL_CATALOG_CACHE_KEY = 'rm-model-catalog-v1';
+let desktopModelCatalog = [];
+let lastManualModel = null;
+// Provider logos (same marks as the web app's ModelLogo), keyed by catalog provider id.
+const PROVIDER_LOGOS = {"openai": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.259 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7466-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1683a.071.071 0 0 1 .038.052v5.5826a4.5045 4.5045 0 0 1-4.4945 4.4947zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.02 1.1683a.0757.0757 0 0 1-.071 0l-4.8303-2.7866A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1239 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.4116-.6669zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1636a.0804.0804 0 0 1-.038-.0567V6.0748a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.4597a.7948.7948 0 0 0-.3927.6813v6.722zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z\" fill=\"#10A37F\"></path></svg>", "google": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><defs><linearGradient id=\"gemini-grad-1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#1BA1E3\"></stop><stop offset=\"35%\" stop-color=\"#5B8DEF\"></stop><stop offset=\"70%\" stop-color=\"#9B59B6\"></stop><stop offset=\"100%\" stop-color=\"#FA5560\"></stop></linearGradient><radialGradient id=\"gemini-glow\" cx=\"50%\" cy=\"50%\" r=\"50%\"><stop offset=\"0%\" stop-color=\"#4285F4\" stop-opacity=\"0.25\"></stop><stop offset=\"100%\" stop-color=\"#9B59B6\" stop-opacity=\"0\"></stop></radialGradient></defs><circle cx=\"12\" cy=\"12\" r=\"11\" fill=\"url(#gemini-glow)\"></circle><path d=\"M12 2C12 7.52285 7.52285 12 2 12C7.52285 12 12 16.4772 12 22C12 16.4772 16.4772 12 22 12C16.4772 12 12 7.52285 12 2Z\" fill=\"url(#gemini-grad-1)\"></path><circle cx=\"12\" cy=\"12\" r=\"2.2\" fill=\"#FFFFFF\" opacity=\"0.9\"></circle></svg>", "anthropic": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M12 2.5C12.5523 2.5 13 2.94772 13 3.5V9.5C13 10.0523 12.5523 10.5 12 10.5C11.4477 10.5 11 10.0523 11 9.5V3.5C11 2.94772 11.4477 2.5 12 2.5Z\" fill=\"#D97757\"></path><path d=\"M12 13.5C12.5523 13.5 13 13.9477 13 14.5V20.5C13 21.0523 12.5523 21.5 12 21.5C11.4477 21.5 11 21.0523 11 20.5V14.5C11 13.9477 11.4477 13.5 12 13.5Z\" fill=\"#D97757\"></path><path d=\"M21.5 12C21.5 12.5523 21.0523 13 20.5 13H14.5C13.9477 13 13.5 12.5523 13.5 12C13.5 11.4477 13.9477 11 14.5 11H20.5C21.0523 11 21.5 11.4477 21.5 12Z\" fill=\"#D97757\"></path><path d=\"M10.5 12C10.5 12.5523 10.0523 13 9.5 13H3.5C2.94772 13 2.5 12.5523 2.5 12C2.5 11.4477 2.94772 11 3.5 11H9.5C10.0523 11 10.5 11.4477 10.5 12Z\" fill=\"#D97757\"></path><path d=\"M18.7175 5.28249C19.108 5.67301 19.108 6.30618 18.7175 6.6967L14.4749 10.9393C14.0843 11.3299 13.4512 11.3299 13.0607 10.9393C12.6701 10.5488 12.6701 9.91564 13.0607 9.52511L17.3033 5.28249C17.6938 4.89196 18.327 4.89196 18.7175 5.28249Z\" fill=\"#D97757\"></path><path d=\"M10.9393 13.0607C11.3299 13.4512 11.3299 14.0844 10.9393 14.4749L6.6967 18.7175C6.30618 19.108 5.67301 19.108 5.28249 18.7175C4.89196 18.327 4.89196 17.6938 5.28249 17.3033L9.52511 13.0607C9.91564 12.6701 10.5488 12.6701 10.9393 13.0607Z\" fill=\"#D97757\"></path><path d=\"M5.28249 6.6967C4.89196 6.30618 4.89196 5.67301 5.28249 5.28249C5.67301 4.89196 6.30618 4.89196 6.6967 5.28249L10.9393 9.52511C11.3299 9.91564 11.3299 10.5488 10.9393 10.9393C10.5488 11.3299 9.91564 11.3299 9.52511 10.9393L5.28249 6.6967Z\" fill=\"#D97757\"></path><path d=\"M13.0607 14.4749C12.6701 14.0844 12.6701 13.4512 13.0607 13.0607C13.4512 12.6701 14.0843 12.6701 14.4749 13.0607L18.7175 17.3033C19.108 17.6938 19.108 18.327 18.7175 18.7175C18.327 19.108 17.6938 19.108 17.3033 18.7175L13.0607 14.4749Z\" fill=\"#D97757\"></path></svg>", "groq": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><rect x=\"2.5\" y=\"2.5\" width=\"19\" height=\"19\" rx=\"6\" fill=\"#F55036\"></rect><path d=\"M7.5 8H16.5M7.5 12H14.5M7.5 16H16.5\" stroke=\"white\" stroke-width=\"2.2\" stroke-linecap=\"round\"></path></svg>", "xai": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M4 4l16 16M20 4L4 20\" stroke=\"#0F172A\" stroke-width=\"2.6\" stroke-linecap=\"round\"></path></svg>"};
+const BUILTIN_PROVIDERS = {
+  'gemini-4-carbon': 'google', 'gemini-3.8-flash': 'google', 'gpt-6.3-astra': 'openai', 'gpt-6.2-sol': 'openai',
+  'claude-fable-5.2': 'anthropic', 'claude-opus-5-5': 'anthropic', 'openai/gpt-oss-20b': 'groq',
+};
+
+const PROVIDER_LABELS = { google: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)' };
+
+function escapeModelText(text) {
+  const div = document.createElement('div');
+  div.textContent = text == null ? '' : String(text);
+  return div.innerHTML;
+}
+
+function modelEntry(value) {
+  const entry = desktopModelCatalog.find(m => m.value === value);
+  if (entry) return entry;
+  // No catalog yet (offline, first run): fall back to the built-in model list.
+  const builtIn = MODEL_OPTIONS.find(m => m.value === value);
+  const provider = BUILTIN_PROVIDERS[value] || '';
+  const select = document.getElementById('setup-model-select');
+  const opt = select ? [...select.options].find(o => o.value === value) : null;
+  return { value, label: builtIn ? builtIn.label : (opt ? opt.textContent : value),
+           caption: builtIn ? builtIn.recommendedFor : '', provider,
+           provider_label: PROVIDER_LABELS[provider] || '' };
+}
+
+function modelLogoHtml(provider) {
+  return `<span class="setup-model-logo">${PROVIDER_LOGOS[provider] || ''}</span>`;
+}
+
+function renderModelTrigger() {
+  const select = document.getElementById('setup-model-select');
+  const trigger = document.getElementById('setup-model-trigger');
+  if (!select || !trigger) return;
+  const m = modelEntry(select.value);
+  trigger.innerHTML = `${modelLogoHtml(m.provider)}
+    <span class="setup-model-text">
+      <span class="setup-model-name">${escapeModelText(m.label)}${m.provider_label ? `<span class="setup-model-pill">${escapeModelText(m.provider_label)}</span>` : ''}</span>
+    </span>
+    <svg class="setup-model-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
+}
+
+function renderModelList() {
+  const select = document.getElementById('setup-model-select');
+  const list = document.getElementById('setup-model-list');
+  if (!select || !list) return;
+  const values = [...select.options].map(o => o.value).filter(v => v !== 'auto');
+  list.innerHTML = values.map((v, i) => {
+    const m = modelEntry(v);
+    const sel = v === select.value;
+    return `<li role="option" class="setup-model-option${sel ? ' selected' : ''}" data-value="${escapeModelText(v)}" data-index="${i}" aria-selected="${sel}">
+      ${modelLogoHtml(m.provider)}
+      <span class="setup-model-text">
+        <span class="setup-model-name">${escapeModelText(m.label)}${m.provider_label ? `<span class="setup-model-pill">${escapeModelText(m.provider_label)}</span>` : ''}</span>
+        ${m.caption ? `<span class="setup-model-caption-line">${escapeModelText(m.caption)}</span>` : ''}
+      </span>
+      ${sel ? '<span class="setup-model-check">✓</span>' : ''}
+    </li>`;
+  }).join('');
+}
+
+function setModelListOpen(open) {
+  const list = document.getElementById('setup-model-list');
+  const trigger = document.getElementById('setup-model-trigger');
+  if (!list || !trigger) return;
+  if (open) renderModelList();
+  list.hidden = !open;
+  trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+  trigger.classList.toggle('open', open);
+  if (open) {
+    const sel = list.querySelector('.setup-model-option.selected') || list.querySelector('.setup-model-option');
+    if (sel) { sel.classList.add('active'); sel.scrollIntoView({ block: 'nearest' }); }
+  }
+}
+
+function pickDesktopModel(value) {
+  const select = document.getElementById('setup-model-select');
+  if (!select) return;
+  select.value = value;
+  setModelListOpen(false);
+  syncModelPickerUI();
+}
+
+function readCachedModelCatalog() {
+  try {
+    const list = JSON.parse(localStorage.getItem(MODEL_CATALOG_CACHE_KEY) || 'null');
+    return Array.isArray(list) && list.length ? list : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function syncModelPickerUI() {
+  const select = document.getElementById('setup-model-select');
+  if (!select) return;
+  const isAuto = !select.value || select.value === 'auto';
+  if (!isAuto) lastManualModel = select.value;
+  document.querySelectorAll('#setup-model-mode .setup-model-mode-btn').forEach(btn => {
+    const active = (btn.getAttribute('data-mode') === 'auto') === isAuto;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+  const dropdown = document.getElementById('setup-model-dropdown');
+  if (dropdown) dropdown.style.display = isAuto ? 'none' : '';
+  if (isAuto) setModelListOpen(false);
+  renderModelTrigger();
+  const caption = document.getElementById('setup-model-caption');
+  if (caption) {
+    caption.textContent = isAuto ? 'Best-quality model for each question' : modelEntry(select.value).caption;
+    caption.title = caption.textContent;
+  }
+}
+
+function renderModelCatalog(list) {
+  const select = document.getElementById('setup-model-select');
+  if (!select || !Array.isArray(list) || !list.length) return;
+  desktopModelCatalog = list;
+  const current = select.value || 'auto';
+  select.innerHTML = '';
+  const autoOpt = new Option('Auto (Recommended)', 'auto');
+  autoOpt.hidden = true;               // Auto is chosen with the toggle, not in the Manual dropdown
+  select.add(autoOpt);
+  list.forEach(m => select.add(new Option(`${m.label} — ${m.provider_label}`, m.value)));
+  if (current !== 'auto' && !list.some(m => m.value === current)) {
+    select.add(new Option(`${current} (no longer offered)`, current));
+  }
+  select.value = current;
+  syncModelPickerUI();
+}
+
+function setDesktopModel(value) {
+  const select = document.getElementById('setup-model-select');
+  if (!select) return;
+  const v = value || 'auto';
+  if (![...select.options].some(o => o.value === v)) select.add(new Option(`${v} (no longer offered)`, v));
+  select.value = v;
+  syncModelPickerUI();
+}
+
+async function loadDesktopModelCatalog() {
+  try {
+    const url = (await window.electronAPI.getBackendUrl()) || '';
+    if (!url) return;
+    const res = await fetch(`${url}/api/models`);
+    if (!res.ok) return;
+    const body = await res.json();
+    if (Array.isArray(body.models) && body.models.length) {
+      safeSetItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify(body.models));
+      renderModelCatalog(body.models);
+    }
+  } catch (e) {
+    console.warn('[Models] catalog refresh skipped:', e.message);
+  }
+}
+
+function initDesktopModelPicker() {
+  const select = document.getElementById('setup-model-select');
+  if (!select) return;
+  const cached = readCachedModelCatalog();
+  if (cached) renderModelCatalog(cached);
+  else syncModelPickerUI();
+  document.querySelectorAll('#setup-model-mode .setup-model-mode-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.getAttribute('data-mode') === 'auto') {
+        select.value = 'auto';
+      } else if (select.value === 'auto') {
+        const fallback = [...select.options].find(o => o.value !== 'auto');
+        const keep = lastManualModel && [...select.options].some(o => o.value === lastManualModel);
+        select.value = keep ? lastManualModel : (fallback ? fallback.value : 'auto');
+      }
+      syncModelPickerUI();
+    });
+  });
+  select.addEventListener('change', syncModelPickerUI);
+
+  const trigger = document.getElementById('setup-model-trigger');
+  const list = document.getElementById('setup-model-list');
+  if (trigger && list) {
+    trigger.addEventListener('click', () => setModelListOpen(list.hidden));
+    list.addEventListener('mousedown', e => e.preventDefault());
+    list.addEventListener('click', e => {
+      const li = e.target.closest('.setup-model-option');
+      if (li) pickDesktopModel(li.getAttribute('data-value'));
+    });
+    list.addEventListener('mousemove', e => {
+      const li = e.target.closest('.setup-model-option');
+      if (!li || li.classList.contains('active')) return;
+      list.querySelectorAll('.setup-model-option.active').forEach(x => x.classList.remove('active'));
+      li.classList.add('active');
+    });
+    trigger.addEventListener('keydown', e => {
+      if (list.hidden) {
+        if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) { e.preventDefault(); setModelListOpen(true); }
+        return;
+      }
+      const items = [...list.querySelectorAll('.setup-model-option')];
+      let i = items.findIndex(x => x.classList.contains('active'));
+      if (e.key === 'Escape') { e.preventDefault(); setModelListOpen(false); return; }
+      if (e.key === 'Tab') { setModelListOpen(false); return; }
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (items[i]) pickDesktopModel(items[i].getAttribute('data-value')); return; }
+      if (e.key === 'ArrowDown') i = Math.min(items.length - 1, i + 1);
+      else if (e.key === 'ArrowUp') i = Math.max(0, i - 1);
+      else return;
+      e.preventDefault();
+      items.forEach(x => x.classList.remove('active'));
+      if (items[i]) { items[i].classList.add('active'); items[i].scrollIntoView({ block: 'nearest' }); }
+    });
+    document.addEventListener('mousedown', e => {
+      const root = document.getElementById('setup-model-dropdown');
+      if (!list.hidden && root && !root.contains(e.target)) setModelListOpen(false);
+    });
+  }
+  loadDesktopModelCatalog();
+}
+
 // Centralized handler to apply web-entered or deep link session configuration
 async function applySessionConfig(config) {
   if (!config) return;
@@ -507,11 +730,7 @@ async function applySessionConfig(config) {
   }
 
   if (config.model) {
-    const modelSelect = document.getElementById('setup-model-select');
-    if (modelSelect) {
-      const normalizedModel = config.model || 'gemini-4-carbon';
-      modelSelect.value = normalizedModel;
-    }
+    setDesktopModel(config.model);
   }
   if (config.language) {
     const languageSelect = document.getElementById('setup-language-select');
@@ -6129,6 +6348,7 @@ async function initApp() {
   await loadAllSettings();
   await verifySessionOnStartup();
 }
+initDesktopModelPicker();
 initApp();
 
 // Run periodic session check every 30 seconds to detect concurrent logins/logouts
