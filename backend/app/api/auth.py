@@ -585,6 +585,7 @@ def _verify_token(token: str) -> dict | None:
 async def google_oauth_login(
     redirect_after: str = "/",
     frontend_origin: str = "",
+    login_hint: str = "",
 ):
     """
     Initiates Google OAuth full-tab redirect.
@@ -613,9 +614,16 @@ async def google_oauth_login(
         "response_type": "code",
         "scope":         "openid email profile",
         "access_type":   "online",
-        "prompt":        "select_account",
+        # No "prompt": Google then skips its account chooser when the browser has one signed-in Google
+        # account that already approved RoundMate, so sign-in is one click (it still shows the chooser
+        # when several accounts are signed in).
         "state":         state_encoded,
     }
+    # Optional email the user typed (desktop "Link With Email"): Google pre-selects that account.
+    # It is only a hint; the identity still comes from Google's verified answer in the callback.
+    hint = (login_hint or "").strip()
+    if hint and len(hint) <= 254 and _re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", hint):
+        params["login_hint"] = hint
     google_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
     return RedirectResponse(url=google_url, status_code=302)
 

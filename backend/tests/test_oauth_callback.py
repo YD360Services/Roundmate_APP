@@ -94,3 +94,46 @@ def test_callback_creates_user_and_stores_session_token(monkeypatch):
 
 def test_callback_updates_existing_user_session_token(monkeypatch):
     asyncio.run(_run(monkeypatch, existing_user=True))
+
+
+def test_login_redirect_does_not_force_account_chooser(monkeypatch):
+    """Sign-in is one click: the Google URL must not force the account chooser or a consent screen."""
+    monkeypatch.setattr(auth_mod, "GOOGLE_CLIENT_ID", "cid")
+
+    async def go():
+        app = FastAPI()
+        app.include_router(auth_mod.router, prefix="/api")
+        async with _RealClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            return await c.get("/api/auth/google/login", params={"redirect_after": "/sync?code=abc"})
+
+    res = asyncio.run(go())
+    assert res.status_code == 302, res.text
+    loc = urllib.parse.urlparse(res.headers["location"])
+    assert loc.netloc == "accounts.google.com"
+    qs = urllib.parse.parse_qs(loc.query)
+    assert "prompt" not in qs
+    assert qs["scope"] == ["openid email profile"]
+    assert '"/sync?code=abc"' in urllib.parse.unquote(qs["state"][0])
+
+
+def _login_query(monkeypatch, **params):
+    monkeypatch.setattr(auth_mod, "GOOGLE_CLIENT_ID", "cid")
+
+    async def go():
+        app = FastAPI()
+        app.include_router(auth_mod.router, prefix="/api")
+        async with _RealClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            return await c.get("/api/auth/google/login", params=params)
+
+    res = asyncio.run(go())
+    assert res.status_code == 302, res.text
+    return urllib.parse.parse_qs(urllib.parse.urlparse(res.headers["location"]).query)
+
+
+def test_login_passes_typed_email_as_google_hint(monkeypatch):
+    assert _login_query(monkeypatch, login_hint="person@example.com")["login_hint"] == ["person@example.com"]
+
+
+def test_login_ignores_invalid_hint(monkeypatch):
+    assert "login_hint" not in _login_query(monkeypatch, login_hint="not an email")
+    assert "login_hint" not in _login_query(monkeypatch)

@@ -233,7 +233,6 @@ def test_strong_models_join_the_auto_live_chain_only(monkeypatch):
     monkeypatch.setattr(settings, "SMART_ROUTING_ENABLED", True)
     for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setattr(settings, key, "test-key")
-    monkeypatch.setattr(settings, "XAI_API_KEY", "")
     monkeypatch.setattr(ai_service, "is_gemini_disabled", lambda: False)
     from app.routing import route_stats
     route_stats.reset()

@@ -2,7 +2,7 @@
 LLD v1.3 Item 41: Provider-Neutral LLM Adapter Interface.
 
 One interface (BaseLLMAdapter: generate / stream / capabilities / is_configured) for every provider:
-Google Gemini, OpenAI, Anthropic Claude, Groq and xAI. ai_service.call_llm / stream_llm pick an ordered
+Google Gemini, OpenAI, Anthropic Claude and Groq. ai_service.call_llm / stream_llm pick an ordered
 list of (provider, model) attempts and run each one through these adapters; no provider SDK is called
 anywhere else on the answer path. All API keys stay server-side.
 
@@ -179,7 +179,7 @@ def _usage_from_openai(resp: Any) -> LLMUsage:
 
 
 class OpenAICompatibleAdapter(_ProviderAdapter):
-    """OpenAI chat-completions API: OpenAI itself, Groq and xAI (same wire format, different base URL)."""
+    """OpenAI chat-completions API: OpenAI itself and Groq (same wire format, different base URL)."""
 
     def __init__(self, provider_name: str, client_getter: str, api_key_attr: str, default_model: str):
         super().__init__(default_model)
@@ -362,6 +362,4 @@ def get_llm_adapter(provider: str) -> BaseLLMAdapter:
         return AnthropicAdapter("claude-fable-5.2")
     if p == "groq":
         return OpenAICompatibleAdapter("groq", "get_groq_client", "GROQ_API_KEY", "openai/gpt-oss-20b")
-    if p in ("xai", "grok"):
-        return OpenAICompatibleAdapter("xai", "get_xai_client", "XAI_API_KEY", "grok-3")
     raise ValueError(f"Unsupported LLM provider: {provider}")

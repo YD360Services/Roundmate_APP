@@ -493,13 +493,13 @@ const MODEL_CATALOG_CACHE_KEY = 'rm-model-catalog-v1';
 let desktopModelCatalog = [];
 let lastManualModel = null;
 // Provider logos (same marks as the web app's ModelLogo), keyed by catalog provider id.
-const PROVIDER_LOGOS = {"openai": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.259 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7466-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1683a.071.071 0 0 1 .038.052v5.5826a4.5045 4.5045 0 0 1-4.4945 4.4947zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.02 1.1683a.0757.0757 0 0 1-.071 0l-4.8303-2.7866A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1239 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.4116-.6669zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1636a.0804.0804 0 0 1-.038-.0567V6.0748a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.4597a.7948.7948 0 0 0-.3927.6813v6.722zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z\" fill=\"#10A37F\"></path></svg>", "google": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><defs><linearGradient id=\"gemini-grad-1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#1BA1E3\"></stop><stop offset=\"35%\" stop-color=\"#5B8DEF\"></stop><stop offset=\"70%\" stop-color=\"#9B59B6\"></stop><stop offset=\"100%\" stop-color=\"#FA5560\"></stop></linearGradient><radialGradient id=\"gemini-glow\" cx=\"50%\" cy=\"50%\" r=\"50%\"><stop offset=\"0%\" stop-color=\"#4285F4\" stop-opacity=\"0.25\"></stop><stop offset=\"100%\" stop-color=\"#9B59B6\" stop-opacity=\"0\"></stop></radialGradient></defs><circle cx=\"12\" cy=\"12\" r=\"11\" fill=\"url(#gemini-glow)\"></circle><path d=\"M12 2C12 7.52285 7.52285 12 2 12C7.52285 12 12 16.4772 12 22C12 16.4772 16.4772 12 22 12C16.4772 12 12 7.52285 12 2Z\" fill=\"url(#gemini-grad-1)\"></path><circle cx=\"12\" cy=\"12\" r=\"2.2\" fill=\"#FFFFFF\" opacity=\"0.9\"></circle></svg>", "anthropic": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M12 2.5C12.5523 2.5 13 2.94772 13 3.5V9.5C13 10.0523 12.5523 10.5 12 10.5C11.4477 10.5 11 10.0523 11 9.5V3.5C11 2.94772 11.4477 2.5 12 2.5Z\" fill=\"#D97757\"></path><path d=\"M12 13.5C12.5523 13.5 13 13.9477 13 14.5V20.5C13 21.0523 12.5523 21.5 12 21.5C11.4477 21.5 11 21.0523 11 20.5V14.5C11 13.9477 11.4477 13.5 12 13.5Z\" fill=\"#D97757\"></path><path d=\"M21.5 12C21.5 12.5523 21.0523 13 20.5 13H14.5C13.9477 13 13.5 12.5523 13.5 12C13.5 11.4477 13.9477 11 14.5 11H20.5C21.0523 11 21.5 11.4477 21.5 12Z\" fill=\"#D97757\"></path><path d=\"M10.5 12C10.5 12.5523 10.0523 13 9.5 13H3.5C2.94772 13 2.5 12.5523 2.5 12C2.5 11.4477 2.94772 11 3.5 11H9.5C10.0523 11 10.5 11.4477 10.5 12Z\" fill=\"#D97757\"></path><path d=\"M18.7175 5.28249C19.108 5.67301 19.108 6.30618 18.7175 6.6967L14.4749 10.9393C14.0843 11.3299 13.4512 11.3299 13.0607 10.9393C12.6701 10.5488 12.6701 9.91564 13.0607 9.52511L17.3033 5.28249C17.6938 4.89196 18.327 4.89196 18.7175 5.28249Z\" fill=\"#D97757\"></path><path d=\"M10.9393 13.0607C11.3299 13.4512 11.3299 14.0844 10.9393 14.4749L6.6967 18.7175C6.30618 19.108 5.67301 19.108 5.28249 18.7175C4.89196 18.327 4.89196 17.6938 5.28249 17.3033L9.52511 13.0607C9.91564 12.6701 10.5488 12.6701 10.9393 13.0607Z\" fill=\"#D97757\"></path><path d=\"M5.28249 6.6967C4.89196 6.30618 4.89196 5.67301 5.28249 5.28249C5.67301 4.89196 6.30618 4.89196 6.6967 5.28249L10.9393 9.52511C11.3299 9.91564 11.3299 10.5488 10.9393 10.9393C10.5488 11.3299 9.91564 11.3299 9.52511 10.9393L5.28249 6.6967Z\" fill=\"#D97757\"></path><path d=\"M13.0607 14.4749C12.6701 14.0844 12.6701 13.4512 13.0607 13.0607C13.4512 12.6701 14.0843 12.6701 14.4749 13.0607L18.7175 17.3033C19.108 17.6938 19.108 18.327 18.7175 18.7175C18.327 19.108 17.6938 19.108 17.3033 18.7175L13.0607 14.4749Z\" fill=\"#D97757\"></path></svg>", "groq": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><rect x=\"2.5\" y=\"2.5\" width=\"19\" height=\"19\" rx=\"6\" fill=\"#F55036\"></rect><path d=\"M7.5 8H16.5M7.5 12H14.5M7.5 16H16.5\" stroke=\"white\" stroke-width=\"2.2\" stroke-linecap=\"round\"></path></svg>", "xai": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M4 4l16 16M20 4L4 20\" stroke=\"#0F172A\" stroke-width=\"2.6\" stroke-linecap=\"round\"></path></svg>"};
+const PROVIDER_LOGOS = {"openai": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.259 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7466-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1683a.071.071 0 0 1 .038.052v5.5826a4.5045 4.5045 0 0 1-4.4945 4.4947zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.02 1.1683a.0757.0757 0 0 1-.071 0l-4.8303-2.7866A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1239 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.4116-.6669zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1636a.0804.0804 0 0 1-.038-.0567V6.0748a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.4597a.7948.7948 0 0 0-.3927.6813v6.722zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z\" fill=\"#10A37F\"></path></svg>", "google": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><defs><linearGradient id=\"gemini-grad-1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#1BA1E3\"></stop><stop offset=\"35%\" stop-color=\"#5B8DEF\"></stop><stop offset=\"70%\" stop-color=\"#9B59B6\"></stop><stop offset=\"100%\" stop-color=\"#FA5560\"></stop></linearGradient><radialGradient id=\"gemini-glow\" cx=\"50%\" cy=\"50%\" r=\"50%\"><stop offset=\"0%\" stop-color=\"#4285F4\" stop-opacity=\"0.25\"></stop><stop offset=\"100%\" stop-color=\"#9B59B6\" stop-opacity=\"0\"></stop></radialGradient></defs><circle cx=\"12\" cy=\"12\" r=\"11\" fill=\"url(#gemini-glow)\"></circle><path d=\"M12 2C12 7.52285 7.52285 12 2 12C7.52285 12 12 16.4772 12 22C12 16.4772 16.4772 12 22 12C16.4772 12 12 7.52285 12 2Z\" fill=\"url(#gemini-grad-1)\"></path><circle cx=\"12\" cy=\"12\" r=\"2.2\" fill=\"#FFFFFF\" opacity=\"0.9\"></circle></svg>", "anthropic": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><path d=\"M12 2.5C12.5523 2.5 13 2.94772 13 3.5V9.5C13 10.0523 12.5523 10.5 12 10.5C11.4477 10.5 11 10.0523 11 9.5V3.5C11 2.94772 11.4477 2.5 12 2.5Z\" fill=\"#D97757\"></path><path d=\"M12 13.5C12.5523 13.5 13 13.9477 13 14.5V20.5C13 21.0523 12.5523 21.5 12 21.5C11.4477 21.5 11 21.0523 11 20.5V14.5C11 13.9477 11.4477 13.5 12 13.5Z\" fill=\"#D97757\"></path><path d=\"M21.5 12C21.5 12.5523 21.0523 13 20.5 13H14.5C13.9477 13 13.5 12.5523 13.5 12C13.5 11.4477 13.9477 11 14.5 11H20.5C21.0523 11 21.5 11.4477 21.5 12Z\" fill=\"#D97757\"></path><path d=\"M10.5 12C10.5 12.5523 10.0523 13 9.5 13H3.5C2.94772 13 2.5 12.5523 2.5 12C2.5 11.4477 2.94772 11 3.5 11H9.5C10.0523 11 10.5 11.4477 10.5 12Z\" fill=\"#D97757\"></path><path d=\"M18.7175 5.28249C19.108 5.67301 19.108 6.30618 18.7175 6.6967L14.4749 10.9393C14.0843 11.3299 13.4512 11.3299 13.0607 10.9393C12.6701 10.5488 12.6701 9.91564 13.0607 9.52511L17.3033 5.28249C17.6938 4.89196 18.327 4.89196 18.7175 5.28249Z\" fill=\"#D97757\"></path><path d=\"M10.9393 13.0607C11.3299 13.4512 11.3299 14.0844 10.9393 14.4749L6.6967 18.7175C6.30618 19.108 5.67301 19.108 5.28249 18.7175C4.89196 18.327 4.89196 17.6938 5.28249 17.3033L9.52511 13.0607C9.91564 12.6701 10.5488 12.6701 10.9393 13.0607Z\" fill=\"#D97757\"></path><path d=\"M5.28249 6.6967C4.89196 6.30618 4.89196 5.67301 5.28249 5.28249C5.67301 4.89196 6.30618 4.89196 6.6967 5.28249L10.9393 9.52511C11.3299 9.91564 11.3299 10.5488 10.9393 10.9393C10.5488 11.3299 9.91564 11.3299 9.52511 10.9393L5.28249 6.6967Z\" fill=\"#D97757\"></path><path d=\"M13.0607 14.4749C12.6701 14.0844 12.6701 13.4512 13.0607 13.0607C13.4512 12.6701 14.0843 12.6701 14.4749 13.0607L18.7175 17.3033C19.108 17.6938 19.108 18.327 18.7175 18.7175C18.327 19.108 17.6938 19.108 17.3033 18.7175L13.0607 14.4749Z\" fill=\"#D97757\"></path></svg>", "groq": "<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" class=\"shrink-0\"><rect x=\"2.5\" y=\"2.5\" width=\"19\" height=\"19\" rx=\"6\" fill=\"#F55036\"></rect><path d=\"M7.5 8H16.5M7.5 12H14.5M7.5 16H16.5\" stroke=\"white\" stroke-width=\"2.2\" stroke-linecap=\"round\"></path></svg>"};
 const BUILTIN_PROVIDERS = {
   'gemini-4-carbon': 'google', 'gemini-3.8-flash': 'google', 'gpt-6.3-astra': 'openai', 'gpt-6.2-sol': 'openai',
   'claude-fable-5.2': 'anthropic', 'claude-opus-5-5': 'anthropic', 'openai/gpt-oss-20b': 'groq',
 };
 
-const PROVIDER_LABELS = { google: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)' };
+const PROVIDER_LABELS = { google: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic', groq: 'Groq' };
 
 function escapeModelText(text) {
   const div = document.createElement('div');
@@ -6317,10 +6317,13 @@ function startBackendSyncPolling(syncCode) {
   }, 2000);
 }
 
-async function triggerBrowserSync() {
+// loginHint (optional): an email the user typed, so Google opens with that account already picked.
+async function triggerBrowserSync(loginHint) {
   try {
     const syncCode = 'sync_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-    const syncUrl = `https://www.roundmateai.com/sync?port=48999&code=${syncCode}`;
+    const hint = typeof loginHint === 'string' && loginHint.includes('@') ? loginHint.trim() : '';
+    const syncUrl = `https://www.roundmateai.com/sync?port=48999&code=${syncCode}` +
+      (hint ? `&login_hint=${encodeURIComponent(hint)}` : '');
     startBackendSyncPolling(syncCode);
 
     if (window.electronAPI && window.electronAPI.openExternalUrl) {
@@ -6397,17 +6400,20 @@ if (window.electronAPI && window.electronAPI.onForceLogout) {
 }
 
 if (manualSyncBtn) {
-  manualSyncBtn.addEventListener('click', triggerBrowserSync);
+  manualSyncBtn.addEventListener('click', () => triggerBrowserSync());
 }
 
 const directEmailInput = document.getElementById('direct-email-input');
 const directEmailBtn = document.getElementById('direct-email-btn');
 const syncStatusMsg = document.getElementById('sync-status-msg');
 
-async function handleDirectEmailLogin() {
+// "Link With Email" signs in with Google for the typed email: the app only unlocks with a session token
+// the backend issued after Google confirmed the account (it arrives through the same relay as
+// "Sign In with Browser"). An email alone never unlocks the app.
+function handleDirectEmailLogin() {
   if (!directEmailInput) return;
   const email = (directEmailInput.value || '').trim();
-  if (!email || !email.includes('@')) {
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     if (syncStatusMsg) {
       syncStatusMsg.style.color = '#ef4444';
       syncStatusMsg.textContent = 'Please enter a valid email address.';
@@ -6417,59 +6423,9 @@ async function handleDirectEmailLogin() {
 
   if (syncStatusMsg) {
     syncStatusMsg.style.color = 'var(--text-muted)';
-    syncStatusMsg.textContent = 'Verifying account...';
+    syncStatusMsg.textContent = 'Continue with Google in your browser to unlock the app.';
   }
-  if (directEmailBtn) directEmailBtn.disabled = true;
-
-  try {
-    const base = (window.electronAPI && window.electronAPI.getBackendUrl && (await window.electronAPI.getBackendUrl())) || 'https://round-mate-ai.onrender.com';
-    const loginToken = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-    const res = await fetch(`${base}/api/v1/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        firebase_uid: email,
-        email: email,
-        name: email.split('@')[0],
-        is_mock: true,
-        login_token: loginToken,
-        device_type: 'Desktop',
-        force: true
-      })
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      if (syncStatusMsg) {
-        syncStatusMsg.style.color = '#10b981';
-        syncStatusMsg.textContent = 'Account verified! Unlocking...';
-      }
-      applySyncedCredentials({
-        email: data.email || email,
-        token: data.login_token || loginToken,
-        user_id: data.id || email,
-        name: data.name || email.split('@')[0],
-        is_pro: true,
-        tokens_balance: 999
-      });
-    } else {
-      applySyncedCredentials({
-        email: email,
-        token: loginToken,
-        user_id: email,
-        is_pro: true
-      });
-    }
-  } catch (e) {
-    applySyncedCredentials({
-      email: email,
-      token: 'offline_' + Date.now(),
-      user_id: email,
-      is_pro: true
-    });
-  } finally {
-    if (directEmailBtn) directEmailBtn.disabled = false;
-  }
+  triggerBrowserSync(email);
 }
 
 if (directEmailBtn) {

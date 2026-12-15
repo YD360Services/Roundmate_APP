@@ -23,7 +23,6 @@ def _keys(monkeypatch):
     for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY"):
         monkeypatch.setattr(ai_service.settings, k, "test-not-real")
     monkeypatch.setattr(ai_service.settings, "GEMINI_API_KEY", "")
-    monkeypatch.setattr(ai_service.settings, "XAI_API_KEY", "")
 
 
 def test_provider_with_open_circuit_moves_to_back_of_chain(monkeypatch):

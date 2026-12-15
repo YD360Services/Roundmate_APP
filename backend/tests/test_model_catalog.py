@@ -48,7 +48,7 @@ async def _make_client():
 
 def _run(fn, monkeypatch, listed=("claude-sonnet-5-5", "claude-opus-5-5")):
     async def fake_models(provider):
-        return None if provider == "xai" else list(listed)
+        return None if provider == "groq" else list(listed)
     resyncs = []
 
     async def fake_resync(db):
@@ -107,11 +107,11 @@ def test_create_checks_the_provider_list(monkeypatch):
         assert r.status_code == 422 and "Not saved" in r.json()["detail"]
         # Provider can't be asked: can't be verified, so it's refused too.
         r = await c.post("/api/admins/models", headers=_auth(), json={
-            "alias": "grok", "provider": "xai", "real_model_id": "grok-3", "display_name": "Grok"})
+            "alias": "llama-x", "provider": "groq", "real_model_id": "llama-x", "display_name": "Llama X"})
         assert r.status_code == 503 and "Not saved" in r.json()["detail"]
         names = [m["alias"] for m in (await c.get("/api/admins/models", headers=_auth())).json()["models"]]
         assert {"claude-opus", "old-model"} <= set(names)
-        assert "typo" not in names and "grok" not in names and resyncs == [1]
+        assert "typo" not in names and "llama-x" not in names and resyncs == [1]
     _run(t, monkeypatch)
 
 
@@ -156,12 +156,14 @@ def test_update_and_delete(monkeypatch):
 def test_providers_and_provider_models(monkeypatch):
     async def t(c, _):
         r = await c.get("/api/admins/models/providers", headers=_auth())
-        assert [p["id"] for p in r.json()["providers"]] == ["google", "openai", "anthropic", "groq", "xai"]
+        assert [p["id"] for p in r.json()["providers"]] == ["google", "openai", "anthropic", "groq"]
         r = await c.get("/api/admins/models/provider-models?provider=anthropic", headers=_auth())
         assert r.json() == {"provider": "anthropic", "available": True,
                             "models": ["claude-sonnet-5-5", "claude-opus-5-5"]}
-        r = await c.get("/api/admins/models/provider-models?provider=xai", headers=_auth())
+        r = await c.get("/api/admins/models/provider-models?provider=groq", headers=_auth())
         assert r.json()["available"] is False
+        # xAI (Grok) was removed: it is no longer a provider.
+        assert (await c.get("/api/admins/models/provider-models?provider=xai", headers=_auth())).status_code == 422
         assert (await c.get("/api/admins/models/provider-models?provider=x", headers=_auth())).status_code == 422
     _run(t, monkeypatch)
 

@@ -294,7 +294,7 @@ def test_stream_never_splices_a_second_model_after_visible_output(monkeypatch):
 
 
 def test_stream_with_no_provider_raises_instead_of_canned_text(monkeypatch):
-    for getter in ("get_groq_client", "get_openai_client", "get_gemini_client", "get_anthropic_client", "get_xai_client"):
+    for getter in ("get_groq_client", "get_openai_client", "get_gemini_client", "get_anthropic_client"):
         monkeypatch.setattr(ai_service, getter, lambda: None)
 
     async def collect():

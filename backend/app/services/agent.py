@@ -1,7 +1,7 @@
 """Small tool-calling agent loop on each provider's own SDK (no framework).
 
 The model may call read-only tools a few times, then writes its final reply. One loop per wire format:
-OpenAI chat completions (OpenAI, Groq, xAI), Anthropic Messages, and Google Gemini.
+OpenAI chat completions (OpenAI, Groq), Anthropic Messages, and Google Gemini.
 
 Rules:
 - Model choice is rules-based (failover_model_chain, health-aware); no LLM picks the LLM.
@@ -130,8 +130,8 @@ async def _run_on_model(provider: str, model: str, system: str, prompt: str, too
     from app.services import ai_service as ai
     by_name = {t.name: t for t in tools}
     called: List[str] = []
-    if provider in ("openai", "groq", "xai"):
-        client = {"openai": ai.get_openai_client, "groq": ai.get_groq_client, "xai": ai.get_xai_client}[provider]()
+    if provider in ("openai", "groq"):
+        client = {"openai": ai.get_openai_client, "groq": ai.get_groq_client}[provider]()
         history: List[Any] = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         def step(final: bool):
             return _openai_step(client, model, history, tools, final)

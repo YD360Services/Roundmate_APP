@@ -118,7 +118,6 @@ async def health_check():
         "openai_configured": bool(settings.OPENAI_API_KEY and settings.OPENAI_API_KEY.strip()),
         "groq_configured": bool(settings.GROQ_API_KEY and settings.GROQ_API_KEY.strip()),
         "anthropic_configured": bool(settings.ANTHROPIC_API_KEY and settings.ANTHROPIC_API_KEY.strip()),
-        "xai_configured": bool(settings.XAI_API_KEY and settings.XAI_API_KEY.strip()),
         "default_model": settings.GEMINI_MODEL
     }
 

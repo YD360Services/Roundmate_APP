@@ -90,7 +90,6 @@ genai_client = None
 groq_client = None
 openai_client = None
 anthropic_client = None
-xai_client = None
 _gemini_disabled = False
 
 def is_gemini_disabled() -> bool:
@@ -181,21 +180,6 @@ def get_openai_client():
             logger.error(f"Error initializing OpenAI client: {e}")
     return openai_client
 
-def get_xai_client():
-    global xai_client
-    api_key = settings.XAI_API_KEY  # Settings also maps GROK_API_KEY
-    if xai_client is None and api_key:
-        try:
-            xai_client = openai.AsyncOpenAI(
-                api_key=api_key,
-                base_url="https://api.x.ai/v1",
-                **_client_limits(),
-            )
-            logger.info("xAI (Grok) API Client initialized successfully.")
-        except Exception as e:
-            logger.error(f"Error initializing xAI client: {e}")
-    return xai_client
-
 def get_anthropic_client():
     global anthropic_client
     if anthropic_client is None and settings.ANTHROPIC_API_KEY:
@@ -259,7 +243,6 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
         # Qwen or other id can never send it to Gemini (that was the old "claude-3.5-sonnet" -> Gemini bug).
         is_anthropic = any(x in ml for x in ("claude", "fable", "opus", "sonnet", "haiku"))
         is_groq = "qwen" in ml or "gpt-oss" in ml or "oss-20b" in ml or "oss" in ml
-        is_xai = "grok" in ml
         is_gemini = any(x in ml for x in ("gemini", "carbon", "argon", "flash", "lite-tts"))
 
         # ── 1. Anthropic Claude ──
@@ -274,13 +257,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
                 return "qwen/qwen3.8-27b"
             return "openai/gpt-oss-120b"
 
-        # ── 3. xAI Grok ── (before OpenAI: "grok-3-mini" contains "mini")
-        if is_xai:
-            if "mini" in ml:
-                return "grok-3-mini"
-            return "grok-3"
-
-        # ── 4. Google Gemini ── (before OpenAI: "gemini" contains "mini")
+        # ── 3. Google Gemini ── (before OpenAI: "gemini" contains "mini")
         if is_gemini:
             if "carbon" in ml or "argon" in ml:
                 return "gemini-3.8-flash"
@@ -288,7 +265,7 @@ def resolve_model_by_task(model: Optional[str] = None, system_prompt: str = "") 
                 return "gemini-3.5-flash-lite"
             return "gemini-3.8-flash"
 
-        # ── 5. OpenAI 6-series ──
+        # ── 4. OpenAI 6-series ──
         if any(x in ml for x in ["astra", "terra"]):
             return "gpt-6.1-terra"
         if any(x in ml for x in ["sol", "luna"]):
@@ -357,8 +334,6 @@ def candidate_pool(requested: Optional[str], system_prompt: str = "", task: Opti
         candidates.append(settings.OPENAI_MODEL or "gpt-6-luna")
     if settings.ANTHROPIC_API_KEY:
         candidates.append("claude-haiku-5-5")
-    if getattr(settings, "XAI_API_KEY", ""):
-        candidates.append("grok-3")
     auto_live = not requested and (task or "") in ("live_answer", "live_provisional")
     if auto_live:
         # Auto mode, live answers: the strong models are candidates too, so quality can win (the router scores
@@ -427,7 +402,7 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
 
         def _vision(m: str) -> bool:
             # The registry's vision flags are unset today, so fall back to the provider family: Groq's open models
-            # (gpt-oss, llama, qwen) are text-only; Gemini, GPT-4o/5+, Claude and Grok read images.
+            # (gpt-oss, llama, qwen) are text-only; Gemini, GPT-4o/5+ and Claude read images.
             meta = model_registry.get_model(m)
             if meta and meta.supports_vision:
                 return True
@@ -454,7 +429,7 @@ def failover_model_chain(requested: Optional[str], system_prompt: str = "", task
 
 def _provider_configured(provider: str) -> bool:
     keys = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY", "xai": "XAI_API_KEY"}
+            "anthropic": "ANTHROPIC_API_KEY"}
     if provider == "google" and is_gemini_disabled():
         return False
     return bool(getattr(settings, keys.get(provider, ""), "") or "")
@@ -472,8 +447,6 @@ def provider_of(model: str) -> str:
         return "groq"
     if "claude" in ml or "fable" in ml or "opus" in ml:
         return "anthropic"
-    if "grok" in ml:
-        return "xai"
     if "gpt" in ml or "o3" in ml or "terra" in ml or "sol" in ml or "luna" in ml:
         return "openai"
     return "google"
@@ -743,11 +716,11 @@ def _log_route_decision(chain: List[str], requested: Optional[str], system_promp
 @dataclass
 class _Attempt:
     """One (provider, model) try on the answer path (LLD #41). Plans are built by _attempt_plan."""
-    provider: str                      # adapter name: google | openai | anthropic | groq | xai
+    provider: str                      # adapter name: google | openai | anthropic | groq
     model: str
     temperature: Optional[float]       # None = not sent
     response_json: bool = False
-    stream: bool = True                # streaming path: False = one complete response, yielded once (xAI)
+    stream: bool = True                # streaming path: False = one complete response, yielded once
     primary: bool = False
     after_primary_error: bool = False  # only tried if the primary attempt was made and raised
 
@@ -767,8 +740,6 @@ def _openai_backup() -> str:
 def _openai_fallback_for(model_lower: str, provider: str) -> str:
     if provider == "anthropic":
         return "gpt-4o" if ("sonnet" in model_lower or "fable" in model_lower) else _openai_backup()
-    if provider == "xai":
-        return "gpt-4o" if "mini" not in model_lower else _openai_backup()
     return _openai_backup()
 
 
@@ -792,13 +763,6 @@ def _attempt_plan(model: str, response_json: bool, temperature: float, streaming
             _Attempt("anthropic", model, None, False, primary=True),
             _Attempt("openai", _openai_fallback_for(ml, "anthropic"), t, response_json and not streaming),
         ], "Anthropic API not available and failover exhausted.")
-
-    if provider == "xai":
-        # xAI is called without streaming on both paths; its result is yielded as one chunk.
-        return _AttemptPlan([
-            _Attempt("xai", model, 0.3, response_json, stream=False, primary=True),
-            _Attempt("openai", _openai_fallback_for(ml, "xai"), t, response_json, stream=False),
-        ], "xAI (Grok) API not available and failover exhausted.")
 
     if provider == "openai":
         primary_t = None if ml.startswith("o") else t

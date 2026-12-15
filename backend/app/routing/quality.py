@@ -24,7 +24,6 @@ QUALITY_PRIOR: Dict[str, float] = {
     "gpt-6-luna": 0.82,
     "claude-haiku-5-5": 0.80,
     "openai/gpt-oss-120b": 0.78,
-    "grok-3": 0.76,
     "gemini-3.5-flash-lite": 0.72,
 }
 

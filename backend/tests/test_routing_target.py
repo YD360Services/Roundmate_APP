@@ -346,7 +346,6 @@ def test_registry_live_eligible_limits_auto_live_candidates(monkeypatch):
     monkeypatch.setattr(settings, "SMART_ROUTING_ENABLED", False)
     for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setattr(settings, key, "test-key")
-    monkeypatch.setattr(settings, "XAI_API_KEY", "")
     monkeypatch.setattr(ai_service, "is_gemini_disabled", lambda: False)
     monkeypatch.setattr(reg_mod.model_registry, "_live_eligible", {"claude-sonnet-5-5", "gpt-6.1-terra"})
     chain = ai_service.failover_model_chain("auto", "candidate interview", task="live_answer")
@@ -501,7 +500,7 @@ def test_fixed_temperature_models_get_no_temperature():
     for m in ("gpt-6.1-terra", "gpt-6-luna", "gpt-5", "o3-mini", "o1"):
         assert not accepts_temperature(m), m
         assert "temperature" not in OpenAICompatibleAdapter._kwargs(LLMRequest(prompt="q", model_id=m), stream=True)
-    for m in ("gpt-4o", "gpt-4o-mini", "openai/gpt-oss-120b", "grok-3", "llama-3.3-70b"):
+    for m in ("gpt-4o", "gpt-4o-mini", "openai/gpt-oss-120b", "llama-3.3-70b"):
         assert accepts_temperature(m), m
         assert OpenAICompatibleAdapter._kwargs(LLMRequest(prompt="q", model_id=m), stream=True)["temperature"] == 0.3
 
@@ -510,13 +509,13 @@ def test_eval_default_models_cover_the_whole_auto_pool(monkeypatch):
     from app.core.config import settings
     from app.services import ai_service
     from app.routing.evals import default_models
-    for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY"):
+    for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setattr(settings, k, "x", raising=False)
     monkeypatch.setattr(ai_service, "is_gemini_disabled", lambda: False)
     models = default_models()
     chain = ai_service.failover_model_chain(None, "candidate interview", task="live_answer")
     assert set(chain) <= set(models)
-    assert {"claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6-luna", "claude-haiku-5-5", "grok-3",
+    assert {"claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6-luna", "claude-haiku-5-5",
             "openai/gpt-oss-120b", "gemini-3.8-flash"} <= set(models)
     assert len(models) == len(set(models)) == 8          # the routed chain is only primary + backups
 

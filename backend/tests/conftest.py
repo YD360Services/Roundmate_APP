@@ -7,7 +7,7 @@ services, makes local runs behave like CI. Tests that need a provider mock it ex
 from app.core.config import settings
 
 for _name in (
-    "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY",
+    "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY",
     "DEEPGRAM_API_KEY", "SPEECHMATICS_API_KEY", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET",
 ):
     if hasattr(settings, _name):

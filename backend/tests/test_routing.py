@@ -49,12 +49,19 @@ def fill(st, model, ttft_ms, n=MIN_SAMPLES, errors=0):
     ("claude-3.5-sonnet", "claude-sonnet-5-5"),     # was sent to Gemini by the bare "3.5" check
     ("claude-3.5-haiku", "claude-haiku-5-5"),
     ("qwen/qwen3.8-27b", "qwen/qwen3.8-27b"),       # was sent to Gemini by the bare "3.8" check
-    ("grok-3-mini", "grok-3-mini"),
     ("gemini", "gemini-3.8-flash"),
     ("gpt-4o-mini", "gpt-4o-mini"),
 ])
 def test_alias_mapping(alias, expected):
     assert ai_service.resolve_model_by_task(alias, "interview") == expected
+
+
+def test_grok_is_not_a_provider_any_more():
+    # xAI (Grok) was removed: an old saved "grok" pick must never be routed to xAI.
+    for alias in ("grok-3", "grok-3-mini"):
+        assert not ai_service.resolve_model_by_task(alias, "interview").startswith("grok")
+        assert ai_service.provider_of(alias) != "xai"
+    assert not hasattr(ai_service, "get_xai_client")
 
 
 # ── Router rules ─────────────────────────────────────────────────────────────────────────────────

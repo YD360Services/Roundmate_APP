@@ -155,7 +155,7 @@ class TestTable4ProductionReadiness(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(caps["streaming"])
 
         reg = ModelRegistry()
-        # Low complexity + cost ceiling picks budget flash/grok rather than expensive reasoning model
+        # Low complexity + cost ceiling picks a budget flash model rather than expensive reasoning model
         cheap = reg.select_model(complexity="low", max_cost_per_m_out=0.5)
         self.assertLessEqual(cheap.cost_per_m_out, 0.5)
 

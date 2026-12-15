@@ -49,13 +49,13 @@ def _openai_client(record, text="ok", fail=None):
 
 
 def _no_clients(monkeypatch):
-    for getter in ("get_groq_client", "get_openai_client", "get_gemini_client", "get_anthropic_client", "get_xai_client"):
+    for getter in ("get_groq_client", "get_openai_client", "get_gemini_client", "get_anthropic_client"):
         monkeypatch.setattr(ai, getter, lambda: None)
 
 
 def test_every_provider_has_an_adapter():
     for name, cls in (("google", GeminiAdapter), ("openai", OpenAICompatibleAdapter), ("anthropic", AnthropicAdapter),
-                      ("groq", OpenAICompatibleAdapter), ("xai", OpenAICompatibleAdapter)):
+                      ("groq", OpenAICompatibleAdapter)):
         adapter = get_llm_adapter(name)
         assert isinstance(adapter, BaseLLMAdapter) and isinstance(adapter, cls)
         assert adapter.capabilities()["streaming"] is True

@@ -35,7 +35,6 @@ PROVIDERS: Dict[str, str] = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "groq": "Groq",
-    "xai": "xAI (Grok)",
 }
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,99}$")
 _REAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
@@ -113,9 +112,8 @@ async def _fetch_provider_models(provider: str) -> List[str]:
     """The provider's own model ids, with the backend's key. Raises when the provider can't be asked."""
     from app.services import ai_service
     ids: List[str] = []
-    if provider in ("openai", "groq", "xai"):
-        client = {"openai": ai_service.get_openai_client, "groq": ai_service.get_groq_client,
-                  "xai": ai_service.get_xai_client}[provider]()
+    if provider in ("openai", "groq"):
+        client = {"openai": ai_service.get_openai_client, "groq": ai_service.get_groq_client}[provider]()
         if client is None:
             raise RuntimeError("no client")
         async for m in client.models.list():

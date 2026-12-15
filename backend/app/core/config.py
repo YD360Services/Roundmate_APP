@@ -176,8 +176,6 @@ class Settings(BaseSettings):
     OPENAI_MODEL: str = "gpt-6-luna"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     ANTHROPIC_MODEL: str = "claude-haiku-5-5"
-    XAI_API_KEY: str = ""
-    XAI_MODEL: str = "grok-3"
     
     # Admin & Security
     # Comma-separated admin emails. Set on Render (no personal emails in source). The admin_emails
@@ -263,8 +261,6 @@ class Settings(BaseSettings):
             self.OPENAI_API_KEY = env.get("OPENAI_API_KEY") or env.get("OPEN_API_KEY") or env.get("OPENAI_KEY") or ""
         if not self.GROQ_API_KEY:
             self.GROQ_API_KEY = env.get("GROQ_API_KEY") or env.get("groq") or env.get("GROQ_KEY") or ""
-        if not getattr(self, "XAI_API_KEY", ""):
-            self.XAI_API_KEY = env.get("XAI_API_KEY") or env.get("GROK_API_KEY") or ""
         if not self.ANTHROPIC_API_KEY:
             self.ANTHROPIC_API_KEY = env.get("ANTHROPIC_API_KEY") or env.get("CLAUDE_API_KEY") or ""
         if not self.SPEECHMATICS_API_KEY:

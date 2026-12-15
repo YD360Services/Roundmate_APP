@@ -16,7 +16,7 @@ os.environ["ENVIRONMENT"] = "local"
 
 from app.core.config import settings  # noqa: E402
 
-for key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "DEEPGRAM_API_KEY"):
+for key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY", "DEEPGRAM_API_KEY"):
     setattr(settings, key, "")
 
 from fastapi.testclient import TestClient  # noqa: E402

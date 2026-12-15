@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger("roundmate.model_registry")
 
-_KNOWN_PROVIDERS = {"openai", "google", "anthropic", "groq", "xai"}
+_KNOWN_PROVIDERS = {"openai", "google", "anthropic", "groq"}
 
 COOLDOWNS_KEY = "rm:routing:cooldowns:v1"   # shared across instances (B.7): {"p:<provider>"|"m:<provider>:<model>": until}
 PROBE_TIMEOUT_S = 60.0                      # a half-open probe that never reports back frees the slot after this
