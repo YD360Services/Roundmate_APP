@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.core.deps import get_current_user
 from app.core.rate_limiter import rate_limit
 from app.db.models import User
+from app.services.product_guide import ProductGuide, load_product_guide
 from app.services.support_assistant import (
     MAX_HISTORY_TURNS,
     MAX_MESSAGE_CHARS,
@@ -52,3 +53,13 @@ async def support_chat(
         history=payload.history,
     )
     return SupportChatResponse(reply=reply, blocked=blocked)
+
+
+@router.get(
+    "/guide",
+    response_model=ProductGuide,
+    dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60, key_prefix="support_guide_min"))],
+)
+async def support_guide() -> ProductGuide:
+    """User-facing product guide (single source shared with Support AI), split into sections."""
+    return load_product_guide()

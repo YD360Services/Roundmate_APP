@@ -10,6 +10,8 @@ from app.core.deps import get_current_user
 from app.core.errors import APIException, api_exception_handler
 from app.core.rate_limiter import rate_limiter
 from app.db.models import User
+from app.services.product_guide import load_product_guide, parse_guide
+from app.services.support_assistant import SUPPORT_SYSTEM_PROMPT
 
 
 def _build_test_app() -> FastAPI:
@@ -115,3 +117,58 @@ def test_support_chat_validates_payload_limits(fake_user):
         },
     )
     assert too_much_history.status_code == 422
+
+
+# --- Product guide: single source of truth for Support AI + web app help ---------
+
+
+# Every sidebar tab in the web app must be documented, or Support AI will say it doesn't know it.
+SIDEBAR_TABS = [
+    "Dashboard", "Mock Interview", "Recent Sessions", "Resumes", "Knowledge",
+    "Billing", "Suggestions", "Download App", "Support Desk", "Help",
+]
+
+
+def test_product_guide_covers_every_sidebar_tab():
+    titles = [s.title for s in load_product_guide().sections]
+    for tab in SIDEBAR_TABS:
+        assert any(tab.lower() in t.lower() for t in titles), f"product_guide.md has no section for '{tab}'"
+
+
+def test_product_guide_sections_are_clean():
+    guide = load_product_guide()
+    assert guide.title == "RoundMate AI — Official Product & Support Documentation"
+    ids = [s.id for s in guide.sections]
+    assert len(ids) == len(set(ids))
+    for s in guide.sections:
+        assert s.body, f"empty section {s.title}"
+        assert "<!--" not in s.body
+        assert s.keywords, f"section {s.title} has no keywords line"
+
+
+def test_support_prompt_is_built_from_guide():
+    assert "Suggestions (Feedback & Feature Requests)" in SUPPORT_SYSTEM_PROMPT
+    assert "Submit Feedback" in SUPPORT_SYSTEM_PROMPT
+    assert "keywords:" not in SUPPORT_SYSTEM_PROMPT
+    assert "SINGLE SOURCE OF TRUTH" not in SUPPORT_SYSTEM_PROMPT
+
+
+def test_parse_guide_handles_keywords_and_preamble():
+    guide = parse_guide(
+        "# Title\n\n<!--\npreamble\n-->\n\n## First Tab\n<!-- keywords: a, B -->\nBody one.\n\n## Second\nBody two.\n"
+    )
+    assert guide.title == "Title"
+    assert [(s.id, s.keywords, s.body) for s in guide.sections] == [
+        ("first-tab", ["a", "b"], "Body one."),
+        ("second", [], "Body two."),
+    ]
+
+
+def test_support_guide_endpoint(fake_user):
+    test_app = _build_test_app()
+    assert TestClient(test_app).get("/api/v1/support/guide").status_code == 401
+    test_app.dependency_overrides[get_current_user] = lambda: fake_user
+    resp = TestClient(test_app).get("/api/v1/support/guide")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert any(s["id"] == "suggestions-feedback-feature-requests" for s in body["sections"])
