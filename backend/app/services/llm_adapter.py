@@ -276,6 +276,8 @@ class GeminiAdapter(_ProviderAdapter):
     def _config(req: LLMRequest, thinking: str = "budget0"):
         from google.genai import types
         config = types.GenerateContentConfig(system_instruction=req.system_prompt, temperature=req.temperature)
+        if req.max_tokens:
+            config.max_output_tokens = req.max_tokens
         if thinking == "budget0":
             config.thinking_config = types.ThinkingConfig(thinking_budget=0)
         elif thinking == "minimal":

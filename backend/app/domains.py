@@ -65,6 +65,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.services.entitlements": "users",
     "app.services.plan_limits": "users",
     "app.services.support_assistant": "users",
+    "app.services.product_guide": "users",
     # interviews: session aggregate, state machine, retention and deletion
     "app.api.privacy": "interviews",
     "app.api.sessions": "interviews",
