@@ -792,11 +792,12 @@ def _attempt_plan(model: str, response_json: bool, temperature: float, streaming
     ], "Gemini Client not configured (no key).", reraise_primary=True)
 
 
-def _request(prompt: str, system_prompt: str, att: _Attempt):
+def _request(prompt: str, system_prompt: str, att: _Attempt, max_tokens: Optional[int] = None):
     from app.services.llm_adapter import LLMRequest
     return LLMRequest(
         prompt=prompt, system_prompt=system_prompt, model_id=att.model,
         temperature=att.temperature, response_json=att.response_json, timeout_s=None,
+        max_tokens=max_tokens,
     )
 
 
@@ -849,8 +850,9 @@ def _note_attempt_failure(att: _Attempt, exc: BaseException) -> None:
                                   retry_after=retry_after, quota_exhausted=quota)
 
 
-async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3) -> str:
-    """One complete answer through the provider adapters (LLD #41), trying the plan's attempts in order."""
+async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None, response_json: bool = False, throw_on_error: bool = False, temperature: float = 0.3, max_tokens: Optional[int] = None) -> str:
+    """One complete answer through the provider adapters (LLD #41), trying the plan's attempts in order.
+    max_tokens caps the output (None = provider default)."""
     model = resolve_model_by_task(model, system_prompt)
     if not model:
         if throw_on_error:
@@ -875,7 +877,7 @@ async def call_llm(prompt: str, system_prompt: str, model: Optional[str] = None,
             log_file = log_prompt(provider=att.provider, model=att.model, system_prompt=system_prompt, user_prompt=prompt,
                                   response_json=response_json, temperature=att.temperature or 0.0, stream=False)
         try:
-            resp = await adapter.generate(_request(prompt, system_prompt, att))
+            resp = await adapter.generate(_request(prompt, system_prompt, att, max_tokens))
         except Exception as exc:
             if att.primary:
                 primary_error = exc
