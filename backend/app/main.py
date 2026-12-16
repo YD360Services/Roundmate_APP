@@ -30,6 +30,7 @@ from app.api.billing import router as billing_router
 from app.api.intelligence import router as intelligence_router
 from app.api.support import router as support_router
 from app.api.model_catalog import router as model_catalog_router
+from app.api.companies import router as companies_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -247,6 +248,7 @@ def create_app() -> FastAPI:
         (intelligence_router, "Interview Intelligence"),
         (support_router, "Support AI"),
         (model_catalog_router, "Model Catalog"),
+        (companies_router, "Companies"),
     ]
     # /api/v1 is the documented contract (one copy in the OpenAPI schema, which shared client types are
     # generated from). The legacy /api alias stays mounted for the current web/desktop clients, hidden

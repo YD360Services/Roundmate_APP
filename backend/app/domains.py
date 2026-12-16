@@ -68,6 +68,8 @@ MODULE_OWNERS: Dict[str, str] = {
     # interviews: session aggregate, state machine, retention and deletion
     "app.api.privacy": "interviews",
     "app.api.sessions": "interviews",
+    "app.api.companies": "interviews",            # target-company suggestions for session setup
+    "app.services.company_directory": "interviews",
     "app.schemas.session": "interviews",
     "app.services.scoped_deletion": "interviews",
     "app.services.session_lifecycle": "interviews",

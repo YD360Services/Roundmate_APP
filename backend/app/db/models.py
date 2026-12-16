@@ -719,3 +719,38 @@ class MockInterviewState(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, index=True)
+
+
+class Company(Base):
+    """One company the apps suggest when a user types a target company (our own directory, loaded by
+    scripts/import_companies.py). popularity ranks suggestions (higher = better known); logo_url is the
+    source's logo when it has one (the apps fall back to a favicon from the domain)."""
+    __tablename__ = "companies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    domain: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    logo_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    popularity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("source", "source_id", name="uq_companies_source_id"),)
+
+
+class CompanySearchKey(Base):
+    """Normalized prefixes a company can be found by: its full name, the name with spaces removed, each later
+    word onward ("consultancy services" for Tata Consultancy Services), aliases and the domain's first label.
+    kind: name | alias | word."""
+    __tablename__ = "company_search_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(Integer, ForeignKey("companies.id", ondelete="CASCADE"),
+                                            nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(200), nullable=False)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    __table_args__ = (
+        Index("ix_company_search_keys_key", "key", postgresql_ops={"key": "varchar_pattern_ops"}),
+    )

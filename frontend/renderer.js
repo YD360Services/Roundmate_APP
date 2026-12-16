@@ -2438,6 +2438,7 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
   if (!inputEl || !dropdownEl) return;
 
   let debounceTimer = null;
+  let inflight = null;
   let activeIndex = -1;
   let currentSuggestions = [];
 
@@ -2468,10 +2469,17 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
     items.slice(0, 7).forEach((item, idx) => {
       const row = document.createElement('div');
       row.className = 'autocomplete-item interactive';
-      row.innerHTML = `
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${item.name}</span>
-        ${item.domain ? `<span class="autocomplete-item-domain">${item.domain}</span>` : ''}
-      `;
+      // Names come from the company directory: set as text, never as HTML.
+      const nameEl = document.createElement('span');
+      nameEl.style.cssText = 'overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;';
+      nameEl.textContent = item.name;
+      row.appendChild(nameEl);
+      if (item.domain) {
+        const domainEl = document.createElement('span');
+        domainEl.className = 'autocomplete-item-domain';
+        domainEl.textContent = item.domain;
+        row.appendChild(domainEl);
+      }
       row.addEventListener('mousedown', (e) => {
         e.preventDefault();
         selectItem(item);
@@ -2500,34 +2508,32 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
       closeDropdown();
     }
 
-    // 2. Fetch worldwide companies asynchronously from global Clearbit API
+    // 2. Our backend's company directory (GET /api/v1/companies/search); a newer keystroke cancels this one
+    if (!backendUrl) return;
+    if (inflight) inflight.abort();
+    const ctrl = new AbortController();
+    inflight = ctrl;
     try {
-      const res = await fetch(`https://autocomplete.clearbit.com/v1/companies/suggest?query=${encodeURIComponent(query.trim())}`);
-      if (res.ok) {
-        const apiResults = await res.json();
-        if (Array.isArray(apiResults) && apiResults.length > 0) {
-          const merged = [...localMatches];
-          const seen = new Set(localMatches.map(m => m.name.toLowerCase()));
-          apiResults.forEach(r => {
-            if (r && r.name && !seen.has(r.name.toLowerCase())) {
-              seen.add(r.name.toLowerCase());
-              merged.push({ name: r.name, domain: r.domain || '' });
-            }
-          });
-          if (document.activeElement === inputEl && inputEl.value.trim().toLowerCase() === q) {
-            renderSuggestions(merged);
-          }
-        } else if (localMatches.length === 0) {
-          // If no global results match and no local matches, close dropdown immediately
-          closeDropdown();
-        }
-      } else if (localMatches.length === 0) {
-        closeDropdown();
+      const res = await fetch(`${backendUrl}/api/v1/companies/search?q=${encodeURIComponent(query.trim())}&limit=8`, { signal: ctrl.signal });
+      if (!res.ok) return;
+      const data = await res.json();
+      const remote = (Array.isArray(data && data.companies) ? data.companies : [])
+        .filter(r => r && typeof r.name === 'string' && r.name.trim())
+        .map(r => ({ name: r.name, domain: r.domain || '' }));
+      if (remote.length === 0) return;
+      const merged = [];
+      const seen = new Set();
+      [...remote, ...localMatches].forEach(r => {
+        const key = r.name.toLowerCase();
+        if (!seen.has(key)) { seen.add(key); merged.push(r); }
+      });
+      if (document.activeElement === inputEl && inputEl.value.trim().toLowerCase() === q) {
+        renderSuggestions(merged);
       }
     } catch (err) {
-      if (localMatches.length === 0) {
-        closeDropdown();
-      }
+      // offline / aborted: the built-in matches stay
+    } finally {
+      if (inflight === ctrl) inflight = null;
     }
   }
 
