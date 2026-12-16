@@ -3,7 +3,8 @@
     cd backend
     python -m scripts.import_companies path/to/companies.csv[.gz]
 
-Uses DATABASE_URL like the app. Re-runnable: rows are upserted on (source, source_id), so running it again with a
+Uses DATABASE_URL like the app. Afterwards it regroups Interview Intelligence by the updated names and
+aliases ("TCS" contributions join Tata Consultancy Services). Re-runnable: rows are upserted on (source, source_id), so running it again with a
 newer file refreshes names, domains, logos and popularity. Prints counts only.
 
 CSV columns (header required): source, source_id, name, domain, logo_url, popularity, aliases
@@ -58,6 +59,9 @@ async def run(path: str) -> int:
                 print(f"imported {total}", flush=True)
         if batch:
             total += await upsert_companies(db, batch)
+        # New names and aliases may join Interview Intelligence contributions to their company ("TCS" -> TCS).
+        from app.services.interview_intelligence import regroup_companies
+        print(f"interview intelligence: {await regroup_companies(db)}")
     print(f"done: {total} companies")
     return total
 

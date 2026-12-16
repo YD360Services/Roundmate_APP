@@ -122,22 +122,40 @@ def _context(row: MockInterviewState) -> str:
             f"Job Description: {(row.jd or '')[:4000]}\n")
 
 
+# Shared by every mock prompt (state machine and the per-request endpoints): questions are about the target company,
+# not a generic textbook interview. The model may use only what it confidently knows about the company; with an
+# unknown or placeholder company it falls back to the role and job description and invents nothing.
+COMPANY_FOCUS = (
+    "Make this interview specific to the target company, not a generic textbook interview. Interview the way this "
+    "company is known to interview: use what is publicly well known about it, such as its products and services, "
+    "customers and business, scale and engineering challenges, tech stack, its stated values or leadership "
+    "principles, and how it usually interviews for this role. Frame the question in that context (for example a "
+    "scenario on one of its products, or a behavioral question tied to one of its values) and connect it to the "
+    "role and job description. Avoid definition-style or 'what is X' questions. Use only facts you are confident are "
+    "true about the company. If you are unsure, or the company is a placeholder such as 'Target Company', ground the "
+    "question in the role and job description instead, and never invent company facts. Never claim the company "
+    "actually asks this exact question.")
+
 _QUESTION_SYSTEM = (
-    "You are an expert interviewer running a live mock interview. Ask ONE question about the given topic, tailored "
-    "to the company, role and job description, building on the conversation so far. "
-    "Return JSON with exactly one field: {\"question\": \"...\"}")
+    "You are an interviewer at the target company running a live mock interview. Ask ONE question for the given "
+    "topic (treat the topic as the theme of this round), building on the conversation so far. " + COMPANY_FOCUS +
+    " Return JSON with exactly one field: {\"question\": \"...\"}")
 _PROBE_SYSTEM = (
-    "You are an expert interviewer running a live mock interview. The candidate's last answer was weak. Ask ONE "
-    "follow-up question on the same topic that gives them a fair chance to show depth (ask for specifics, a "
-    "concrete example, or the trade-off they skipped). Return JSON with exactly one field: {\"question\": \"...\"}")
+    "You are an interviewer at the target company running a live mock interview. The candidate's last answer was "
+    "weak. Ask ONE follow-up question on the same topic that gives them a fair chance to show depth (ask for "
+    "specifics, a concrete example, or the trade-off they skipped), in the company's context. " + COMPANY_FOCUS +
+    " Return JSON with exactly one field: {\"question\": \"...\"}")
 _EVAL_SYSTEM = (
-    "You are an expert interviewer evaluating one answer in a mock interview. Score it 0-100 on structure, "
-    "technical depth, clarity and evidence. Do not invent facts about the candidate. Return JSON with exactly: "
-    "{\"score\": int, \"feedback\": \"strengths and improvements\", \"suggested_answer\": \"how a strong candidate "
-    "would answer\"}")
+    "You are an interviewer at the target company evaluating one answer in a mock interview. Score it 0-100 on "
+    "structure, technical depth, clarity and evidence, and on how well it shows what this company looks for in this "
+    "role (its values and bar, as publicly known; if unsure, the role and job description). The suggested answer "
+    "should fit this company and role. Do not invent facts about the candidate or the company. Return JSON with "
+    "exactly: {\"score\": int, \"feedback\": \"strengths and improvements\", \"suggested_answer\": \"how a strong "
+    "candidate would answer\"}")
 _SUMMARY_SYSTEM = (
-    "You are an executive interviewer evaluating a full mock interview. Return JSON with exactly: {\"score\": int "
-    "0-100, \"summary\": \"two sentences: overall performance and the main thing to improve\"}")
+    "You are a hiring manager at the target company evaluating a full mock interview. Judge readiness for this "
+    "company's interview for this role. Return JSON with exactly: {\"score\": int 0-100, \"summary\": \"two "
+    "sentences: overall performance for this company and the main thing to improve\"}")
 
 
 def _transcript(history: List[Dict[str, Any]]) -> str:

@@ -241,26 +241,108 @@ def test_user_typed_values_that_are_not_companies_are_not_stored():
     assert cd.user_company_name("A" * 300) == "A" * 100
 
 
-def test_session_create_and_edit_record_the_company(monkeypatch):
-    from app.api import sessions as sess_api
+def test_live_and_mock_starts_record_the_company(monkeypatch):
+    import inspect
+    from app.api import mock_interviews, sessions as sess_api
+
+    # Live session create/edit and both mock-interview starts hand the typed company to the directory.
+    for fn in (sess_api.start_session, sess_api.update_session,
+               mock_interviews.mock_session_start, mock_interviews.mock_interview_first_question):
+        assert "remember_user_company(" in inspect.getsource(fn), fn.__name__
 
     async def go():
         cd._cache.clear()
         engine, Session = await _db()()
         import app.db.database as database
         monkeypatch.setattr(database, "SessionLocal", Session)
-        await sess_api._remember_company("Brand New Startup")
-        await sess_api._remember_company("Larsen & Toubro")
-        await sess_api._remember_company(None)
+        await cd.remember_user_company("Brand New Startup")
+        await cd.remember_user_company("Larsen & Toubro")
+        await cd.remember_user_company("Target Company")
+        await cd.remember_user_company(None)
         async with Session() as s:
             users = (await s.execute(select(Company.name).where(Company.source == "user"))).scalars().all()
             assert users == ["Brand New Startup"]
         await engine.dispose()
 
-        # A directory failure never fails the session request.
-        class Broken:
-            def __call__(self):
-                raise RuntimeError("db down")
-        monkeypatch.setattr(database, "SessionLocal", Broken())
-        await sess_api._remember_company("Another Co")
+        # A directory failure never fails the request.
+        def broken():
+            raise RuntimeError("db down")
+        monkeypatch.setattr(database, "SessionLocal", broken)
+        await cd.remember_user_company("Another Co")
+    asyncio.run(go())
+
+
+def test_canonical_name_resolves_ambiguous_abbreviations():
+    """Real Wikidata cases: a shared alias goes to the company it fits, unless a much better-known one has it."""
+    async def go():
+        engine, Session = await _db()()
+        async with Session() as s:
+            await upsert_companies(s, [
+                CompanyRecord("wikidata", "Q10", "Lithuanian National Radio and Television", "lrt.lt", None, 100310, ["L&T"]),
+                CompanyRecord("wikidata", "Q11", "Larsen & Toubro", "larsentoubro.com", None, 100200, ["L&T"]),
+                CompanyRecord("wikidata", "Q12", "PricewaterhouseCoopers", "pwc.com", None, 100540, ["PwC"]),
+                CompanyRecord("wikidata", "Q13", "Pratt & Whitney Canada", "pwc.ca", None, 100210, ["PwC"]),
+                CompanyRecord("wikidata", "Q14", "Widener Library", "hcl.harvard.edu", None, 100110, ["HCL"]),
+                CompanyRecord("wikidata", "Q15", "HCL Enterprise", "hcl.com", None, 100050, ["HCL"]),
+            ])
+            assert await cd.canonical_company_name(s, "L&T") == "Larsen & Toubro"
+            assert await cd.canonical_company_name(s, "PwC") == "PricewaterhouseCoopers"
+            assert await cd.canonical_company_name(s, "HCL") == "HCL Enterprise"
+            assert await cd.canonical_company_name(s, "Tata Consultancy Services Ltd") == "Tata Consultancy Services"
+            assert await cd.canonical_company_name(s, "Unknown Co") is None
+        await engine.dispose()
+    asyncio.run(go())
+
+
+def test_canonical_name_fixes_ge_and_p_and_g():
+    async def go():
+        engine, Session = await _db()()
+        async with Session() as s:
+            await upsert_companies(s, [
+                CompanyRecord("wikidata", "Q22673", "Project Gutenberg", "gutenberg.org", None, 100815, ["PG"]),
+                CompanyRecord("wikidata", "Q212405", "Procter & Gamble", "pg.com", None, 100635, ["P&G", "PG"]),
+                CompanyRecord("wikidata", "Q54173", "General Electric", "ge.com", None, 100715,
+                              ["GE", "General Electric Company"]),
+                CompanyRecord("wikidata", "Q999", "Gepard Express", "gepard.example", None, 100040, ["GE"]),
+                CompanyRecord("wikidata", "Q100", "Mahindra & Mahindra", "mahindra.com", None, 100250, ["M&M"]),
+                CompanyRecord("wikidata", "Q101", "Moto Morini", "motomorini.example", None, 100150, ["M&M"]),
+            ])
+            for typed in ("P&G", "p & g", "Procter and Gamble"):
+                assert await cd.canonical_company_name(s, typed) == "Procter & Gamble", typed
+            assert await cd.canonical_company_name(s, "PG") == "Project Gutenberg"     # no '&': the bigger "PG"
+            assert await cd.canonical_company_name(s, "GE") == "General Electric"
+            assert await cd.canonical_company_name(s, "General Electric Co.") == "General Electric"
+            assert await cd.canonical_company_name(s, "M&M") == "Mahindra & Mahindra"
+        await engine.dispose()
+    asyncio.run(go())
+
+
+def test_wikidata_query_keeps_recently_dissolved_well_known_companies():
+    from scripts import fetch_wikidata_companies as wd
+    assert "YEAR(?dissolved) >= 2020 && ?links >= 20" in wd.QUERY
+    assert "FILTER NOT EXISTS { ?item wdt:P576 ?dissolved }" not in wd.QUERY
+
+
+def test_ampersand_names_get_their_short_form():
+    keys = dict(cd.build_keys("Mahindra & Mahindra Ltd"))
+    assert keys.get("mm") == "alias"
+    assert "lnrt" not in dict(cd.build_keys("Lithuanian National Radio and Television"))   # 5+ letters: not typed
+    assert "pg" not in dict(cd.build_keys("Project Gutenberg"))
+
+
+def test_ampersand_query_prefers_the_ampersand_company():
+    async def go():
+        engine, Session = await _db()()
+        async with Session() as s:
+            await upsert_companies(s, [
+                CompanyRecord("wikidata", "Q22673", "Project Gutenberg", "gutenberg.org", None, 100815, ["PG"]),
+                CompanyRecord("wikidata", "Q212405", "Procter & Gamble", "pg.com", None, 100635, ["PG"]),
+                CompanyRecord("wikidata", "Q101", "Moto Morini", "motomorini.example", None, 100150, ["M&M"]),
+                CompanyRecord("wikidata", "Q100", "Mahindra & Mahindra", "mahindra.com", None, 100415, []),
+            ])
+            assert (await search_companies(s, "p&g"))[0]["name"] == "Procter & Gamble"
+            assert (await search_companies(s, "pg"))[0]["name"] == "Project Gutenberg"
+            assert (await search_companies(s, "m&m"))[0]["name"] == "Mahindra & Mahindra"
+            assert await cd.canonical_company_name(s, "M&M") == "Mahindra & Mahindra"   # no "M&M" alias needed
+        await engine.dispose()
     asyncio.run(go())

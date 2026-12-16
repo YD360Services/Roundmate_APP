@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.deps import get_current_user
 from app.core.rate_limiter import rate_limit
 from app.db.models import User
+from app.pipeline.mock_interview import COMPANY_FOCUS
 
 # Every endpoint here spends provider credits (LLM / Deepgram TTS), so all of them require a signed-in user
 # and share a per-user rate limit (TTS is called once per spoken interviewer line, hence the headroom).
@@ -67,6 +68,7 @@ class MockFeedbackRequest(BaseModel):
 class MockEvaluateRequest(BaseModel):
     company: str = "Target Company"
     role: str = "Software Engineer"
+    interview_type: str = "Mixed"
     jd: str = ""
     history: List[Dict[str, str]] = []
     model: str = ""
@@ -216,9 +218,12 @@ def _parse_evaluation(data: Optional[dict]) -> Optional[Dict[str, Any]]:
 @router.post("/mock-interview/first-question")
 async def mock_interview_first_question(req: MockFirstQuestionRequest, current_user: User = Depends(get_current_user)):
     """Generates a dynamic, company and role-specific opening interview question using AI."""
+    from app.services.company_directory import remember_user_company
+    await remember_user_company(req.company)          # an unknown typed company joins the suggestions
     system_prompt = (
         "You are an expert executive interviewer conducting a live mock interview.\n"
         "Generate a natural, engaging, and professional opening question for the candidate tailored specifically to the target company, target role, and job description.\n"
+        + COMPANY_FOCUS + "\n"
         "Return a JSON object with exactly one field:\n"
         "{\"question\": \"Your dynamic opening interview question here...\"}"
     )
@@ -227,7 +232,7 @@ async def mock_interview_first_question(req: MockFirstQuestionRequest, current_u
         f"Target Role: {req.role}\n"
         f"Interview Type: {req.interview_type}\n"
         f"Job Description: {req.jd}\n\n"
-        "Please generate a compelling opening question tailored for this specific role."
+        "Please generate a compelling opening question for this company and role."
     )
     # No canned opening question: fail over across providers, then 503/502.
     return await _generate_with_agent(prompt, system_prompt, req.model, _parse_question, "opening question", current_user)
@@ -242,7 +247,9 @@ async def mock_interview_feedback(req: MockFeedbackRequest, current_user: User =
         "1. \"score\": An integer between 0 and 100 representing the performance score for this answer.\n"
         "2. \"feedback\": Concise, structured, and constructive feedback on the candidate's answer (mentioning specific strengths and improvements).\n"
         "3. \"suggested_answer\": A high-quality model response demonstrating how a top candidate would answer this question using bold bullet points (**Heading:** explanation).\n"
-        "4. \"next_question\": The next logical interview question, customized to the target company, target role, and the candidate's previous response.\n\n"
+        "4. \"next_question\": The next logical interview question, customized to the target company, target role, and the candidate's previous response.\n"
+        + COMPANY_FOCUS + "\n"
+        "Score and the suggested answer should also reflect what this company looks for in this role.\n\n"
         "Do NOT return markdown formatting like ```json. Just return a raw JSON string."
     )
 
@@ -276,7 +283,7 @@ async def mock_interview_evaluate(req: MockEvaluateRequest):
 
     system_prompt = (
         "You are an executive technical interviewer evaluating a full mock interview session.\n"
-        "Analyze the candidate's answers across all questions for technical depth, clarity, STAR structure, metrics, and alignment with the target role.\n"
+        "Analyze the candidate's answers across all questions for technical depth, clarity, STAR structure, metrics, and alignment with the target role and what the target company looks for (as publicly known; never invent company facts).\n"
         "Return a JSON response with exactly two fields:\n"
         "1. \"score\": An overall performance score from 0 to 100.\n"
         "2. \"summary\": A brief 2-sentence summary of overall interview performance and main area for improvement.\n\n"
@@ -286,8 +293,9 @@ async def mock_interview_evaluate(req: MockEvaluateRequest):
     history_str = "\n\n".join([f"Q{i+1}: {h.get('question','')}\nA{i+1}: {h.get('answer','')}" for i, h in enumerate(req.history)])
     
     prompt = (
-        f"Target Role: {req.role}\n"
         f"Target Company: {req.company}\n"
+        f"Target Role: {req.role}\n"
+        f"Interview Type: {req.interview_type}\n"
         f"Job Description: {req.jd}\n\n"
         f"Interview Transcript:\n{history_str}\n\n"
         f"Evaluate the session and return the score (0-100) and summary in JSON format."
@@ -438,6 +446,8 @@ async def mock_session_start(req: MockSessionStart, current_user: User = Depends
     """PLANNING -> ASKING -> WAITING. Returns the interview with its first question."""
     _require_state_machine()
     from app.pipeline import mock_interview as sm
+    from app.services.company_directory import remember_user_company
+    await remember_user_company(req.company)          # an unknown typed company joins the suggestions
     row = await sm.start(db, str(current_user.id), company=req.company, role=req.role,
                          interview_type=req.interview_type, jd=req.jd, model=req.model,
                          generate=_state_machine_generator(current_user), rounds=req.rounds)

@@ -1,4 +1,3 @@
-import logging
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any, List, Optional, Dict, Set
@@ -11,8 +10,9 @@ from app.core.deps import get_current_user, verify_session_ownership
 from app.db.repositories import JDRepository, SessionRepository
 from app.schemas.session import SessionCreate, SessionJDResponse, SessionUpdate, SessionResponse
 
+from app.services.company_directory import remember_user_company
+
 router = APIRouter()
-logger = logging.getLogger("roundmate.sessions")
 
 # Session state machine lives in app/services/session_lifecycle.py (LLD #10); these names stay for callers.
 from app.services import session_lifecycle as lifecycle  # noqa: E402
@@ -42,18 +42,6 @@ async def _save_session_jd(db: AsyncSession, user: User, session: Session, text:
         user_id=user.id, company_name=session.company_name, role_name=session.role_name, description=text,
     )
     session.job_description_id = jd.id
-
-
-async def _remember_company(company_name: Optional[str]) -> None:
-    """Add a typed company we don't know to the suggestions directory. Runs after the session is saved, on its own
-    DB session, and never fails the request; logs the error type only (no company name)."""
-    from app.db import database
-    from app.services.company_directory import record_user_company
-    try:
-        async with database.SessionLocal() as cdb:
-            await record_user_company(cdb, company_name)
-    except Exception as exc:
-        logger.warning("[Companies] could not record a typed company (%s)", type(exc).__name__)
 
 
 @router.post("/sessions", response_model=SessionResponse)
@@ -91,7 +79,7 @@ async def start_session(
         await _save_session_jd(db, current_user, session, payload.job_description)
     await db.commit()
     await db.refresh(session)
-    await _remember_company(payload.company_name)
+    await remember_user_company(payload.company_name)
     if idempotency_key:
         from app.cache.redis import redis_cache
         await redis_cache.set_cached_item(f"rm:idem:session:{current_user.id}:{idempotency_key.strip()}", str(session.id), expire_seconds=86400)
@@ -191,7 +179,7 @@ async def update_session(
     await db.commit()
     await db.refresh(session)
     if "company_name" in update_data:
-        await _remember_company(update_data["company_name"])
+        await remember_user_company(update_data["company_name"])
 
     # Generate summary & save transcripts if completing the session
     if payload.status in ("completed", "ended") and not session.summary:

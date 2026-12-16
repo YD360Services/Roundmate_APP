@@ -105,13 +105,35 @@ def normalize_segment(value: Optional[str], limit: int = 120) -> str:
     return v or "all"
 
 
+def normalize_company_segment(value: Optional[str], limit: int = 120) -> str:
+    """Company segment: one key for every spelling of a company ("Infosys", "Infosys Limited", "INFOSYS LTD.",
+    "Nestlé" / "Nestle"), so patterns contributed under one spelling are found under the others."""
+    from app.services.company_directory import company_core
+    return company_core(value)[:limit].strip() or "all"
+
+
+async def company_segment(db, value: Optional[str]) -> str:
+    """normalize_company_segment after resolving abbreviations through the company directory, so "TCS" and
+    "Tata Consultancy Services" (or "L&T" and "Larsen & Toubro") are one segment. Without a directory match, the
+    typed name is used. Stored segments are canonical already, and canonicalizing one again returns it unchanged."""
+    if not (value or "").strip():
+        return "all"
+    try:
+        from app.services.company_directory import canonical_company_name
+        canonical = await canonical_company_name(db, value)
+    except Exception as exc:          # directory unavailable: group by the typed name
+        logger.warning("[Intel] company lookup failed (%s)", type(exc).__name__)
+        canonical = None
+    return normalize_company_segment(canonical or value)
+
+
 def segment_key(company: str, role: str, stage: str) -> str:
     return hashlib.sha256(f"{company}|{role}|{stage}".encode("utf-8")).hexdigest()[:64]
 
 
 def segments_for(company: Optional[str], role: Optional[str], stage: Optional[str]) -> List[Tuple[str, str, str]]:
     """The exact segment plus its roll-ups (company-wide, role-wide, everything)."""
-    c, r, s = normalize_segment(company), normalize_segment(role), normalize_segment(stage, 60)
+    c, r, s = normalize_company_segment(company), normalize_segment(role), normalize_segment(stage, 60)
     out = {(c, r, s), (c, "all", "all"), ("all", r, "all"), ("all", "all", "all")}
     return sorted(out)
 
@@ -171,6 +193,7 @@ async def submit_experiences(db, user_id: str, questions: Iterable[str], company
     if not consent["opt_in_consent"]:
         raise PermissionError("consent_required")
     source_type = "consented_session" if session_id else "user_contributed"
+    company_seg = await company_segment(db, company)
     ids: List[str] = []
     for q in list(questions)[:MAX_QUESTIONS_PER_SUBMISSION]:
         text = InterviewPatternAggregator.anonymize_text(str(q)[:MAX_QUESTION_CHARS])
@@ -178,7 +201,7 @@ async def submit_experiences(db, user_id: str, questions: Iterable[str], company
             continue
         exp = InterviewExperience(
             user_id=str(user_id), session_id=session_id, source_type=source_type,
-            company=normalize_segment(company), role=normalize_segment(role), stage=normalize_segment(stage, 60),
+            company=company_seg, role=normalize_segment(role), stage=normalize_segment(stage, 60),
             question_text=text, status="pending",
         )
         db.add(exp)
@@ -263,7 +286,7 @@ async def rebuild_segment(db, company: str, role: str, stage: str) -> int:
 async def get_patterns(db, company: Optional[str], role: Optional[str], stage: Optional[str]) -> Dict[str, Any]:
     from sqlalchemy import select
     from app.db.models import InterviewQuestionPattern
-    c, r, s = normalize_segment(company), normalize_segment(role), normalize_segment(stage, 60)
+    c, r, s = await company_segment(db, company), normalize_segment(role), normalize_segment(stage, 60)
     rows = (await db.execute(select(InterviewQuestionPattern).where(
         InterviewQuestionPattern.segment_key == segment_key(c, r, s)))).scalars().all()
     shown = sorted((p for p in rows if p.source_count >= MIN_SOURCES), key=lambda p: -p.source_count)
@@ -274,6 +297,32 @@ async def get_patterns(db, company: Optional[str], role: Optional[str], stage: O
                       "freshness": p.freshness_at.isoformat() if p.freshness_at else None} for p in shown],
         "hidden_below_threshold": len(rows) - len(shown),
     }
+
+
+async def regroup_companies(db) -> Dict[str, int]:
+    """Re-resolve every stored experience's company through the directory (after a company import, "tcs" becomes
+    "tata consultancy services") and rebuild all patterns, so earlier contributions join their company."""
+    from sqlalchemy import delete, select, update
+    from app.db.models import InterviewExperience, InterviewQuestionPattern
+    changed = 0
+    for (old,) in (await db.execute(select(InterviewExperience.company).distinct())).all():
+        if not old or old == "all":
+            continue
+        new = await company_segment(db, old)
+        if new != old:
+            await db.execute(update(InterviewExperience).where(InterviewExperience.company == old).values(company=new))
+            changed += 1
+    await db.commit()
+    rows = (await db.execute(select(InterviewExperience.company, InterviewExperience.role, InterviewExperience.stage)
+                             .where(InterviewExperience.status == "processed").distinct())).all()
+    segments = set()
+    for c, r, st in rows:
+        segments.update(segments_for(c, r, st))
+    await db.execute(delete(InterviewQuestionPattern))
+    await db.commit()
+    for seg in sorted(segments):
+        await rebuild_segment(db, *seg)
+    return {"companies_regrouped": changed, "segments_rebuilt": len(segments)}
 
 
 async def purge_user(db, user_id: str) -> int:

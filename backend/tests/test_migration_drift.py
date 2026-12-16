@@ -65,3 +65,32 @@ def test_0005_is_noop_over_create_all_database(db_path, monkeypatch):
     command.stamp(cfg, "0004")
     command.upgrade(cfg, "head")
     assert _missing(db_path) == []
+
+
+def test_0024_merges_company_spellings_and_rebuilds_patterns(db_path, monkeypatch):
+    import uuid as _uuid
+    cfg = _alembic(db_path, monkeypatch)
+    command.upgrade(cfg, "0023")
+    eng = sa.create_engine(f"sqlite:///{db_path}")
+    with eng.begin() as c:
+        for i, company in enumerate(("infosys limited", "infosys ltd.", "infosys")):
+            c.execute(sa.text(
+                "INSERT INTO interview_experiences (id, user_id, source_type, company, role, stage, question_text, "
+                "topic, status) VALUES (:id, :u, 'user_contributed', :c, 'developer', 'all', 'Q text here', "
+                "'system_design', 'processed')"), {"id": str(_uuid.uuid4()), "u": f"user{i}", "c": company})
+        c.execute(sa.text(
+            "INSERT INTO interview_question_patterns (id, segment_key, company, role, stage, topic, source_count) "
+            "VALUES (:id, 'old', 'infosys limited', 'developer', 'all', 'system_design', 1)"), {"id": str(_uuid.uuid4())})
+    command.upgrade(cfg, "head")
+    with eng.begin() as c:
+        companies = {r[0] for r in c.execute(sa.text("SELECT DISTINCT company FROM interview_experiences"))}
+        assert companies == {"infosys"}
+        rows = c.execute(sa.text("SELECT company, role, source_count FROM interview_question_patterns "
+                                 "WHERE company = 'infosys' AND role = 'developer'")).fetchall()
+        assert rows == [("infosys", "developer", 3)]
+        assert not c.execute(sa.text("SELECT 1 FROM interview_question_patterns WHERE segment_key = 'old'")).fetchall()
+    from app.services.interview_intelligence import segment_key
+    with eng.begin() as c:
+        key = c.execute(sa.text("SELECT segment_key FROM interview_question_patterns WHERE company='infosys' "
+                                "AND role='developer' AND stage='all'")).scalar()
+        assert key == segment_key("infosys", "developer", "all")

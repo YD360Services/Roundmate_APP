@@ -6,7 +6,7 @@
 
 Every item Wikidata classes under business (Q4830453), company (Q783794) or enterprise (Q6881511) (they are
 separate trees there), or any organization with an industry (Deloitte is a "professional services network"),
-that is not dissolved and has an
+that is not dissolved (or is a well-known company dissolved or renamed since 2020) and has an
 official website or some Wikipedia coverage: English (or multilingual) name, website domain, Commons logo,
 English aliases. Popularity is the number of Wikipedia/Wikimedia pages about it (well-known companies have many),
 offset so Wikidata companies rank above the long-tail People Data Labs rows (see scripts/convert_pdl_companies.py).
@@ -52,7 +52,10 @@ WHERE {
   FILTER(BOUND(?en) || BOUND(?mul))
   OPTIONAL { ?item wdt:P154 ?logo }
   OPTIONAL { ?item skos:altLabel ?alias . FILTER(LANG(?alias) = "en") }
-  FILTER NOT EXISTS { ?item wdt:P576 ?dissolved }
+  # Current companies only, except well-known ones dissolved or renamed since 2020 (General Electric became
+  # GE Aerospace in 2024 and Wikidata marks it dissolved; people still type "GE").
+  OPTIONAL { ?item wdt:P576 ?dissolved }
+  FILTER(!BOUND(?dissolved) || (YEAR(?dissolved) >= 2020 && ?links >= 20))
   # Cities and municipalities are organizations with an industry in Wikidata; they are not employers people type.
   FILTER NOT EXISTS { ?item wdt:P31/wdt:P279* ?place . VALUES ?place { wd:Q56061 wd:Q486972 } }
 }
@@ -139,7 +142,11 @@ def main(out_path: str) -> int:
         with httpx.Client(timeout=TIMEOUT_S, follow_redirects=True) as client:
             with client.stream("POST", ENDPOINT, data={"query": QUERY},
                                headers={"Accept": "text/tab-separated-values"}) as resp:
-                if (resp.status_code == 429 or resp.status_code >= 500) and attempt < ATTEMPTS:
+                busy = resp.status_code == 429 or resp.status_code >= 500
+                if not busy and resp.status_code == 400:
+                    resp.read()
+                    busy = "budget" in resp.text        # QLever's per-client query-time budget is used up
+                if busy and attempt < ATTEMPTS:
                     retry_after = resp.headers.get("retry-after", "")
                     wait = int(retry_after) if retry_after.isdigit() else 60 * attempt
                     print(f"endpoint busy ({resp.status_code}); retrying in {wait}s", flush=True)

@@ -754,3 +754,4 @@ class CompanySearchKey(Base):
     __table_args__ = (
         Index("ix_company_search_keys_key", "key", postgresql_ops={"key": "varchar_pattern_ops"}),
     )
+
