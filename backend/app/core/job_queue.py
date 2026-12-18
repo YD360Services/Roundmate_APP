@@ -245,8 +245,10 @@ class JobQueueManager:
             return False
 
     async def _dead_letter(self, job: Job) -> None:
-        _job_metric("jobs.dead_lettered")
         """Keep the job for replay: in memory, and durably in Valkey (rm:arq:dlq) so a deploy doesn't lose it."""
+        _job_metric("jobs.dead_lettered")
+        from app.core.alerts import security_event
+        security_event("jobs_failed")
         self._failed_jobs[job.id] = job
         from app.cache.redis import redis_cache
         if redis_cache._redis_available and redis_cache._client:
@@ -307,7 +309,12 @@ class JobQueueManager:
                     try:
                         raw = await redis_cache._client.lmove(JOBS_KEY, PROCESSING_KEY, "LEFT", "RIGHT")
                     except Exception:
-                        raw = await redis_cache._client.lpop(JOBS_KEY)
+                        try:
+                            raw = await redis_cache._client.lpop(JOBS_KEY)
+                        except Exception as e:
+                            # Valkey is down: enqueue() is using the in-memory queue, so keep draining that one.
+                            logger.debug(f"[JobQueue:{worker_name}] Valkey unavailable ({type(e).__name__})")
+                            raw = None
                     if raw:
                         data = json.loads(raw)
                         try:

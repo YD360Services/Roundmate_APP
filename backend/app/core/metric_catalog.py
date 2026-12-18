@@ -143,7 +143,8 @@ _BASE: Dict[str, MetricDef] = {
 _TEMPLATES: Tuple[Tuple[str, Iterable[str], MetricDef], ...] = (
     ("dep.{x}.failures", ("postgres", "valkey", "asr", "llm"), MetricDef(_C, "count", "Failed calls to a dependency")),
     ("dep.{x}.degraded", ("postgres", "valkey", "asr", "llm"), MetricDef(_C, "count", "Dependency went from ok to degraded", "any > 0")),
-    ("security.{x}", ("auth_denied", "rate_limited", "oauth_rejected"),
+    ("security.{x}", ("auth_denied", "rate_limited", "oauth_rejected", "socket_flood", "socket_rejected", "jobs_failed",
+                      "accounts_deleted"),
      MetricDef(_C, "count", "Refused requests by kind; bursts alert (core/alerts.py)", "sudden rise")),
     ("dep.{x}.recovered", ("postgres", "valkey", "asr", "llm"), MetricDef(_C, "count", "Dependency recovered")),
     ("persist.{x}.buffered", ("segment",), MetricDef(_C, "count", "Failed writes kept for retry")),

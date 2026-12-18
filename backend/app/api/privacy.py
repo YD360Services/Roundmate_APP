@@ -37,6 +37,8 @@ async def schedule_deletion(user_id: str, tenant_id: Optional[str], scope: str,
     """Record a deletion request, then queue the job that carries it out."""
     from app.db import database
     from app.db.models import DeletionRequest
+    from app.core.alerts import security_event
+    security_event("accounts_deleted")
     request_id = uuid.uuid4()
     async with database.SessionLocal() as db:
         db.add(DeletionRequest(id=request_id, subject_hash=subject_hash(user_id), scope=scope, status="scheduled"))

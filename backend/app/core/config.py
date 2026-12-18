@@ -162,6 +162,9 @@ class Settings(BaseSettings):
     DOCUMENT_DESCRIBE_FIGURES: bool = True
     # Run `alembic upgrade head` at startup in production/staging (app/db/auto_migrate.py).
     MIGRATE_ON_STARTUP: bool = True
+    # Optional second connection string used only for migrations. Set it (the owner role) and point DATABASE_URL at a
+    # role that can read and write rows but not change the schema. Empty = migrations use DATABASE_URL.
+    MIGRATION_DATABASE_URL: str = ""
     # Issue #69: separate interviewer voices on speaker-audio sockets (Interviewer, Interviewer 2, ...).
     ASR_DIARIZE: bool = True
     
@@ -225,6 +228,8 @@ class Settings(BaseSettings):
     # Prometheus-style scraper); ALERT_WEBHOOK_URL receives dependency degraded/recovered alerts.
     METRICS_SCRAPE_TOKEN: str = ""
     ALERT_WEBHOOK_URL: str = ""
+    # Alert once when estimated AI cost passes this many US dollars within an hour. 0 = off.
+    AI_SPEND_ALERT_USD_PER_HOUR: float = 10.0
     LLM_REQUEST_TIMEOUT_S: float = 30.0
     LLM_MAX_RETRIES: int = 1
 

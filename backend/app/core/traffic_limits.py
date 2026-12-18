@@ -123,7 +123,7 @@ class SocketGuard:
         message = await self._ws.receive()
         if self._over_budget(message):
             logger.warning("[SocketGuard] closing a live socket that exceeded its message budget")
-            security_event("rate_limited")
+            security_event("socket_flood")
             try:
                 await self._ws.close(code=WS_CLOSE_FLOOD, reason="Too much data on this connection")
             except Exception:

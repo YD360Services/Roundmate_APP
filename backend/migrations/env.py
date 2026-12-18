@@ -28,7 +28,7 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # Set database connection string dynamically from config/env (normalized for asyncpg)
-_db_url = settings.DATABASE_URL
+_db_url = settings.MIGRATION_DATABASE_URL or settings.DATABASE_URL
 if _db_url.startswith("postgres://"):
     _db_url = _db_url.replace("postgres://", "postgresql+asyncpg://", 1)
 elif _db_url.startswith("postgresql://") and not _db_url.startswith("postgresql+asyncpg://"):
