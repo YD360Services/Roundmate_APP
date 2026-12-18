@@ -942,6 +942,7 @@ async def stream_llm(prompt: str, system_prompt: str, model: Optional[str] = Non
 
 async def generate_resume_summaries(parsed_content: str) -> dict:
     import json
+    from app.core.untrusted import DATA_REMINDER, DATA_RULE, fence
     prompt = f"""
 Analyze the following parsed resume content and generate 5 distinct sections in JSON format:
 1. "introduction": A comprehensive and natural speakable introduction (about 2-3 paragraphs) as if the candidate is answering the question: "Tell me about yourself" or "Introduce yourself" during an interview. Keep it engaging, professional, and detailed.
@@ -964,7 +965,9 @@ Schema:
 }}
 
 Resume Content:
-{parsed_content}
+{fence("resume", parsed_content)}
+
+{DATA_REMINDER}
 """
     system_prompt = (
         "You are an expert recruiter and candidate profile writer. "
@@ -973,14 +976,14 @@ Resume Content:
         "exclusively in the FIRST-PERSON perspective ('I', 'my', 'me', 'myself') as if written or spoken directly by the candidate. "
         "Do NOT use robotic openings or AI conversational fillers like 'Certainly', 'Sure', 'Absolutely', or 'My name is [Your Name]'. "
         "Start directly and naturally (e.g. 'I am a software engineer with...'). "
-        "Ensure it sounds conversational, professional, and human."
+        "Ensure it sounds conversational, professional, and human. " + DATA_RULE
     )
     
     try:
         raw_resp = await call_llm(
             prompt=prompt,
             system_prompt=system_prompt,
-            model="gpt-4.1-mini",
+            model=settings.OPENAI_MODEL,   # gpt-4.1-mini obeyed instructions hidden in the text (redteam_prompts.py)
             throw_on_error=True,
             temperature=0.3
         )

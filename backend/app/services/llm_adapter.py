@@ -201,7 +201,7 @@ class OpenAICompatibleAdapter(_ProviderAdapter):
         if req.response_json:
             kwargs["response_format"] = {"type": "json_object"}
         if req.max_tokens:
-            kwargs["max_tokens"] = req.max_tokens
+            kwargs["max_completion_tokens"] = req.max_tokens   # newer OpenAI models refuse max_tokens
         if stream:
             kwargs["stream"] = True
         return kwargs

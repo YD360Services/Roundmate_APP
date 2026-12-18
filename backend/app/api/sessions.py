@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from app.core.rate_limiter import rate_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any, List, Optional, Dict, Set
 from datetime import datetime
@@ -156,7 +157,8 @@ async def get_session_job_description(
     )
 
 
-@router.post("/sessions/{session_id}/generate-summary", response_model=SessionResponse)
+@router.post("/sessions/{session_id}/generate-summary", response_model=SessionResponse,
+             dependencies=[Depends(rate_limit(max_requests=10, window_seconds=60, key_prefix="summary"))])
 async def trigger_generate_summary(
     session_id: uuid.UUID,
     current_user: User = Depends(get_current_user),

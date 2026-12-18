@@ -903,28 +903,28 @@ async function loadRecentSessions() {
       const row = document.createElement('div');
       row.style.cssText = 'display:grid;grid-template-columns:2fr 2.3fr 1.5fr 1fr 0.8fr 1.2fr 2.2fr;gap:4px;align-items:center;padding:7px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04);background:rgba(255,255,255,0.01);transition:all 0.15s;cursor:pointer;';
       row.innerHTML = `
-        <div style="font-size:11px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${title}">${title}</div>
-        <div style="font-size:10px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${description}">${description || '—'}</div>
+        <div style="font-size:11px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHTML(title)}">${escapeHTML(title)}</div>
+        <div style="font-size:10px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHTML(description)}">${escapeHTML(description || '—')}</div>
         <div><span style="display:inline-block;padding:2px 6px;border-radius:20px;font-size:9px;font-weight:700;background:${badge.bg};border:1px solid ${badge.border};color:${badge.color};white-space:nowrap;">${badge.label}</span></div>
         <div style="font-size:10px;font-weight:700;color:var(--text-secondary);">${duration}</div>
-        <div style="font-size:10px;color:var(--text-secondary);text-align:center;">${s.ai_usage ?? 0}</div>
+        <div style="font-size:10px;color:var(--text-secondary);text-align:center;">${escapeHTML(s.ai_usage ?? 0)}</div>
         <div style="font-size:10px;color:var(--text-muted);">${date}</div>
         <div>
           <div style="display: flex; gap: 5px; align-items: center;">
             <!-- Transcript Button -->
-            <button class="session-transcript-btn interactive" data-id="${s.id}" title="View Transcript" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(20, 184, 166,0.12);border:1px solid rgba(20, 184, 166,0.25);color:#2dd4bf;cursor:pointer;outline:none;transition:all 0.15s;">
+            <button class="session-transcript-btn interactive" data-id="${escapeHTML(s.id)}" title="View Transcript" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(20, 184, 166,0.12);border:1px solid rgba(20, 184, 166,0.25);color:#2dd4bf;cursor:pointer;outline:none;transition:all 0.15s;">
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
             </button>
             <!-- Summary Button -->
-            <button class="session-summary-btn interactive" data-id="${s.id}" title="View Summary" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.25);color:#4ade80;cursor:pointer;outline:none;transition:all 0.15s;">
+            <button class="session-summary-btn interactive" data-id="${escapeHTML(s.id)}" title="View Summary" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.25);color:#4ade80;cursor:pointer;outline:none;transition:all 0.15s;">
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
             </button>
             <!-- Edit Button -->
-            <button class="session-edit-btn interactive" data-id="${s.id}" title="Load into Wizard" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);color:rgba(255,255,255,0.7);cursor:pointer;outline:none;transition:all 0.15s;">
+            <button class="session-edit-btn interactive" data-id="${escapeHTML(s.id)}" title="Load into Wizard" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);color:rgba(255,255,255,0.7);cursor:pointer;outline:none;transition:all 0.15s;">
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
             </button>
             <!-- Delete Button -->
-            <button class="session-delete-btn interactive" data-id="${s.id}" title="Delete Session" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.3);color:#ef4444;cursor:pointer;outline:none;transition:all 0.15s;">
+            <button class="session-delete-btn interactive" data-id="${escapeHTML(s.id)}" title="Delete Session" style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.3);color:#ef4444;cursor:pointer;outline:none;transition:all 0.15s;">
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
           </div>
@@ -1029,7 +1029,7 @@ async function loadRecentSessions() {
                   <div style="font-size: 9px; font-weight: 700; color: ${speakerColor}; margin-bottom: 2px;">
                     [${timeStr}] ${speakerLabel}
                   </div>
-                  <div style="font-size: 10.5px; color: #e4e4e7; white-space: pre-wrap; line-height: 1.4;">${b.content}</div>
+                  <div style="font-size: 10.5px; color: #e4e4e7; white-space: pre-wrap; line-height: 1.4;">${escapeHTML(b.content)}</div>
                 </div>
               `;
 
@@ -1041,7 +1041,7 @@ async function loadRecentSessions() {
                     [${timeStr}] AI
                   </div>
                   <div style="margin-bottom: 6px; font-size: 10.5px; color: #e4e4e7; line-height: 1.4;">
-                    <span style="margin-right: 4px;"></span><strong>Question:</strong> ${b.question}
+                    <span style="margin-right: 4px;"></span><strong>Question:</strong> ${escapeHTML(b.question)}
                   </div>
                   <div style="border-top: 1px dashed rgba(20, 184, 166, 0.2); margin: 6px 0; padding-top: 6px;">
                     <div style="font-size: 10.5px; color: #2dd4bf; font-weight: 600; margin-bottom: 4px; line-height: 1.4;">
@@ -1167,7 +1167,7 @@ async function loadRecentSessions() {
                 </button>
               </div>
               <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06); padding: 14px; border-radius: 8px; flex: 1;">
-                <div style="font-size: 11px; white-space: pre-wrap; line-height: 1.6; color: rgba(255,255,255,0.95);">${summaryText}</div>
+                <div style="font-size: 11px; white-space: pre-wrap; line-height: 1.6; color: rgba(255,255,255,0.95);">${escapeHTML(summaryText)}</div>
               </div>
             </div>
           `;
@@ -1218,7 +1218,7 @@ async function loadRecentSessions() {
         // Inline confirm via modal overlay instead of OS confirm()
         showModalOverlay('Delete Session', `
           <div style="text-align:center;padding:8px 0;">
-            <div style="font-size:12px;color:rgba(255,255,255,0.8);margin-bottom:20px;">Are you sure you want to permanently delete <strong>${title}</strong>?</div>
+            <div style="font-size:12px;color:rgba(255,255,255,0.8);margin-bottom:20px;">Are you sure you want to permanently delete <strong>${escapeHTML(title)}</strong>?</div>
             <div style="display:flex;gap:10px;justify-content:center;">
               <button id="confirm-delete-yes" style="padding:8px 22px;background:rgba(239,68,68,0.2);border:1px solid rgba(239,68,68,0.5);color:#fca5a5;border-radius:7px;cursor:pointer;font-size:11px;">Delete</button>
               <button id="confirm-delete-no" style="padding:8px 22px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);color:rgba(255,255,255,0.7);border-radius:7px;cursor:pointer;font-size:11px;">Cancel</button>
@@ -1253,7 +1253,7 @@ async function loadRecentSessions() {
     });
 
   } catch (e) {
-    recentSessionsTable.innerHTML = `<div style="text-align:center;padding:30px 0;color:#ef4444;font-size:12px;">Failed to load sessions: ${e.message}</div>`;
+    recentSessionsTable.innerHTML = `<div style="text-align:center;padding:30px 0;color:#ef4444;font-size:12px;">Failed to load sessions: ${escapeHTML(e.message)}</div>`;
     console.error('[Recent Sessions] Load error:', e.message);
   }
 }
@@ -1275,8 +1275,10 @@ function showInlineError(msg, container) {
     'font-size:11px', 'line-height:1.4', 'margin:6px 0',
     'animation:fadeInDown 0.2s ease', 'position:relative', 'z-index:9'
   ].join(';');
-  banner.innerHTML = `<span style="font-size:14px;flex-shrink:0;"></span><span style="flex:1;">${msg}</span>`
-    + `<button onclick="this.parentElement.remove()" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-size:14px;padding:0 0 0 6px;line-height:1;"></button>`;
+  banner.innerHTML = `<span style="font-size:14px;flex-shrink:0;"></span><span style="flex:1;">${escapeHTML(msg)}</span>`
+    + `<button class="inline-error-close interactive" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-size:14px;padding:0 0 0 6px;line-height:1;">×</button>`;
+  // A listener, not onclick="": the page's CSP blocks inline handlers.
+  banner.querySelector('.inline-error-close').addEventListener('click', () => banner.remove());
   target.prepend(banner);
   setTimeout(() => { if (banner.parentElement) banner.remove(); }, 5000);
 }
@@ -1315,7 +1317,7 @@ function showModalOverlay(title, contentHtml) {
 
   modal.innerHTML = `
     <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 10px; margin-bottom: 12px; flex-shrink: 0; -webkit-app-region: drag !important;">
-      <h3 style="margin: 0; font-size: 12px; font-weight: 700; color: #fff; text-transform: uppercase; letter-spacing: 0.05em;">${title}</h3>
+      <h3 style="margin: 0; font-size: 12px; font-weight: 700; color: #fff; text-transform: uppercase; letter-spacing: 0.05em;">${escapeHTML(title)}</h3>
       <button id="modal-close-btn" class="interactive" style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15); color: #fff; border-radius: 6px; padding: 4px 14px; font-size: 11px; font-weight: 600; cursor: pointer; outline: none; transition: background 0.2s; -webkit-app-region: no-drag !important;">
         Close
       </button>
@@ -4984,7 +4986,7 @@ async function queryAssistant(manualQuestionText, isManual = false) {
         window.electronAPI.queryBackendStream(payload).then((res) => {
           if (res && res.error) {
             window.electronAPI.removeAnswerStreamListeners();
-            answerBlock.innerHTML = `<span style="color:var(--accent-danger);">Error: ${res.error}</span>`;
+            answerBlock.innerHTML = `<span style="color:var(--accent-danger);">Error: ${escapeHTML(res.error)}</span>`;
             resolve();
           }
         }).catch((e) => {
@@ -5117,7 +5119,7 @@ async function queryAssistant(manualQuestionText, isManual = false) {
         </div>
       `;
     } else {
-      answerBlock.innerHTML = `<span style="color: var(--accent-danger);">Error: ${msg}</span>`;
+      answerBlock.innerHTML = `<span style="color: var(--accent-danger);">Error: ${escapeHTML(msg)}</span>`;
     }
   } finally {
     // Only release the lock this call took (a newer call may have replaced it).
@@ -5493,7 +5495,7 @@ function detectLang(rawAnswer) {
 }
 
 function escapeHtml(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return escapeHTML(s);
 }
 
 function syntaxHighlight(code, lang) {
@@ -5890,8 +5892,10 @@ function highlightCodeLine(line) {
   return html || escapeHTML(line);
 }
 
+// Safe in text and in quoted attributes. Anything from the backend, a transcript or a model goes through this
+// before it joins an HTML string.
 function escapeHTML(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return String(str == null ? '' : str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function formatMathAndMarkdown(str) {
@@ -6359,7 +6363,8 @@ function startBackendSyncPolling(syncCode) {
 // loginHint (optional): an email the user typed, so Google opens with that account already picked.
 async function triggerBrowserSync(loginHint) {
   try {
-    const syncCode = 'sync_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+    // This code collects the signed-in session from the backend, so it must be unguessable (128 random bits).
+    const syncCode = 'sync_' + Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
     const hint = typeof loginHint === 'string' && loginHint.includes('@') ? loginHint.trim() : '';
     const syncUrl = `https://www.roundmateai.com/sync?port=48999&code=${syncCode}` +
       (hint ? `&login_hint=${encodeURIComponent(hint)}` : '');

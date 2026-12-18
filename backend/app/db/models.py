@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary, Index
-from sqlalchemy import false as sa_false
+from sqlalchemy import event, false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 from app.db.database import Base
@@ -755,3 +755,13 @@ class CompanySearchKey(Base):
         Index("ix_company_search_keys_key", "key", postgresql_ops={"key": "varchar_pattern_ops"}),
     )
 
+
+
+@event.listens_for(AITokenUsage, "after_insert")
+def _count_ai_cost(_mapper, _connection, row: AITokenUsage) -> None:
+    """Every usage row, whichever endpoint wrote it, counts toward the hourly AI-spend alert."""
+    from app.core.alerts import record_ai_cost
+    try:
+        record_ai_cost(float(row.estimated_cost_usd or 0))
+    except Exception:
+        pass   # an alert must never fail a write

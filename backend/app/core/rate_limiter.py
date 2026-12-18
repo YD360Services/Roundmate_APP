@@ -9,6 +9,7 @@ from typing import Dict, List, Tuple, Optional
 from fastapi import Depends, Request, Response
 import logging
 
+from app.core.alerts import security_event
 from app.core.errors import RateLimitExceededException
 
 logger = logging.getLogger("roundmate.ratelimit")
@@ -124,6 +125,7 @@ def rate_limit(max_requests: int = 60, window_seconds: int = 60, key_prefix: str
 
         if not allowed:
             logger.warning(f"Rate limit exceeded for key {limit_key} on {request.url.path}")
+            security_event("rate_limited")
             raise RateLimitExceededException(
                 detail=f"Too many requests. Limit is {max_requests} per {window_seconds}s.",
                 retry_after=reset_sec

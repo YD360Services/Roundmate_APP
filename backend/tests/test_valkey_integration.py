@@ -126,3 +126,14 @@ def test_corpus_bump_deletes_evidence_with_scan_and_wildcards_match_nothing():
         return left_a, has_b, has_b_after
     left_a, has_b, has_b_after = _with_valkey(body)
     assert left_a == [] and has_b == 1 and has_b_after == 0
+
+
+def test_purge_sessions_removes_only_the_named_sessions():
+    from app.cache.redis import redis_cache
+
+    async def body(client):
+        for k in ("rm:session:a:repeat:1", "rm:session:a:questions", "rm:session:ab:questions", "rm:other:a:x"):
+            await client.set(k, "1")
+        removed = await redis_cache.purge_sessions(["a"])
+        return removed, sorted(await client.keys("*"))
+    assert _with_valkey(body) == (2, ["rm:other:a:x", "rm:session:ab:questions"])

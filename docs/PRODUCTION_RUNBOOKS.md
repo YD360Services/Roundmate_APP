@@ -4,6 +4,16 @@
 - **Blueprint:** `render.yaml` deploys `roundmate-backend` (Web, also runs background jobs in-process; no separate worker service, for cost), `roundmate-kv` (Key Value), and `roundmate-db` (PostgreSQL 16).
 - **Deploy path:** push to `main` → GitHub Actions `backend-ci.yml` (ruff, mypy, Alembic on pgvector Postgres, pip-audit, pytest) → `deploy` job calls the Render deploy hook. `autoDeploy` is off; nothing deploys without green CI.
 - **Migrations:** every web process runs `alembic upgrade head` at startup in production/staging (`app/db/auto_migrate.py`), under a Postgres advisory lock so workers take turns. Render's Pre-Deploy Command needs a paid instance, so it is not used. A failed migration stops startup and Render keeps the previous deploy live; check the deploy logs for `[Migrations]`. Turn off with `MIGRATE_ON_STARTUP=false` if a Pre-Deploy Command is set up later. In production/staging the app never runs `create_all`; Alembic owns the schema. Migrations `0005`–`0007` are guarded (no-ops where objects already exist).
+- **Separate migration role (optional, recommended):** set `MIGRATION_DATABASE_URL` to the owner role and point `DATABASE_URL` at a role that can only read and write rows. As the owner, once:
+  ```sql
+  CREATE ROLE roundmate_app LOGIN PASSWORD '<generated>';
+  GRANT USAGE ON SCHEMA public TO roundmate_app;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO roundmate_app;
+  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO roundmate_app;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO roundmate_app;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO roundmate_app;
+  ```
+  Try it on staging first. Set `MIGRATION_DATABASE_URL` and deploy before switching `DATABASE_URL`.
 - **After every deploy:** `python backend/scripts/smoke_prod.py` (read-only; exit 0 = all checks pass). Its `ready` check fails when `/ready` reports `schema.status: pending` (the database is behind this build's Alembic head): run `alembic upgrade head`.
 - **Rollback Procedure:**
   1. Trigger Render Dashboard rollback to previous known-good commit SHA (code only; schema changes in `0005`–`0007` are additive and backward compatible).

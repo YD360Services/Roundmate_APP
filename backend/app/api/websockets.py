@@ -1905,6 +1905,9 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     timing_logged = False
     # LLD #17: one validator per client socket (it outlives ASR reconnects, so sequence continuity
     # is tracked across them). ?framing=rm1 = every frame carries sequence + capture timestamp.
+    from app.core.socket_events import parse_client_event
+    from app.core.traffic_limits import SocketGuard
+    guarded = SocketGuard(client_ws)   # one budget per client socket, also across ASR reconnects
     audio_validator = AudioFrameValidator(
         framed=(client_ws.query_params.get('framing') or '').lower() == 'rm1',
         pcm=raw_audio is not None,
@@ -1944,7 +1947,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                 async def browser_to_speechmatics():
                     try:
                         while True:
-                            msg = await client_ws.receive()
+                            msg = await guarded.receive()
                             if "bytes" in msg and msg["bytes"]:
                                 if live_state["paused"]:
                                     continue  # LLD #10: paused sessions send no audio to ASR
@@ -1956,13 +1959,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                     logger.info(f"[AudioValidator] Frame gap in {session_id}: expected {val_res.expected_sequence}, got {val_res.received_sequence}")
                                 await sm_ws.send(audio)
                             elif "text" in msg and msg["text"]:
-                                try:
-                                    data = json.loads(msg["text"])
-                                except ValueError:
-                                    continue
-                                if not isinstance(data, dict):
-                                    continue
-                                evt_name = data.get("event") or data.get("type") or data.get("action", "")
+                                evt_name, data = parse_client_event(msg["text"], session_id)
                                 if evt_name in LIFECYCLE_EVENTS:
                                     if await handle_ws_lifecycle_event(client_ws, session_id, principal, evt_name, live_state):
                                         try:
@@ -2068,7 +2065,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                     async def browser_to_deepgram():
                         try:
                             while True:
-                                msg = await client_ws.receive()
+                                msg = await guarded.receive()
                                 if "bytes" in msg and msg["bytes"]:
                                     if live_state["paused"]:
                                         continue  # LLD #10: paused sessions send no audio to ASR
@@ -2081,10 +2078,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                                     await dg_ws.send(audio)
                                 elif "text" in msg and msg["text"]:
                                     try:
-                                        data = json.loads(msg["text"])
-                                        if isinstance(data, dict):
-                                            evt_name = data.get("event") or data.get("type") or data.get("action", "")
-
+                                        evt_name, data = parse_client_event(msg["text"], session_id)
+                                        if evt_name:
                                             # 1. Answer Request over WebSocket (Unified Gateway)
                                             if evt_name in ("answer.request", "request_answer") and data.get("promote_only"):
                                                 # #27 for clients that stream answers over REST: return the provisional

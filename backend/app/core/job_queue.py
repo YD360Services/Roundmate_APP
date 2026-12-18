@@ -245,8 +245,10 @@ class JobQueueManager:
             return False
 
     async def _dead_letter(self, job: Job) -> None:
-        _job_metric("jobs.dead_lettered")
         """Keep the job for replay: in memory, and durably in Valkey (rm:arq:dlq) so a deploy doesn't lose it."""
+        _job_metric("jobs.dead_lettered")
+        from app.core.alerts import security_event
+        security_event("jobs_failed")
         self._failed_jobs[job.id] = job
         from app.cache.redis import redis_cache
         if redis_cache._redis_available and redis_cache._client:
@@ -307,7 +309,12 @@ class JobQueueManager:
                     try:
                         raw = await redis_cache._client.lmove(JOBS_KEY, PROCESSING_KEY, "LEFT", "RIGHT")
                     except Exception:
-                        raw = await redis_cache._client.lpop(JOBS_KEY)
+                        try:
+                            raw = await redis_cache._client.lpop(JOBS_KEY)
+                        except Exception as e:
+                            # Valkey is down: enqueue() is using the in-memory queue, so keep draining that one.
+                            logger.debug(f"[JobQueue:{worker_name}] Valkey unavailable ({type(e).__name__})")
+                            raw = None
                     if raw:
                         data = json.loads(raw)
                         try:
@@ -409,6 +416,7 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
             import uuid as _uuid
 
             purge_session_ids: list = []
+            owned_ids: Dict[str, List[str]] = {"resumes": [], "documents": [], "jds": []}
             if database.SessionLocal is not None:
                 async with database.SessionLocal() as db:
                     if user_id:
@@ -436,6 +444,10 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                             if email:
                                 await db.execute(delete(SupportTicket).where(SupportTicket.user_email == email))
                                 await db.execute(delete(Notification).where(Notification.user_email == email))
+                            # Their cached copies are keyed by document id, so note the ids before the rows go.
+                            for _name, _model in (("resumes", Resume), ("documents", KnowledgeDocument), ("jds", JobDescription)):
+                                _rows = await db.execute(select(_model.id).where(_model.user_id == uid_uuid))
+                                owned_ids[_name] = [str(r[0]) for r in _rows.all()]
                             await db.execute(delete(Resume).where(Resume.user_id == uid_uuid))
                             await db.execute(delete(KnowledgeDocument).where(KnowledgeDocument.user_id == uid_uuid))
                             await db.execute(delete(JobDescription).where(JobDescription.user_id == uid_uuid))
@@ -469,7 +481,8 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                             deleted_stores.append("object_storage")
                         await db.execute(delete(SourceProvenance).where(SourceProvenance.tenant_id == _owner))
                     if scope == "account" and user_id:
-                        from app.db.models import TokenLedger
+                        from app.db.models import IntelligenceConsent, TokenLedger
+                        await db.execute(delete(IntelligenceConsent).where(IntelligenceConsent.user_id == str(user_id)))
                         import hashlib as _hashlib
                         # Ledger rows stay for accounting, de-identified (no user link, no session link).
                         anon = "deleted:" + _hashlib.sha256(str(user_id).encode()).hexdigest()[:32]
@@ -483,16 +496,15 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                     await db.commit()
                     deleted_stores.append("postgres_all_user_data")
             # Ephemeral state for every deleted session (cache loss must not leave personal data behind).
-            from app.services.scoped_deletion import session_cache_keys
-            for sid in purge_session_ids:
-                for key in session_cache_keys(sid):
-                    await redis_cache.delete_cached_item(key)
+            from app.services.scoped_deletion import drop_session_caches, drop_user_caches
+            await drop_session_caches(purge_session_ids)
             if purge_session_ids:
                 deleted_stores.append("valkey_user_sessions")
             if user_id:
-                from app.cache.keys import K
-                for _k in [K.active_login(user_id), K.active_device(user_id), K.ws_count(user_id), *K.legacy_user_keys(user_id)]:
-                    await redis_cache.delete_cached_item(_k)
+                await drop_user_caches(str(user_id), owned_ids["resumes"], owned_ids["documents"], owned_ids["jds"])
+                if scope == "account":
+                    await redis_cache.delete_cached_item(f"rm:privacy:consent:{user_id}")
+                deleted_stores.append("valkey_user_documents")
         except Exception as e:
             # Raise so the queue retries (handlers are idempotent; LLD #48). Never report success on a partial delete.
             logger.error(f"[PrivacyDeletion] cleanup failed ({type(e).__name__}); will retry")

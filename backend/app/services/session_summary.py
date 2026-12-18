@@ -1,5 +1,6 @@
 """End-of-session summary generation. Moved out of app/api/sessions.py so the job queue no longer
 imports the HTTP layer (LLD #3 dependency direction: api -> services -> platform)."""
+from app.core.untrusted import DATA_REMINDER, DATA_RULE, defuse, fence
 from app.services.speaker_roles import display_label
 import uuid
 from typing import Optional
@@ -61,11 +62,13 @@ async def generate_session_summary_if_needed(session_id: uuid.UUID, db: AsyncSes
             return None
 
         summary_prompt = f"""
-Analyze the following interview preparation session for a {role} position at {company}.
+Analyze the following interview preparation session for a {defuse(role)} position at {defuse(company)}.
 Create a high-impact, professional summary and performance breakdown of the session.
 
 Session Transcript & Questions Log:
-{full_session_log}
+{fence("session_log", full_session_log)}
+
+{DATA_REMINDER}
 
 Please format the summary with the following clear markdown structure:
 ### 1. Executive Summary
@@ -80,7 +83,7 @@ Please format the summary with the following clear markdown structure:
 ### 4. Actionable Improvements & Next Steps
 - Constructive feedback on edge cases to cover, clearer explanations, and areas for improvement in future rounds.
 """
-        system_prompt = "You are a Principal Software Engineer and hiring manager. Generate an actionable, structured, professional markdown summary of this interview session."
+        system_prompt = "You are a Principal Software Engineer and hiring manager. Generate an actionable, structured, professional markdown summary of this interview session. " + DATA_RULE
         # Routed like live answers: scored chain (speed, errors, eval quality, price), circuit breakers, and each
         # outcome feeds the router's stats. Nothing canned: if every model fails, there is no summary.
         summary_text = ""

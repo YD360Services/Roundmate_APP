@@ -11,6 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from app.core.alerts import security_event
 from app.core.context import set_trace_id, set_tenant_id
 
 logger = logging.getLogger("roundmate.gateway")
@@ -70,6 +71,8 @@ class EnterpriseGatewayMiddleware(BaseHTTPMiddleware):
         method = request.method
         path = request.url.path
         
+        if status_code in (401, 403):
+            security_event("auth_denied")
         if status_code >= 400:
             logger.warning(
                 f"[Audit Error] {method} {path} status={status_code} "

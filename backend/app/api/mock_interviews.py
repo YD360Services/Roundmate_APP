@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
 import json
 import re
@@ -16,6 +16,7 @@ from app.core.deps import get_current_user
 from app.db.database import get_db
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.rate_limiter import rate_limit
+from app.core.untrusted import DATA_REMINDER, DATA_RULE, fence
 from app.db.models import User
 from app.pipeline.mock_interview import COMPANY_FOCUS
 
@@ -29,7 +30,7 @@ _TTS_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 
 
 class TTSRequest(BaseModel):
-    text: str
+    text: str = Field(..., max_length=4000)   # one spoken question; billed per character
     model: str = "aura-asteria-en"
 
 @router.post("/tts/speak")
@@ -83,6 +84,12 @@ class MockFirstQuestionRequest(BaseModel):
     interview_type: str = "Mixed"
     jd: str = ""
     model: str = ""
+
+def _setup(req: Any) -> str:
+    """Company, role, type and job description as fenced data (the job description is often pasted from a website)."""
+    return fence("interview_setup", f"Target Company: {req.company}\nTarget Role: {req.role}\n"
+                                    f"Interview Type: {req.interview_type}\nJob Description: {req.jd}")
+
 
 def extract_json(text: str) -> Optional[dict]:
     """Helper to parse raw or markdown JSON safely."""
@@ -231,13 +238,11 @@ async def mock_interview_first_question(req: MockFirstQuestionRequest, current_u
         "Generate a natural, engaging, and professional opening question for the candidate tailored specifically to the target company, target role, and job description.\n"
         + COMPANY_FOCUS + "\n"
         "Return a JSON object with exactly one field:\n"
-        "{\"question\": \"Your dynamic opening interview question here...\"}"
+        "{\"question\": \"Your dynamic opening interview question here...\"}\n" + DATA_RULE
     )
     prompt = (
-        f"Target Company: {req.company}\n"
-        f"Target Role: {req.role}\n"
-        f"Interview Type: {req.interview_type}\n"
-        f"Job Description: {req.jd}\n\n"
+        f"{_setup(req)}\n\n"
+        f"{DATA_REMINDER}\n\n"
         "Please generate a compelling opening question for this company and role."
     )
     # No canned opening question: fail over across providers, then 503/502.
@@ -256,19 +261,17 @@ async def mock_interview_feedback(req: MockFeedbackRequest, current_user: User =
         "4. \"next_question\": The next logical interview question, customized to the target company, target role, and the candidate's previous response.\n"
         + COMPANY_FOCUS + "\n"
         "Score and the suggested answer should also reflect what this company looks for in this role.\n\n"
-        "Do NOT return markdown formatting like ```json. Just return a raw JSON string."
+        "Do NOT return markdown formatting like ```json. Just return a raw JSON string.\n" + DATA_RULE
     )
 
     history_str = "\n\n".join([f"Q: {h.get('question', '')}\nA: {h.get('answer', '')}" for h in req.history])
     
     prompt = (
-        f"Target Company: {req.company}\n"
-        f"Target Role: {req.role}\n"
-        f"Interview Type: {req.interview_type}\n"
-        f"Job Description: {req.jd}\n\n"
-        f"Current Question: {req.question}\n"
-        f"Candidate's Answer: {req.user_answer}\n\n"
-        f"Previous Interview Conversation History:\n{history_str}\n\n"
+        f"{_setup(req)}\n\n"
+        f"Current Question:\n{fence('question', req.question)}\n"
+        f"Candidate's Answer:\n{fence('candidate_answer', req.user_answer)}\n\n"
+        f"Previous Interview Conversation History:\n{fence('interview_history', history_str)}\n\n"
+        f"{DATA_REMINDER}\n\n"
         f"Please evaluate the candidate's answer and generate score, feedback, suggested_answer, and next_question in JSON format."
     )
 
@@ -293,17 +296,15 @@ async def mock_interview_evaluate(req: MockEvaluateRequest):
         "Return a JSON response with exactly two fields:\n"
         "1. \"score\": An overall performance score from 0 to 100.\n"
         "2. \"summary\": A brief 2-sentence summary of overall interview performance and main area for improvement.\n\n"
-        "Do NOT return markdown like ```json. Just return raw JSON string."
+        "Do NOT return markdown like ```json. Just return raw JSON string.\n" + DATA_RULE
     )
 
     history_str = "\n\n".join([f"Q{i+1}: {h.get('question','')}\nA{i+1}: {h.get('answer','')}" for i, h in enumerate(req.history)])
     
     prompt = (
-        f"Target Company: {req.company}\n"
-        f"Target Role: {req.role}\n"
-        f"Interview Type: {req.interview_type}\n"
-        f"Job Description: {req.jd}\n\n"
-        f"Interview Transcript:\n{history_str}\n\n"
+        f"{_setup(req)}\n\n"
+        f"Interview Transcript:\n{fence('interview_history', history_str)}\n\n"
+        f"{DATA_REMINDER}\n\n"
         f"Evaluate the session and return the score (0-100) and summary in JSON format."
     )
 

@@ -1,0 +1,55 @@
+name: Security Scan
+
+# Runs on every push/PR, and weekly so newly published vulnerabilities are noticed without a code change.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: '.nvmrc'
+      - name: Install scanners
+        run: pip install "ruff>=0.6" "pip-audit>=2.7" "pytest>=8,<10"
+      - name: Secrets in tracked files
+        if: always()
+        run: python -m pytest backend/tests/test_no_secrets_in_repo.py -q --noconftest
+      - name: Risky code patterns (shell, eval, pickle, SQL strings, TLS checks off)
+        if: always()
+        run: ruff check backend/app --select S102,S103,S113,S202,S301,S302,S307,S323,S501,S506,S602,S604,S605,S608,S701
+      - name: Python dependencies
+        if: always()
+        run: pip-audit -r backend/requirements.txt
+      - name: Desktop app dependencies
+        if: always()
+        # Electron and the packaging tools are devDependencies, but Electron is most of what users install.
+        run: npm audit --audit-level=high
+
+      # The exact list of third-party parts in each release (checklist 62). Download it from the run page.
+      - name: Software parts list (SBOM)
+        if: always()
+        run: |
+          pip-audit -r backend/requirements.txt -f cyclonedx-json -o sbom-server.json || true
+          npm sbom --package-lock-only --sbom-format cyclonedx > sbom-desktop.json
+          test -s sbom-server.json && grep -q 'pkg:npm/electron@' sbom-desktop.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: sbom
+          path: sbom-*.json
+          retention-days: 90

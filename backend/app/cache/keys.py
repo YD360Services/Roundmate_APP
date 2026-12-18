@@ -131,4 +131,5 @@ def session_keys(session_id) -> list:
         K.recent_turns(session_id), K.context_summary(session_id), K.drain_checkpoint(session_id),
         K.metered_seconds(session_id), K.fence_epoch(session_id), K.fence_owner(session_id),
         K.lifecycle(session_id), K.session_seq(session_id),
+        f"rm:manifest:{session_id}",
     ] + K.legacy_session_keys(session_id)

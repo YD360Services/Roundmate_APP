@@ -154,8 +154,7 @@
       "updater.js",
       "frontend/**/*",
       "icon.ico",
-      "!**/*.env",
-      "!**/.env",
+      ".env",
       "stealth_keyhook.exe",
       "stealth_keyhook.cs",
       "!**/node_modules/*/{CHANGELOG.md,README.md,readme.md,readme}",
@@ -171,10 +170,13 @@
     ]
   },
   "devDependencies": {
-    "electron": "^40.10.6",
+    "electron": "^45.8.2",
     "electron-builder": "^26.15.3"
   },
   "dependencies": {
     "ws": "^8.21.3"
+  },
+  "overrides": {
+    "tar": "^8.0.2"
   }
 }
