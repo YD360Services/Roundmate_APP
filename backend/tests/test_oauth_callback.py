@@ -37,7 +37,8 @@ class _FakeGoogle:
         return httpx.Response(200, json={"access_token": "ya29.fake"})
 
     async def get(self, url, **kw):
-        return httpx.Response(200, json={"sub": GOOGLE_SUB, "email": EMAIL, "name": "Admin Person"})
+        return httpx.Response(200, json={"sub": GOOGLE_SUB, "email": EMAIL, "email_verified": True,
+                                         "name": "Admin Person"})
 
 
 async def _run(monkeypatch, existing_user: bool):

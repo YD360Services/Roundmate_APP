@@ -6,6 +6,7 @@ from typing import List, Optional
 import uuid
 from datetime import datetime, timedelta
 
+from app.core.alerts import send_alert
 from app.core.config import settings
 from app.core.deps import require_admin_user
 from app.db.database import get_db
@@ -58,7 +59,8 @@ async def add_admin(
     db.add(new_admin)
     await db.commit()
     
-    logger.info("Added a new admin")
+    logger.info("Added a new admin by admin_id=%s", admin.id)
+    send_alert(f"admin.added.{new_admin.id}", f"SECURITY: an admin was added (by admin id {admin.id})")
     return target_email
 
 @router.delete("/admins/{email}", status_code=status.HTTP_204_NO_CONTENT)
@@ -86,10 +88,12 @@ async def remove_admin(
             detail="Cannot remove the last admin"
         )
         
+    removed_id = admin_row.id
     await db.delete(admin_row)
     await db.commit()
     
-    logger.info("Removed an admin")
+    logger.info("Removed an admin by admin_id=%s", admin.id)
+    send_alert(f"admin.removed.{removed_id}", f"SECURITY: an admin was removed (by admin id {admin.id})")
     return None
 
 class UserPlanUpdate(BaseModel):

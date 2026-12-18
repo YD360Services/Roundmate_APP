@@ -19,6 +19,7 @@ from app.core.session_tokens import (
 )
 from app.core.deps import get_current_user, get_current_user_optional, _is_admin_email
 from app.core.security import decode_token_claims, revoke_token_jti
+from app.core.alerts import security_event
 from app.core.rate_limiter import rate_limit
 
 # Auth endpoints are unauthenticated by nature, so each has its own rate limit per client IP (per user once
@@ -518,7 +519,9 @@ async def get_sync_session(code: Optional[str] = None):
 # ─────────────────────────────────────────────────────────────────────────────
 
 import hashlib
+import secrets
 import urllib.parse
+from fastapi import Request
 from fastapi.responses import RedirectResponse
 
 # Typed config only (LLD #4): no ad-hoc .env scanning here.
@@ -556,6 +559,27 @@ def _safe_redirect_path(path) -> str:
     if chr(92) in path or any(ord(c) < 32 or ord(c) == 127 for c in path):
         return "/"
     return path
+
+
+# Login CSRF guard: /login puts a random nonce in `state` and in a cookie on this host; the callback only
+# continues when the same browser brings both back. One cookie per attempt, so parallel tabs work.
+_OAUTH_NONCE_RE = _re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+_OAUTH_NONCE_TTL_S = 600
+
+
+def _oauth_cookie(nonce: str) -> str:
+    return f"rm_oauth_{nonce}"
+
+
+def _is_deployed() -> bool:
+    return (settings.ENVIRONMENT or "local").lower() in ("production", "staging")
+
+
+def _same_browser(request: Request, nonce) -> bool:
+    """Enforced when deployed. Locally, login and callback often use different hosts (localhost/127.0.0.1)."""
+    if not _is_deployed():
+        return True
+    return isinstance(nonce, str) and bool(_OAUTH_NONCE_RE.match(nonce)) and _oauth_cookie(nonce) in request.cookies
 
 
 def _sign_payload(payload: dict) -> str:
@@ -605,7 +629,8 @@ async def google_oauth_login(
     origin = (frontend_origin or "").rstrip("/")
     if origin not in _OAUTH_ALLOWED_ORIGINS:
         origin = FRONTEND_BASE.rstrip("/")
-    state_data = json.dumps({"path": _safe_redirect_path(redirect_after), "origin": origin})
+    nonce = secrets.token_urlsafe(24)
+    state_data = json.dumps({"path": _safe_redirect_path(redirect_after), "origin": origin, "nonce": nonce})
     state_encoded = urllib.parse.quote(state_data)
 
     params = {
@@ -625,11 +650,16 @@ async def google_oauth_login(
     if hint and len(hint) <= 254 and _re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", hint):
         params["login_hint"] = hint
     google_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
-    return RedirectResponse(url=google_url, status_code=302)
+    response = RedirectResponse(url=google_url, status_code=302)
+    # Lax: the browser sends it on Google's top-level redirect back to us, but not on embedded requests.
+    response.set_cookie(_oauth_cookie(nonce), "1", max_age=_OAUTH_NONCE_TTL_S, path="/", httponly=True,
+                        secure=_is_deployed(), samesite="lax")
+    return response
 
 
 @router.get("/auth/google/callback", dependencies=_limit("oauth-callback", 30))
 async def google_oauth_callback(
+    request: Request,
     code: str | None = None,
     error: str | None = None,
     state: str | None = None,
@@ -643,9 +673,11 @@ async def google_oauth_callback(
     # Decode state: may be JSON {path, origin} or plain path string (legacy)
     frontend_url = FRONTEND_BASE.rstrip("/")
     redirect_path = "/"
+    nonce = None
     try:
         state_str = urllib.parse.unquote(state or "{}")
         state_data = json.loads(state_str)
+        nonce = state_data.get("nonce")
         redirect_path = _safe_redirect_path(state_data.get("path", "/"))
         origin = str(state_data.get("origin", "")).rstrip("/")
         # Exact-match allow-list: prefix checks would accept e.g. http://localhost.attacker.com
@@ -665,6 +697,11 @@ async def google_oauth_callback(
             url=f"{frontend_url}/?auth_error={error or 'cancelled'}",
             status_code=302,
         )
+
+    if not _same_browser(request, nonce):
+        logger.warning("OAuth callback rejected: sign-in was not started in this browser")
+        security_event("oauth_rejected")
+        return RedirectResponse(url=f"{frontend_url}/?auth_error=login_expired", status_code=302)
 
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         return RedirectResponse(
@@ -711,6 +748,11 @@ async def google_oauth_callback(
 
         if not email or not firebase_uid:
             return RedirectResponse(url=f"{frontend_url}/?auth_error=missing_user_info")
+        # Accounts are matched by email below, so an unverified address must never sign in (same as POST /auth/google).
+        if str(info.get("email_verified", "")).lower() not in ("true", "1"):
+            logger.warning("OAuth callback rejected: Google email is not verified")
+            security_event("oauth_rejected")
+            return RedirectResponse(url=f"{frontend_url}/?auth_error=email_not_verified")
 
         # 3. Upsert user in database
         user_repo = UserRepository(db)
@@ -756,10 +798,13 @@ async def google_oauth_callback(
         signed = _sign_payload(payload)
 
         sep = "&" if "?" in redirect_path else "?"
-        return RedirectResponse(
+        response = RedirectResponse(
             url=f"{frontend_url}{redirect_path}{sep}roundmate_auth_token={signed}&sutra_auth_token={signed}",
             status_code=302,
         )
+        if isinstance(nonce, str) and _OAUTH_NONCE_RE.match(nonce):
+            response.delete_cookie(_oauth_cookie(nonce), path="/")
+        return response
 
     except Exception as e:
         logger.exception(f"OAuth callback error: {e}")

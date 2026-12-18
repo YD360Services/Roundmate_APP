@@ -9,12 +9,42 @@ The webhook URL is a secret: it is never logged.
 import asyncio
 import logging
 import time
-from typing import Dict
+from collections import deque
+from typing import Deque, Dict, Tuple
 
 logger = logging.getLogger("roundmate.alerts")
 
 MIN_INTERVAL_S = 300.0  # at most one alert per key every 5 minutes
 _last_sent: Dict[str, float] = {}
+
+
+# Security events: one is normal (an expired token, a busy user), a burst is not. When `count` happen within
+# `window_s` in this process, one alert goes out (then at most one per MIN_INTERVAL_S). No ids, IPs or emails.
+SECURITY_THRESHOLDS: Dict[str, Tuple[int, float, str]] = {
+    "auth_denied": (200, 300.0, "requests refused with 401/403: possible credential guessing or probing"),
+    "rate_limited": (100, 300.0, "requests over their rate limit: possible flooding or cost abuse"),
+    "oauth_rejected": (10, 300.0, "Google sign-ins rejected: possible forged sign-in links"),
+}
+_security_events: Dict[str, Deque[float]] = {}
+
+
+def security_event(kind: str) -> bool:
+    """Count one security event; True when it crossed its threshold (logged, and alerted if a webhook is set)."""
+    count, window_s, meaning = SECURITY_THRESHOLDS[kind]
+    try:
+        from app.core.telemetry import metrics_registry
+        metrics_registry.incr(f"security.{kind}")
+    except Exception:
+        pass
+    now = time.monotonic()
+    events = _security_events.setdefault(kind, deque(maxlen=count))
+    events.append(now)
+    if len(events) < count or now - events[0] > window_s:
+        return False
+    events.clear()
+    logger.warning("[Security] %d+ %s within %d min", count, meaning, int(window_s // 60))
+    send_alert(f"security.{kind}", f"SECURITY: {count}+ {meaning} (within {int(window_s // 60)} min)")
+    return True
 
 
 def _webhook_url() -> str:
