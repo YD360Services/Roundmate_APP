@@ -1,0 +1,40 @@
+name: Security Scan
+
+# Runs on every push/PR, and weekly so newly published vulnerabilities are noticed without a code change.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - name: Install scanners
+        run: pip install "ruff>=0.6" "pip-audit>=2.7" "pytest>=8,<10"
+      - name: Secrets in tracked files
+        if: always()
+        run: python -m pytest backend/tests/test_no_secrets_in_repo.py -q --noconftest
+      - name: Risky code patterns (shell, eval, pickle, SQL strings, TLS checks off)
+        if: always()
+        run: ruff check backend/app --select S102,S103,S113,S202,S301,S302,S307,S323,S501,S506,S602,S604,S605,S608,S701
+      - name: Python dependencies
+        if: always()
+        run: pip-audit -r backend/requirements.txt
+      - name: Desktop app dependencies
+        if: always()
+        run: npm audit --omit=dev --audit-level=high
