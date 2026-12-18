@@ -433,6 +433,35 @@ class RedisCache:
         await self._incr_by(key, 1, ttl=30 * 86400)
         await self.purge_evidence(tenant_id)
 
+    async def purge_sessions(self, session_ids: List[str]) -> int:
+        """Delete every key under rm:session:{id}: for these sessions, including ones with a hash in the name
+        (earlier answers, routing records) that can't be listed up front. One SCAN pass, never KEYS."""
+        wanted = {str(s) for s in session_ids if s}
+        if not wanted:
+            return 0
+
+        def match(k: str) -> bool:
+            parts = k.split(":", 3)
+            return len(parts) == 4 and parts[0] == "rm" and parts[1] == "session" and parts[2] in wanted
+
+        removed = self._local_cache.delete_matching(match)
+        if self._redis_available and self._client:
+            try:
+                batch: List[str] = []
+                async for k in self._client.scan_iter(match="rm:session:*", count=500):
+                    k = k.decode() if isinstance(k, bytes) else k
+                    if match(k):
+                        batch.append(k)
+                    if len(batch) >= 500:
+                        removed += int(await self._client.delete(*batch))
+                        batch = []
+                if batch:
+                    removed += int(await self._client.delete(*batch))
+                self._on_ok()
+            except Exception as e:
+                self._on_error("purge_sessions", e)
+        return removed
+
     async def purge_evidence(self, tenant_id: Optional[str] = None) -> int:
         """Delete cached evidence for one tenant, or for everyone when tenant_id is None or "public"
         (shared chunks can be in any tenant's evidence). Uses SCAN, never KEYS. Returns keys removed."""

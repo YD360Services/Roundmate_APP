@@ -26,9 +26,27 @@ logger = logging.getLogger("roundmate.scoped_deletion")
 
 
 def session_cache_keys(session_id: str) -> List[str]:
-    """Every Valkey/cache key that holds per-session state."""
+    """Every nameable Valkey/cache key that holds per-session state."""
     from app.cache.keys import session_keys
     return session_keys(session_id)
+
+
+async def drop_session_caches(session_ids: List[str]) -> None:
+    """Remove all cached state of these sessions: the named keys, then anything else under their prefix."""
+    from app.cache.redis import redis_cache
+    await _drop_cache([key for sid in session_ids for key in session_cache_keys(sid)])
+    await redis_cache.purge_sessions(list(session_ids))
+
+
+async def drop_user_caches(user_id: str, resume_ids: List[str], document_ids: List[str], jd_ids: List[str]) -> None:
+    """Remove cached copies of a user's documents and the per-account pointers and login entries."""
+    from app.cache.keys import K
+    await _drop_cache([
+        *[K.resume_text(r) for r in resume_ids], *[f"resume:{r}" for r in resume_ids],
+        *[f"knowledge:{d}" for d in document_ids], *[f"jd:{j}" for j in jd_ids],
+        f"ctx:active_resume:{user_id}", f"jd:active:{user_id}",
+        K.active_login(user_id), K.active_device(user_id), K.ws_count(user_id), *K.legacy_user_keys(user_id),
+    ])
 
 
 async def _delete_embeddings(db: AsyncSession, source_types: List[str], source_id: str) -> int:
@@ -107,6 +125,6 @@ async def delete_session_cascade(db: AsyncSession, session_id: uuid.UUID) -> Dic
     await db.execute(update(AITokenUsage).where(AITokenUsage.session_id == sid).values(session_id=None))
     await db.delete(sess)  # ORM cascade: transcript_blocks, question_answers
     await db.flush()
-    await _drop_cache(session_cache_keys(sid))
+    await drop_session_caches([sid])
     counts["sessions"] = 1
     return counts
