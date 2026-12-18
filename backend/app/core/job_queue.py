@@ -24,6 +24,7 @@ PROCESSING_KEY = "rm:arq:processing"
 LEASE_KEY = "rm:arq:lease"            # hash job_id -> lease start (epoch s) for jobs in PROCESSING_KEY
 IDEMPOTENCY_PREFIX = "rm:arq:idem:"   # rm:arq:idem:{key} -> job_id, SET NX (LLD #48)
 IDEMPOTENCY_TTL_S = 7 * 24 * 3600
+DLQ_MAX_AGE_S = 30 * 24 * 3600
 LEASE_TIMEOUT_S = 15 * 60             # a job in processing longer than this is presumed orphaned (LLD #47)
 MAINTENANCE_INTERVAL_S = 5 * 60
 _LOCAL_IDEMPOTENCY_MAX = 10_000
@@ -197,10 +198,35 @@ class JobQueueManager:
     async def run_maintenance_once(self, now: Optional[float] = None) -> None:
         """Reap orphaned jobs, and enqueue the daily transcript retention purge (LLD #21) once per day."""
         await self.reap_stale_processing(now)
+        await self.prune_dead_letters(now)
         day = time.strftime("%Y-%m-%d", time.gmtime(now if now is not None else time.time()))
         if self._last_retention_day != day:
             await self.enqueue("transcript_retention", {}, idempotency_key=f"retention:{day}")
             self._last_retention_day = day
+
+    async def prune_dead_letters(self, now: Optional[float] = None) -> int:
+        """Failed jobs are kept for replay, but not forever: a payload can name a user. Drops entries older than
+        DLQ_MAX_AGE_S. A failed deletion request is never dropped, because somebody is still owed that deletion."""
+        from app.cache.redis import redis_cache
+        client = redis_cache._client if redis_cache._redis_available else None
+        if client is None:
+            return 0
+        cutoff = (now if now is not None else time.time()) - DLQ_MAX_AGE_S
+        old = []
+        try:
+            async for job_id, raw in client.hscan_iter(DLQ_KEY):
+                try:
+                    entry = json.loads(raw)
+                    if entry.get("job_type") != "privacy_deletion" and float(entry.get("dead_at") or 0) < cutoff:
+                        old.append(job_id)
+                except (ValueError, TypeError, AttributeError):
+                    old.append(job_id)   # unreadable: it could never be replayed
+            if old:
+                await client.hdel(DLQ_KEY, *old)
+        except Exception as e:
+            logger.warning(f"[JobQueue] dead-letter cleanup failed ({type(e).__name__})")
+            return 0
+        return len(old)
 
     async def _maintenance_loop(self) -> None:
         await asyncio.sleep(60)  # let startup finish first
@@ -412,7 +438,7 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                 SupportTicket,
                 User,
             )
-            from sqlalchemy import delete, select, update
+            from sqlalchemy import delete, func, select, update
             import uuid as _uuid
 
             purge_session_ids: list = []
@@ -442,8 +468,8 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                             # email itself never travels in the job payload.
                             email = (await db.execute(select(User.email).where(User.id == uid_uuid))).scalar_one_or_none()
                             if email:
-                                await db.execute(delete(SupportTicket).where(SupportTicket.user_email == email))
-                                await db.execute(delete(Notification).where(Notification.user_email == email))
+                                await db.execute(delete(SupportTicket).where(func.lower(SupportTicket.user_email) == email.strip().lower()))
+                                await db.execute(delete(Notification).where(func.lower(Notification.user_email) == email.strip().lower()))
                             # Their cached copies are keyed by document id, so note the ids before the rows go.
                             for _name, _model in (("resumes", Resume), ("documents", KnowledgeDocument), ("jds", JobDescription)):
                                 _rows = await db.execute(select(_model.id).where(_model.user_id == uid_uuid))

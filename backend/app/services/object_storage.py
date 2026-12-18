@@ -75,7 +75,16 @@ class ObjectStorageClient:
 
     @property
     def enabled(self) -> bool:
-        return bool(settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY)
+        return bool(settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY
+                    and self._endpoint_allowed())
+
+    @staticmethod
+    def _endpoint_allowed() -> bool:
+        """Resumes never travel unencrypted: production and staging accept only an https endpoint.
+        (At rest, R2 and S3 encrypt every object themselves, so no header is needed for that.)"""
+        endpoint = (settings.S3_ENDPOINT_URL or "").strip().lower()
+        return (not endpoint or endpoint.startswith("https://")
+                or (settings.ENVIRONMENT or "local").lower() not in ("production", "staging"))
 
     @property
     def memory_fallback(self) -> bool:

@@ -78,6 +78,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.services.company_directory": "interviews",
     "app.schemas.session": "interviews",
     "app.services.scoped_deletion": "interviews",
+    "app.services.data_export": "interviews",
     "app.services.session_lifecycle": "interviews",
     "app.services.session_cleanup": "interviews",
     "app.services.session_summary": "interviews",

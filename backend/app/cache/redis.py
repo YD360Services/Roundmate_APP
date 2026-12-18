@@ -18,6 +18,9 @@ from app.core.config import settings
 from app.cache.keys import K
 logger = logging.getLogger("roundmate.cache")
 
+CONNECT_TIMEOUT_S = 3.0
+COMMAND_TIMEOUT_S = 3.0   # no blocking commands are used, so every answer is due in milliseconds
+
 
 # ---------------------------------------------------------------------------
 # Bounded in-memory LRU store with per-entry TTL
@@ -106,7 +109,16 @@ class RedisCache:
         if redis_url:
             try:
                 import redis.asyncio as aioredis
-                self._client = aioredis.from_url(redis_url, decode_responses=True)
+                from redis.asyncio.retry import Retry
+                from redis.backoff import ConstantBackoff
+                # Without timeouts a cache that accepts connections but stops answering would hang every request
+                # that touches it. With them, the call fails within seconds and the in-process fallback answers.
+                self._client = aioredis.from_url(
+                    redis_url, decode_responses=True,
+                    socket_connect_timeout=CONNECT_TIMEOUT_S, socket_timeout=COMMAND_TIMEOUT_S,
+                    socket_keepalive=True, health_check_interval=30,
+                    retry=Retry(ConstantBackoff(0.05), 1),
+                )
                 await self._client.ping()
                 self._redis_available = True
                 logger.info("Connected to Valkey / Redis instance via REDIS_URL.")

@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.core.deps import get_current_user, PrincipalContext, get_principal_context
@@ -137,6 +138,22 @@ async def request_privacy_deletion(
     scheduled = await schedule_deletion(uid, principal.tenant_id, scope)
     return {"status": "scheduled", "scope": scope, "job_id": scheduled["job_id"],
             "request_id": scheduled["request_id"], "user_id": uid}
+
+
+@router.get("/privacy/export", response_class=StreamingResponse,
+            dependencies=[Depends(rate_limit(max_requests=5, window_seconds=3600, key_prefix="privacy-export"))])
+async def export_my_data(principal: PrincipalContext = Depends(get_principal_context)):
+    """Download everything we hold about you as one JSON file. Only ever your own data: there is no user id to pass."""
+    from app.db import database
+    from app.services.data_export import build_export, stream_file
+    async with database.SessionLocal() as db:
+        try:
+            file = await build_export(db, principal.user_id)
+        except LookupError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    name = f"roundmate-data-{datetime.utcnow():%Y-%m-%d}.json"
+    return StreamingResponse(stream_file(file), media_type="application/json", headers={
+        "Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store, private"})
 
 
 @router.get("/privacy/delete/{request_id}")
