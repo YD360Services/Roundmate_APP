@@ -99,7 +99,7 @@ async def is_admin(db: AsyncSession, email: Optional[str]) -> bool:
     if not clean:
         return False
     from app.db.models import AdminEmail
-    if (await db.execute(select(AdminEmail.id).where(AdminEmail.email.ilike(clean)))).first():
+    if (await db.execute(select(AdminEmail.id).where(func.lower(AdminEmail.email) == clean))).first():
         return True
     return clean in {e.strip().lower() for e in (settings.INITIAL_ADMIN_EMAILS or "").split(",") if e.strip()}
 

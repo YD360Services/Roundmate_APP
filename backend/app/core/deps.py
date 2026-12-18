@@ -1,7 +1,7 @@
 from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
 from typing import Optional
 import uuid
 import logging
@@ -113,7 +113,8 @@ async def user_is_admin(user: Optional[User], db: AsyncSession) -> bool:
     email = ((user.email if user else "") or "").strip().lower()
     if not email:
         return False
-    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(email)))
+    # Exact match, never LIKE: "_" and "%" are legal in email addresses and would match other admins' addresses.
+    result = await db.execute(select(AdminEmail).where(func.lower(AdminEmail.email) == email))
     if result.scalar_one_or_none() is not None:
         return True
     return _is_admin_email(email)

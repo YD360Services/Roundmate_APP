@@ -25,7 +25,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -144,7 +144,7 @@ async def require_admin_session(
         raise unauthorized
 
     email = user.email.lower().strip()
-    admin = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(email)))
+    admin = await db.execute(select(AdminEmail).where(func.lower(AdminEmail.email) == email))
     if admin.scalar_one_or_none() is None:
         # admin_emails is seeded lazily (GET /api/admins). Until then, fall back to the configured seed list.
         any_admin = await db.execute(select(AdminEmail.id).limit(1))
