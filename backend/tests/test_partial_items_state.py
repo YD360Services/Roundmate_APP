@@ -271,7 +271,7 @@ def test_context_is_fitted_to_the_token_budget_lowest_priority_first():
         "Explain Kafka?", resume_context="R" * 2000, transcript="T" * 8000, history="H" * 1000,
         token_budget=1000,
     )
-    assert "Explain Kafka?" in msg and msg.count("R") == 2000
+    assert "Explain Kafka?" in msg and "R" * 2000 in msg
     assert len(msg) <= 1000 * 4 + 400
     assert msg.count("T") < 8000
 

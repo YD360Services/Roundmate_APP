@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.untrusted import DATA_REMINDER, DATA_RULE, fence
 from app.db.models import MockInterviewState
 
 PLANNING, ASKING, WAITING, EVALUATING, ADAPT, SUMMARY, DONE = (
@@ -118,8 +119,8 @@ async def _transition(db: AsyncSession, row: MockInterviewState, expected_versio
 
 
 def _context(row: MockInterviewState) -> str:
-    return (f"Target Company: {row.company}\nTarget Role: {row.role}\nInterview Type: {row.interview_type}\n"
-            f"Job Description: {(row.jd or '')[:4000]}\n")
+    return fence("interview_setup", f"Target Company: {row.company}\nTarget Role: {row.role}\n"
+                                    f"Interview Type: {row.interview_type}\nJob Description: {(row.jd or '')[:4000]}") + "\n"
 
 
 # Shared by every mock prompt (state machine and the per-request endpoints): questions are about the target company,
@@ -139,28 +140,31 @@ COMPANY_FOCUS = (
 _QUESTION_SYSTEM = (
     "You are an interviewer at the target company running a live mock interview. Ask ONE question for the given "
     "topic (treat the topic as the theme of this round), building on the conversation so far. " + COMPANY_FOCUS +
-    " Return JSON with exactly one field: {\"question\": \"...\"}")
+    " Return JSON with exactly one field: {\"question\": \"...\"}. " + DATA_RULE)
 _PROBE_SYSTEM = (
     "You are an interviewer at the target company running a live mock interview. The candidate's last answer was "
     "weak. Ask ONE follow-up question on the same topic that gives them a fair chance to show depth (ask for "
     "specifics, a concrete example, or the trade-off they skipped), in the company's context. " + COMPANY_FOCUS +
-    " Return JSON with exactly one field: {\"question\": \"...\"}")
+    " Return JSON with exactly one field: {\"question\": \"...\"}. " + DATA_RULE)
 _EVAL_SYSTEM = (
     "You are an interviewer at the target company evaluating one answer in a mock interview. Score it 0-100 on "
     "structure, technical depth, clarity and evidence, and on how well it shows what this company looks for in this "
     "role (its values and bar, as publicly known; if unsure, the role and job description). The suggested answer "
     "should fit this company and role. Do not invent facts about the candidate or the company. Return JSON with "
     "exactly: {\"score\": int, \"feedback\": \"strengths and improvements\", \"suggested_answer\": \"how a strong "
-    "candidate would answer\"}")
+    "candidate would answer\"}. " + DATA_RULE)
 _SUMMARY_SYSTEM = (
     "You are a hiring manager at the target company evaluating a full mock interview. Judge readiness for this "
     "company's interview for this role. Return JSON with exactly: {\"score\": int 0-100, \"summary\": \"two "
-    "sentences: overall performance for this company and the main thing to improve\"}")
+    "sentences: overall performance for this company and the main thing to improve\"}. " + DATA_RULE)
 
 
 def _transcript(history: List[Dict[str, Any]]) -> str:
-    return "\n\n".join(f"Q{i + 1} ({h.get('topic', '')}): {h.get('question', '')}\nA{i + 1}: {h.get('answer', '')}"
-                       for i, h in enumerate(history[-8:]))
+    if not history:
+        return ""
+    return fence("interview_history", "\n\n".join(
+        f"Q{i + 1} ({h.get('topic', '')}): {h.get('question', '')}\nA{i + 1}: {h.get('answer', '')}"
+        for i, h in enumerate(history[-8:])))
 
 
 async def _ask(db: AsyncSession, row: MockInterviewState, generate: Generate, probe: bool) -> None:
@@ -170,7 +174,7 @@ async def _ask(db: AsyncSession, row: MockInterviewState, generate: Generate, pr
     before = row.version
     await _transition(db, row, before, state=ASKING)
     prompt = (_context(row) + f"\nTopic: {topic}\n\nConversation so far:\n{_transcript(_history(row)) or '(none)'}"
-              + ("\n\nAsk a follow-up on this topic." if probe else "\n\nAsk the question for this topic."))
+              + f"\n\n{DATA_REMINDER}" + ("\n\nAsk a follow-up on this topic." if probe else "\n\nAsk the question for this topic."))
     try:
         out = await generate("question", prompt, _PROBE_SYSTEM if probe else _QUESTION_SYSTEM, row.model or "")
     except BaseException:
@@ -213,8 +217,9 @@ async def answer(db: AsyncSession, row: MockInterviewState, version: int, text: 
     plan = json.loads(row.plan_json)
     topic = plan[row.round]
     await _transition(db, row, version, state=EVALUATING)
-    prompt = (_context(row) + f"\nTopic: {topic}\nQuestion: {row.current_question}\nCandidate's answer: {text}\n\n"
-              f"Earlier in this interview:\n{_transcript(_history(row)) or '(none)'}")
+    prompt = (_context(row) + f"\nTopic: {topic}\nQuestion:\n{fence('question', row.current_question or '')}\n"
+              f"Candidate's answer:\n{fence('candidate_answer', text)}\n\n"
+              f"Earlier in this interview:\n{_transcript(_history(row)) or '(none)'}\n\n{DATA_REMINDER}")
     try:
         ev = await generate("evaluation", prompt, _EVAL_SYSTEM, row.model or "")
     except BaseException:
@@ -255,7 +260,7 @@ async def finish(db: AsyncSession, row: MockInterviewState, version: int, genera
         raise InvalidTransition(row.state, "finish without answers")
     came_from = row.state
     await _transition(db, row, version, state=SUMMARY)
-    prompt = _context(row) + f"\nInterview transcript:\n{_transcript(history)}"
+    prompt = _context(row) + f"\nInterview transcript:\n{_transcript(history)}\n\n{DATA_REMINDER}"
     try:
         out = await generate("summary", prompt, _SUMMARY_SYSTEM, row.model or "")
     except BaseException:
