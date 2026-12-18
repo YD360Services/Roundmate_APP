@@ -52,6 +52,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.job_queue": "jobs",
     # identity: tokens, OAuth, principal resolution
     "app.api.auth": "identity",
+    "app.api.firebase_auth": "identity",
     "app.core.deps": "identity",
     "app.core.security": "identity",
     "app.core.session_tokens": "identity",
@@ -63,6 +64,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.api.support": "users",
     "app.api.tickets": "users",
     "app.services.entitlements": "users",
+    "app.services.receipt_email": "users",
     "app.services.plan_limits": "users",
     "app.services.support_assistant": "users",
     "app.services.product_guide": "users",
@@ -99,6 +101,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.schemas.resume": "candidate",
     "app.services.candidate_facts": "candidate",
     "app.services.candidate_memory": "candidate",
+    "app.services.practice_memory": "candidate",
     # knowledge: documents, chunks, embeddings, retrieval, interview intelligence
     "app.api.intelligence": "knowledge",
     "app.api.job_descriptions": "knowledge",

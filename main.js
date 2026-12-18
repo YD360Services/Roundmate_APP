@@ -1062,7 +1062,8 @@ function createWindow() {
         role_name: roleName,
         language: config?.language || 'English',
         audio_source: config?.audio_source || 'browser_tab_audio',
-        job_description_id: config?.job_description_id || null
+        job_description_id: config?.job_description_id || null,
+        live: true  // a live session starting now: the server charges its first 0.5 tokens here
       };
       const pathWithQuery = userId ? `/api/v1/sessions?user_id=${userId}` : '/api/v1/sessions';
       const { data, status } = await backendRequest('POST', pathWithQuery, payload);
@@ -2342,7 +2343,7 @@ const server = http.createServer((req, res) => {
           const accountData = JSON.parse(body || '{}');
           const accountPath = path.join(app.getPath('userData'), 'stealth_account.json');
           fs.writeFileSync(accountPath, JSON.stringify(accountData, null, 2), 'utf8');
-          console.log('[Stealth Server] Synchronized user account tokens on port 48999:', accountData);
+          console.log('[Stealth Server] Synchronized user account tokens on port 48999');
 
           if (mainWindow) {
             mainWindow.webContents.send('account-synced', accountData);
@@ -2563,7 +2564,7 @@ function applyDeepLinkConfig(deepLinkUrl) {
     try {
       const userPath = path.join(app.getPath('userData'), 'stealth_user.json');
       fs.writeFileSync(userPath, JSON.stringify(creds, null, 2), 'utf8');
-      console.log('[DeepLink] Saved stealth_user.json from deep link:', creds.email);
+      console.log('[DeepLink] Saved stealth_user.json from deep link');
     } catch (_) { }
 
     if (mainWindow && !mainWindow.isDestroyed()) {

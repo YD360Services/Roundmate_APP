@@ -9,7 +9,44 @@ from sqlalchemy import select
 from app.db.models import JobDescription, Resume, KnowledgeDocument, QuestionAnswer
 from app.db.repositories import ResumeRepository, JDRepository, KnowledgeRepository, QARepository
 from app.cache.redis import redis_cache
-from app.services.candidate_memory import CandidateMemoryStore, CandidateMemoryItem, candidate_memory_store
+from app.services.practice_memory import load_practice_answers, practice_context
+
+# Older web builds sent the candidate's practice answers inline in knowledge_content under this marker.
+CLIENT_PRACTICE_MARKER = "[CANDIDATE MOCK PRACTICE ANSWERS]:"
+# The web app's answer-language instruction (config/languages.ts getLanguagePromptDirective), one line.
+CLIENT_LANGUAGE_MARKER = "[CRITICAL MULTILINGUAL INSTRUCTION]:"
+_CLIENT_LANGUAGE_DIRECTIVE = re.compile(re.escape(CLIENT_LANGUAGE_MARKER) + r"[^\n]*")
+# A "doc_id:<ids>" / "prompt_id:<ids>" entry of knowledge_content (UUIDs, possibly comma-joined).
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_ID_ENTRY = re.compile(rf"(?:doc_id|prompt_id)\s*:\s*({_UUID}(?:\s*,\s*{_UUID})*)")
+_ANY_ID_ENTRY = re.compile(r"(?:doc_id|prompt_id)\s*:\s*[^|\s]*")   # non-UUID (local-only) ids, stripped from text
+
+
+def knowledge_selection(knowledge_content: Optional[str]) -> List[str]:
+    """The doc/prompt ids a request selected, sorted and lower-cased (order and spelling don't matter)."""
+    ids: set = set()
+    for m in _ID_ENTRY.finditer(knowledge_content or ""):
+        ids.update(v.strip().lower() for v in m.group(1).split(",") if v.strip())
+    return sorted(ids)
+
+
+# A pre-warmed packet is reused only if its partial question covers most of the final question's words and
+# almost all of its own words appear in it (the interviewer finished the same question).
+PREWARM_PARTIAL_IN_QUESTION = 0.8
+PREWARM_QUESTION_COVERED = 0.6
+
+
+def prewarm_packet_matches(packet: Dict[str, Any], question: str, knowledge_content: Optional[str]) -> bool:
+    """Whether a pre-warmed context packet was built for this question and this doc/prompt selection."""
+    from app.services.candidate_memory import tokenize_for_search
+    built_for = packet.get("for_question")
+    if not isinstance(built_for, str) or packet.get("selection") != knowledge_selection(knowledge_content):
+        return False
+    p, q = set(tokenize_for_search(built_for)), set(tokenize_for_search(question or ""))
+    if not p or not q:
+        return False
+    shared = len(p & q)
+    return shared / len(p) >= PREWARM_PARTIAL_IN_QUESTION and shared / len(q) >= PREWARM_QUESTION_COVERED
 
 logger = logging.getLogger("roundmate.context_orchestrator")
 
@@ -194,19 +231,33 @@ class ContextOrchestrator:
 
     async def get_session_knowledge_docs(self, user_id: Optional[uuid.UUID], knowledge_content: Optional[str], knowledge_repo: JDRepository) -> List[Dict[str, str]]:
         docs = []
+        # Older web builds append the candidate's practice answers last, under CLIENT_PRACTICE_MARKER. Drop that
+        # tail: practice answers now come from the server for the authenticated user (prepare_context), and
+        # client-held ones could belong to another account on the same browser.
+        if knowledge_content and CLIENT_PRACTICE_MARKER in knowledge_content:
+            knowledge_content = knowledge_content.split(CLIENT_PRACTICE_MARKER, 1)[0].strip() or None
+        # The web app also appends its answer-language instruction here. The language now reaches the system prompt
+        # from the request/session (prompt_builder.answer_language), so it is not reference-document text.
+        if knowledge_content and CLIENT_LANGUAGE_MARKER in knowledge_content:
+            knowledge_content = _CLIENT_LANGUAGE_DIRECTIVE.sub("", knowledge_content).strip() or None
         # If IDs format was sent: "doc_id:<id>|prompt_id:<id>|..." — the prefix is informational only,
         # the stored document_type decides whether a doc is a prompt. Older desktop builds join several
         # ids with commas inside one entry ("prompt_id:a,b|"), so split on commas too.
         if knowledge_content and ("doc_id:" in knowledge_content or "prompt_id:" in knowledge_content):
+            # Only "doc_id:<uuid>[,<uuid>...]" / "prompt_id:..." entries are ids, wherever they sit: the web app
+            # writes each id straight after that document's inline text ("...text\n\ndoc_id:<id>|"). The old
+            # split on "|"/":"/"," read the text as ids, so neither the id nor the text survived.
             ids: List[str] = []
-            for part in knowledge_content.split("|"):
-                key_val = part.split(":", 1)
-                if len(key_val) == 2:
-                    ids.extend(v.strip() for v in key_val[1].split(",") if v.strip())
+            for m in _ID_ENTRY.finditer(knowledge_content):
+                ids.extend(v.strip() for v in m.group(1).split(",") if v.strip())
             for val in dict.fromkeys(ids):  # de-duplicate, keep selection order
                 doc = await self._load_knowledge_doc(val, knowledge_repo, user_id)
                 if doc:
                     docs.append(doc)
+            # Inline text is a copy of the selected docs; use it only when no id resolved to a stored doc.
+            inline_text = _ANY_ID_ENTRY.sub("", _ID_ENTRY.sub("", knowledge_content)).replace("|", "\n").strip()
+            if not docs and inline_text:
+                docs.append({"name": "Reference Document", "type": "document", "content": inline_text})
         elif knowledge_content:
             docs.append({"name": "Reference Document", "type": "document", "content": knowledge_content})
         elif user_id:
@@ -350,40 +401,21 @@ class ContextOrchestrator:
         documents = [d for d in knowledge_docs if d["type"] != "prompt"]
 
         knowledge_list = []
-        candidate_memories_found: List[CandidateMemoryItem] = []
 
-        # Check if knowledge_docs contain structured candidate mock practice answers
-        for doc in documents:
-            content = doc.get("content", "")
-            if "[CANDIDATE MOCK PRACTICE ANSWERS]:" in content or "Prepared Answer:" in content:
-                segments = re.findall(r'Practice Q(?:\s*\(([^)]+)\))?:\s*(.*?)\s*->\s*Prepared Answer:\s*(.*?)(?=(?:Practice Q|\Z))', content, re.DOTALL)
-                for role_co, q, raw_a in segments:
-                    a = re.sub(r'[\|\s]+$', '', raw_a).strip()
-                    star = CandidateMemoryStore.parse_star_from_answer(a)
-                    metrics = CandidateMemoryStore.extract_metrics(a)
-                    candidate_memories_found.append(CandidateMemoryItem(
-                        topic=q.strip()[:80],
-                        company=role_co.split('@')[-1].strip() if role_co and '@' in role_co else "",
-                        role=role_co.split('@')[0].strip() if role_co and '@' in role_co else (role_co or ""),
-                        star=star,
-                        metrics=metrics,
-                        raw_text=f"Q: {q.strip()}\nA: {a.strip()}"
-                    ))
-
-        # Retrieve top 2-3 most relevant candidate memories for current question
-        if candidate_memories_found:
-            store = CandidateMemoryStore()
-            store.add_memories(candidate_memories_found)
-            top_memories = store.retrieve_top_memories(
+        # Dual-Loop: the candidate's own mock-interview answers, read server-side for the authenticated owner
+        # only (never from the request), so web, desktop and pre-warmed context all get the same practice answers.
+        if user_id is not None:
+            practice = practice_context(
+                await load_practice_answers(db, user_id),
                 query=" ".join(search_terms),
                 search_terms=search_terms,
-                max_items=3
             )
-            if top_memories:
-                knowledge_list.append(store.format_compact_context(top_memories))
+            if practice:
+                knowledge_list.append(practice)
 
-        # Only chunk and rank other reference documents if present
-        ref_docs = [d for d in documents if "[CANDIDATE MOCK PRACTICE ANSWERS]:" not in d.get("content", "")]
+        # Reference documents only. A practice block sent by an older client is ignored: practice answers come
+        # from the server above, and client-held ones could belong to another account on the same browser.
+        ref_docs = [d for d in documents if CLIENT_PRACTICE_MARKER not in d.get("content", "")]
         doc_chunks = []
         for doc in ref_docs:
             chunks = re.split(r'[\n\r\t]+', doc["content"])

@@ -37,7 +37,7 @@ def setup(monkeypatch):
     monkeypatch.setattr(ws_mod, "validate_ws_handshake", _allow)
     monkeypatch.setattr(ent, "mode", lambda: "shadow")
     monkeypatch.setattr(ws_mod.LiveSessionMeter, "load", slow("meter", 0))
-    monkeypatch.setattr(ws_mod.LiveSessionMeter, "_charge_next", _charge)
+    monkeypatch.setattr(ws_mod.LiveSessionMeter, "_settle", _charge)
     monkeypatch.setattr(pl, "limits_for_user", slow("limits", pl.PlanLimits("p")))
     monkeypatch.setattr(pl, "audio_seconds_used", slow("audio", 0))
     monkeypatch.setattr(ws_mod, "_restore_session_sequence", slow("restore"))

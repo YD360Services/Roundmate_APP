@@ -9,7 +9,7 @@ from app.routing.stats import MIN_OUTCOMES, MIN_SAMPLES, ModelStats
 
 logger = logging.getLogger(__name__)
 
-POLICY_VERSION = "route-2026-12-15.1"
+POLICY_VERSION = "route-2026-12-17.1"
 
 # Quality first, speed second (owner decision 2026-12-14). Lower total is better.
 # - Quality is the biggest term: (1 - quality) x W_QUALITY, quality from offline evals, else the built-in tier.
@@ -104,7 +104,8 @@ def passes_filters(model: str, provider: str, is_healthy: Callable[[str, str], b
 
 
 def hedge_after_ms(primary: ModelStats, backup: ModelStats, budget_ms: int) -> Optional[int]:
-    """When to start the backup: min(primary p95, budget - backup p50), never earlier than HEDGE_MIN_MS.
+    """When to start the backup: min(primary p95, budget - backup p50), but never before the primary's p50 or
+    HEDGE_MIN_MS.
     Without enough primary samples, HEDGE_DEFAULT_MS. None (no hedge) when the backup is measured as too slow to
     beat the budget (it would only add a paid call) or keeps failing."""
     if backup.samples >= MIN_SAMPLES and backup.ttft_p50_ms is not None and backup.ttft_p50_ms >= budget_ms - HEDGE_MIN_MS:
@@ -117,4 +118,9 @@ def hedge_after_ms(primary: ModelStats, backup: ModelStats, budget_ms: int) -> O
         at = primary.ttft_p95_ms
         if backup.samples >= MIN_SAMPLES and backup.ttft_p50_ms is not None:
             at = min(at, budget_ms - backup.ttft_p50_ms)
+        # Never before the primary's typical first token: a hedge covers slow tails, it doesn't replace a better
+        # (slower) model on ordinary answers or start a second paid call on most of them.
+        if primary.ttft_p50_ms is not None:
+            at = max(at, primary.ttft_p50_ms)
+        return int(max(HEDGE_MIN_MS, at))
     return int(max(HEDGE_MIN_MS, min(at, budget_ms)))

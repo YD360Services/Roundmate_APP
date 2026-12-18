@@ -6,12 +6,21 @@ import asyncio
 import json
 import urllib.parse
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.api.websockets as ws_mod
 from app.services.deepgram_service import DeepgramService
 from app.services.transcript_vocab import correct_transcript, is_software_role, keyterms
+
+
+@pytest.fixture(autouse=True)
+def _no_billing(monkeypatch):
+    """These socket tests use made-up sessions with no row to charge; billing is covered in test_entitlements.py."""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "off")
 
 
 def test_software_role_detection():

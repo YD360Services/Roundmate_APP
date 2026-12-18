@@ -50,8 +50,10 @@ function setup(backendUrl, respond) {
     input.listeners.input.forEach(fn => fn());
     await new Promise(r => setTimeout(r, 250));
   };
-  const rows = () => dropdown.children.map(r => r.children.map(c => c.textContent));
-  return { type, rows, fetched };
+  // Text of each row (name, domain); the logo box is checked separately.
+  const rows = () => dropdown.children.map(r => r.children.slice(1).map(c => c.textContent));
+  const logos = () => dropdown.children.map(r => (r.children[0].children[0] || {}).src || '');
+  return { type, rows, logos, fetched };
 }
 
 const ok = (companies) => ({ ok: true, json: async () => ({ companies }) });
@@ -80,4 +82,19 @@ test('offline: built-in matches only, no request', async () => {
 
 test('no third-party company API remains in the renderer', () => {
   assert.doesNotMatch(src, /clearbit/i);
+});
+
+test('rows show a logo like the web app and up to 8 companies', async () => {
+  const many = Array.from({ length: 10 }, (_, i) => ({ name: `Co ${i}`, domain: `co${i}.com` }));
+  many[0] = { name: 'CRED', domain: 'cred.club', logo: 'https://commons.wikimedia.org/x.png?width=64' };
+  many[1] = { name: 'NoSite', domain: '' };
+  many[2] = { name: 'Bad', domain: 'x.com"><script>', logo: 'javascript:alert(1)' };
+  const t = setup('https://api.example', () => ok(many));
+  await t.type('co');
+  assert.equal(t.rows().length, 8);
+  const logos = t.logos();
+  assert.equal(logos[0], 'https://commons.wikimedia.org/x.png?width=64');
+  assert.equal(logos[1], '');
+  assert.equal(logos[2], '');
+  assert.equal(logos[3], 'https://icons.duckduckgo.com/ip3/co3.com.ico');
 });

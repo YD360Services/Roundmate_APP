@@ -13,6 +13,8 @@ from app.services.ai_service import call_llm, failover_model_chain, record_model
 from app.core.errors import APIException
 from app.core.config import settings
 from app.core.deps import get_current_user
+from app.db.database import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.rate_limiter import rate_limit
 from app.db.models import User
 from app.pipeline.mock_interview import COMPANY_FOCUS
@@ -50,7 +52,9 @@ async def tts_speak(req: TTSRequest):
                 return Response(content=resp.content, media_type="audio/mp3")
             else:
                 logger.error(f"Deepgram TTS API error: status={resp.status_code}")
-                return Response(content=b"", status_code=resp.status_code)
+                # Never pass the provider's status through: a provider 401/403 (bad key) reached the web app as a
+                # 401 and was read as "your sign-in is no longer valid". Any upstream failure is a 502.
+                return Response(content=b"", status_code=502)
     except Exception as e:
         logger.error(f"Deepgram TTS request failed: {type(e).__name__}")
         return Response(content=b"", status_code=500)
@@ -216,8 +220,10 @@ def _parse_evaluation(data: Optional[dict]) -> Optional[Dict[str, Any]]:
 
 
 @router.post("/mock-interview/first-question")
-async def mock_interview_first_question(req: MockFirstQuestionRequest, current_user: User = Depends(get_current_user)):
+async def mock_interview_first_question(req: MockFirstQuestionRequest, current_user: User = Depends(get_current_user),
+                                        db: AsyncSession = Depends(get_db)):
     """Generates a dynamic, company and role-specific opening interview question using AI."""
+    await _enforce_free_mock_limit(db, current_user, legacy=True)
     from app.services.company_directory import remember_user_company
     await remember_user_company(req.company)          # an unknown typed company joins the suggestions
     system_prompt = (
@@ -326,9 +332,6 @@ async def normalize_memories(req: NormalizeMemoriesRequest):
 # sends only the candidate's answer and the version it last saw.
 
 from fastapi import status as _status  # noqa: E402
-from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
-
-from app.db.database import get_db  # noqa: E402
 
 
 def _parse_answer_eval(data: Optional[dict]) -> Optional[Dict[str, Any]]:
@@ -440,11 +443,18 @@ def _conflict(exc: Exception) -> HTTPException:
     return HTTPException(status_code=_status.HTTP_409_CONFLICT, detail=str(exc))
 
 
+async def _enforce_free_mock_limit(db: AsyncSession, current_user: User, *, legacy: bool = False) -> None:
+    from app.services import entitlements as ent
+    if not (await ent.check_mock_start(db, current_user, legacy=legacy)).ok:
+        raise HTTPException(status_code=402, detail=ent.MOCK_REFUSED_MESSAGE)
+
+
 @router.post("/mock-interview/sessions", status_code=_status.HTTP_201_CREATED, response_model=MockSessionView)
 async def mock_session_start(req: MockSessionStart, current_user: User = Depends(get_current_user),
                              db: AsyncSession = Depends(get_db)):
     """PLANNING -> ASKING -> WAITING. Returns the interview with its first question."""
     _require_state_machine()
+    await _enforce_free_mock_limit(db, current_user)
     from app.pipeline import mock_interview as sm
     from app.services.company_directory import remember_user_company
     await remember_user_company(req.company)          # an unknown typed company joins the suggestions
@@ -473,6 +483,9 @@ async def mock_session_answer(interview_id: str, req: MockSessionAnswer, current
         result = await sm.answer(db, row, req.version, req.answer, _state_machine_generator(current_user))
     except (sm.VersionConflict, sm.InvalidTransition) as exc:
         raise _conflict(exc)
+    # Dual-Loop: the next live answer should see this practice answer right away.
+    from app.services.practice_memory import invalidate_practice_answers
+    await invalidate_practice_answers(current_user.id)
     return {"evaluation": result, "interview": sm.view(row)}
 
 

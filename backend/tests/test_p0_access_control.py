@@ -119,7 +119,7 @@ def test_user_cannot_overwrite_reply_to_or_close_another_users_ticket():
         assert (await c.post("/api/v1/tickets/t-bob/reply", headers=_auth(ALICE_TOKEN),
                              json={"message": {"id": "m", "sender": "user", "text": "x", "time": "t"}})).status_code == 404
         assert (await c.patch("/api/v1/tickets/t-bob/status", json={"status": "Closed"},
-                              headers=_auth(ALICE_TOKEN))).status_code == 404
+                              headers=_auth(ALICE_TOKEN))).status_code in (403, 404)   # status changes are staff-only (403)
         async with S() as s:
             row = await s.get(SupportTicket, "t-bob")
             assert row.user_email == "bob@example.com" and row.status != "Closed" and row.messages_json == "[]"

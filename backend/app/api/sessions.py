@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any, List, Optional, Dict, Set
 from datetime import datetime
+import logging
 import uuid
 
 from app.db.database import get_db
@@ -13,6 +14,7 @@ from app.schemas.session import SessionCreate, SessionJDResponse, SessionUpdate,
 from app.services.company_directory import remember_user_company
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # Session state machine lives in app/services/session_lifecycle.py (LLD #10); these names stay for callers.
 from app.services import session_lifecycle as lifecycle  # noqa: E402
@@ -65,7 +67,12 @@ async def start_session(
                 pass
 
     session_name = payload.session_name or f"Mock Prep Session with {payload.company_name}"
-    
+    from app.services import entitlements as ent
+    charge_now = payload.live and ent.mode() == "enforce"
+    if charge_now and not (await ent.summary(db, current_user))["can_start_live_session"]:
+        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                            detail="Not enough session tokens to start a live session. Top up to continue.")
+
     session = await repo.create(
         session_name=session_name,
         company_name=payload.company_name,
@@ -79,6 +86,22 @@ async def start_session(
         await _save_session_jd(db, current_user, session, payload.job_description)
     await db.commit()
     await db.refresh(session)
+    if payload.live and ent.mode() != "off":
+        # Block 0 (0.5 tokens) is charged as the live session starts, whether or not a mic is ever turned on.
+        from app.db import database
+        try:
+            async with database.SessionLocal() as bill_db:
+                charged = await ent.settle_session(bill_db, str(current_user.id), str(session.id))
+        except Exception as e:
+            logger.error(f"[Entitlement] start charge failed ({type(e).__name__}); allowing session")
+            charged = ent.ChargeResult(True, "check_failed")
+        if not charged.ok and charge_now:
+            # Spent between the check above and this charge (another tab): don't leave an unpaid session.
+            from app.services.scoped_deletion import delete_session_cascade
+            await delete_session_cascade(db, session.id)
+            await db.commit()
+            raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                                detail="Not enough session tokens to start a live session. Top up to continue.")
     await remember_user_company(payload.company_name)
     if idempotency_key:
         from app.cache.redis import redis_cache

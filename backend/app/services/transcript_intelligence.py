@@ -355,7 +355,7 @@ class TranscriptIntelligenceEngine:
         domains = self.detect_categories(norm)
         if techs or any(d["domain"] not in ("Behavioral", "HR") for d in domains):
             add("technical", 0.9 if techs else 0.75)
-        if re.match(r"^(and |but |so |what about |how about |why |then )", norm) or re.search(r"(that|it|this|those)", norm[:40]) and len(norm.split()) < 12:
+        if re.match(r"^(and |but |so |what about |how about |why |then )", norm) or re.search(r"\b(that|it|this|those)\b", norm[:40]) and len(norm.split()) < 12:
             add("follow_up", 0.6)
         if not found:
             add("technical", 0.55)

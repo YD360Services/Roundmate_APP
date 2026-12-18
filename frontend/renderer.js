@@ -243,45 +243,8 @@ function normalizeUserId(value) {
   return trimmed;
 }
 
-async function syncUserEmail(email) {
-  if (!email) return;
-  try {
-    const base = (await window.electronAPI.getBackendUrl()) || 'https://round-mate-ai.onrender.com';
-    const res = await fetch(`${base}/api/v1/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        firebase_uid: `mock-uid-${email}`,
-        email: email,
-        name: email.split('@')[0],
-        is_mock: true
-      })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.id) {
-        USER_ID = data.id;
-        safeSetItem('stealth_user_id', USER_ID);
-        if (data.login_token) {
-          safeSetItem('stealth_login_token', data.login_token);
-        }
-        console.log('[Stealth Settings] User synchronized successfully. Mapped USER_ID:', USER_ID);
-        // Reload recent sessions if page is currently visible
-        if (typeof recentSessionsView !== 'undefined' && recentSessionsView && recentSessionsView.style.display !== 'none') {
-          loadRecentSessions();
-        }
-        // Reload user-specific resumes/docs dropdowns
-        if (typeof loadDropdowns === 'function') {
-          loadDropdowns();
-        }
-      }
-    } else {
-      console.warn('[Stealth Settings] User synchronization endpoint returned:', res.status);
-    }
-  } catch (err) {
-    console.error('[Stealth Settings] Failed to synchronize user email with backend:', err.message);
-  }
-}
+// The old syncUserEmail() posted /auth/google with is_mock and no Google token on every start; the backend
+// rejects that (401), so it never did anything. Sign-in is only via the browser relay / deep link now.
 
 // ── Offline 4-Layer Memory State ────────────────────────────────────────────────
 let offlineRecentQA = [];
@@ -2457,6 +2420,13 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
     }
   }
 
+  // Same as the web app: the directory's logo, else the site's icon from its domain. https only.
+  function companyLogoUrl(item) {
+    if (item && typeof item.logo === 'string' && item.logo.startsWith('https://')) return item.logo;
+    const domain = item && typeof item.domain === 'string' ? item.domain.trim().toLowerCase() : '';
+    return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain) ? `https://icons.duckduckgo.com/ip3/${domain}.ico` : '';
+  }
+
   function renderSuggestions(items) {
     currentSuggestions = items;
     activeIndex = -1;
@@ -2466,9 +2436,22 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
     }
 
     dropdownEl.innerHTML = '';
-    items.slice(0, 7).forEach((item, idx) => {
+    items.slice(0, 8).forEach((item, idx) => {
       const row = document.createElement('div');
       row.className = 'autocomplete-item interactive';
+      const logoBox = document.createElement('span');
+      logoBox.className = 'autocomplete-item-logo';
+      const logoUrl = companyLogoUrl(item);
+      if (logoUrl) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        img.addEventListener('error', () => { img.style.display = 'none'; });
+        img.src = logoUrl;
+        logoBox.appendChild(img);
+      }
+      row.appendChild(logoBox);
       // Names come from the company directory: set as text, never as HTML.
       const nameEl = document.createElement('span');
       nameEl.style.cssText = 'overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;';
@@ -2519,7 +2502,7 @@ function initCompanyAutocomplete(inputEl, dropdownEl, nextFocusEl) {
       const data = await res.json();
       const remote = (Array.isArray(data && data.companies) ? data.companies : [])
         .filter(r => r && typeof r.name === 'string' && r.name.trim())
-        .map(r => ({ name: r.name, domain: r.domain || '' }));
+        .map(r => ({ name: r.name, domain: r.domain || '', logo: typeof r.logo === 'string' ? r.logo : '' }));
       if (remote.length === 0) return;
       const merged = [];
       const seen = new Set();
@@ -2959,7 +2942,7 @@ if (window.electronAPI && window.electronAPI.getUserAccount) {
 // Live account sync listener
 if (window.electronAPI && window.electronAPI.onAccountSynced) {
   window.electronAPI.onAccountSynced((accountData) => {
-    console.log('[Desktop Renderer] Received live account sync:', accountData);
+    console.log('[Desktop Renderer] Received live account sync');
     if (accountData) {
       syncedDesktopAccount = accountData;
       if (typeof updateWizardView === 'function') updateWizardView();
@@ -6176,7 +6159,6 @@ async function loadAllSettings() {
     if (userEmailDisplay) {
       userEmailDisplay.textContent = savedEmail;
     }
-    await syncUserEmail(savedEmail); // Dynamically sync user ID
   } else {
     if (userEmailDisplay) {
       userEmailDisplay.textContent = 'premium@stealth.ai';
@@ -6319,7 +6301,7 @@ function applySyncedCredentials(data) {
   }
   if (!data || !data.email) return;
 
-  console.log('[Stealth Sync] Applying credentials:', data.email);
+  console.log('[Stealth Sync] Applying credentials');
   safeSetItem('stealth_user_email', data.email);
   if (data.token) safeSetItem('stealth_login_token', data.token);
   loadAccountDefaultModel();
@@ -6338,7 +6320,6 @@ function applySyncedCredentials(data) {
   if (userEmailDisplay) {
     userEmailDisplay.textContent = data.email;
   }
-  syncUserEmail(data.email);
   showSetupWizard();
   if (typeof updateWizardView === 'function') updateWizardView();
 }
@@ -6365,7 +6346,7 @@ function startBackendSyncPolling(syncCode) {
       if (res.ok) {
         const data = await res.json();
         if (data && data.success && data.email && data.token) {
-          console.log('[Stealth Sync] Successfully received credentials via backend relay:', data.email);
+          console.log('[Stealth Sync] Successfully received credentials via backend relay');
           applySyncedCredentials(data);
         }
       }

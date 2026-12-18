@@ -5,14 +5,15 @@ Billing / entitlement endpoints (option A).
                                session can start.
 - POST /billing/payu/confirm   credit a PayU purchase. The backend asks PayU itself (verify_payment)
                                whether the transaction succeeded; nothing the browser sends about
-                               the amount, plan or status is trusted. Credited once per txnid.
+                               the amount, plan or status is trusted. Credited once per txnid; the
+                               first credit emails a receipt (services/receipt_email.py).
 """
 import hashlib
 import logging
 import re
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,7 +57,8 @@ async def _payu_verify(txnid: str) -> dict:
 
 @router.post("/billing/payu/confirm")
 async def confirm_payu_purchase(
-    body: PayUConfirm, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    body: PayUConfirm, background: BackgroundTasks,
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     txnid = (body.txnid or "").strip()
     if not _TXNID_RE.match(txnid):
@@ -79,4 +81,12 @@ async def confirm_payu_purchase(
     credited = await ent.credit_plan_purchase(db, current_user, plan_id, external_ref=f"payu:{txnid}")
     await db.refresh(current_user)
     logger.info(f"[Billing] PayU purchase plan={plan_id} credited={credited} user_id={current_user.id}")
+    if credited:
+        # First credit of this txnid only, so a refresh or retry never sends a second receipt. After the response.
+        from app.services.receipt_email import send_payment_receipt
+        background.add_task(
+            send_payment_receipt, to_email=current_user.email or "", name=(current_user.name or "").strip(),
+            plan_id=plan_id, txnid=txnid, tokens_balance=float(current_user.tokens_balance or 0),
+            expires_at=current_user.subscription_expires_at,
+        )
     return {"credited": credited, "plan_id": plan_id, **(await ent.summary(db, current_user))}

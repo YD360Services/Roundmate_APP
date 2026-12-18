@@ -223,6 +223,55 @@ def resolve_mode(question: str, session_type: str = "") -> str:
     return "interview"
 
 
+# ── Answer language ─────────────────────────────────────────────────────────
+# Languages the web and desktop apps offer (codes and English names). Only these become a prompt rule, so a
+# free-text session field can never inject instructions.
+_LANGUAGE_NAMES = {
+    "hi": "Hindi", "te": "Telugu", "es": "Spanish", "fr": "French", "de": "German", "ja": "Japanese",
+    "zh": "Mandarin Chinese", "pt": "Portuguese", "ar": "Arabic", "ta": "Tamil", "kn": "Kannada", "mr": "Marathi",
+    "bn": "Bengali", "it": "Italian", "ko": "Korean", "ru": "Russian", "cs": "Czech", "da": "Danish",
+    "el": "Greek", "fi": "Finnish", "he": "Hebrew", "hu": "Hungarian", "id": "Indonesian", "nl": "Dutch",
+    "no": "Norwegian", "pl": "Polish", "ro": "Romanian", "sv": "Swedish", "th": "Thai", "tr": "Turkish",
+    "uk": "Ukrainian", "vi": "Vietnamese",
+}
+_LANGUAGE_ALIASES = {"mandarin": "zh", "chinese": "zh"}
+MATCH_INTERVIEWER = "match-interviewer"   # desktop "Auto / Multilingual"
+_ENGLISH = {"en", "english", "en-us", "en-gb", "en-in"}
+
+
+def answer_language(value: Optional[str]) -> Optional[str]:
+    """The language an answer must be written in, from a language code or English name (web sends both, desktop
+    and session rows hold either). None means English (the default): empty, English or anything unrecognised."""
+    v = (value or "").strip().lower()
+    if not v or v in _ENGLISH:
+        return None
+    if v in ("multi", "auto"):
+        return MATCH_INTERVIEWER
+    code = v.split("-")[0]
+    if code in _LANGUAGE_NAMES:
+        return _LANGUAGE_NAMES[code]
+    code = _LANGUAGE_ALIASES.get(v, "")
+    if code:
+        return _LANGUAGE_NAMES[code]
+    for name in _LANGUAGE_NAMES.values():
+        if v == name.lower():
+            return name
+    return None
+
+
+def language_rule(language: Optional[str]) -> str:
+    """System-prompt rule for a non-English answer; "" for English."""
+    if not language:
+        return ""
+    keep = ("Keep code, programming keywords, library, product and API names, and standard technical terms in their "
+            "usual English form.")
+    if language == MATCH_INTERVIEWER:
+        return ("ANSWER LANGUAGE: Write the answer in the language the interviewer is speaking in the transcript. "
+                + keep)
+    return (f"ANSWER LANGUAGE: The interview is in {language}. Write the entire answer in {language}, in natural "
+            f"spoken {language}. " + keep)
+
+
 # ── Prompt assembly ─────────────────────────────────────────────────────────
 
 def format_custom_prompts(custom_prompts: List[Dict[str, str]]) -> str:
@@ -243,8 +292,10 @@ def build_system_prompt(
     headline: bool = False,
     has_candidate_background: bool = True,
     prepare_followups: bool = False,
+    language: Optional[str] = None,
 ) -> str:
-    """`has_candidate_background=False` (no resume, notes or prepared answers in the context) adds an explicit
+    """`language` (from answer_language(); None = English) adds the ANSWER LANGUAGE rule.
+    `has_candidate_background=False` (no resume, notes or prepared answers in the context) adds an explicit
     no-invented-experience rule (LLD non-negotiables 2 and 3): the general rule alone was not enough, and with no
     background models filled the gap with made-up employers and projects.
     `prepare_followups=True` asks for follow-up notes after FOLLOWUP_MARKER; only for a caller that cuts them off
@@ -264,6 +315,7 @@ def build_system_prompt(
         sections.append(SPOKEN_STYLE if mode in ("hr", "introduction") else TECHNICAL_STYLE)
     else:
         sections.append(f"{CUSTOM_PROMPTS_HEADER}\n\n{custom_text}")
+    sections.append(language_rule(language))
     if output == "json":
         contract = OUTPUT_CONTRACT["json"]
     else:

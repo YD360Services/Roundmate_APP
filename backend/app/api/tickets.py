@@ -131,6 +131,14 @@ async def create_or_upsert_ticket(
         owner_email = _email(current_user)
         msgs = [_as_user_message(m, current_user) for m in payload.messages]
     msgs_json = json.dumps(msgs)
+    # Status and priority are the support team's: a user's request can't set them (a new ticket starts Open/Medium,
+    # an edit keeps what the team set).
+    if admin:
+        new_status, new_priority = payload.status, payload.priority
+    elif existing:
+        new_status, new_priority = existing.status, existing.priority
+    else:
+        new_status, new_priority = "Open", "Medium"
 
     if existing:
         existing.user_email = owner_email
@@ -138,8 +146,8 @@ async def create_or_upsert_ticket(
         existing.user_photo = payload.userPhoto
         existing.subject = payload.subject
         existing.category = payload.category
-        existing.status = payload.status
-        existing.priority = payload.priority
+        existing.status = new_status
+        existing.priority = new_priority
         existing.messages_json = msgs_json
         existing.updated_at = datetime.utcnow()
         await db.commit()
@@ -153,8 +161,8 @@ async def create_or_upsert_ticket(
             user_photo=payload.userPhoto,
             subject=payload.subject,
             category=payload.category,
-            status=payload.status,
-            priority=payload.priority,
+            status=new_status,
+            priority=new_priority,
             created_time=payload.createdTime,
             messages_json=msgs_json,
             created_at=datetime.utcnow(),
@@ -184,7 +192,7 @@ async def add_reply(
     message = payload.message.model_dump() if admin else _as_user_message(payload.message, current_user)
     msgs.append(message)
     ticket.messages_json = json.dumps(msgs)
-    if payload.status:
+    if payload.status and admin:
         ticket.status = payload.status
     elif message.get("sender") == "user":
         ticket.status = "Open"
@@ -201,6 +209,8 @@ async def update_status(
     db: AsyncSession = Depends(get_db)
 ):
     admin = await user_is_admin(current_user, db)
+    if not admin:
+        raise HTTPException(status_code=403, detail="Only the support team can change a ticket's status.")
     ticket = await _get_owned_ticket(ticket_id, current_user, admin, db)
 
     ticket.status = payload.status

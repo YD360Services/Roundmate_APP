@@ -32,6 +32,8 @@ services:
         value: "false"
       - key: DEEPGRAM_API_KEY
         sync: false
+      - key: RESEND_API_KEY          # payment receipt emails; unset = no receipts
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: ANTHROPIC_API_KEY

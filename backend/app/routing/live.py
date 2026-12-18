@@ -62,7 +62,10 @@ async def route_context(session_id: Optional[str], question: Optional[str], is_p
     record = await _get(_key(session_id, question))
     if record:
         model = str(record.get("model") or "")
-        if not is_provisional and bool(getattr(settings, "ROUTING_STICKY_PER_QUESTION", True)):
+        # Sticky only after a provisional answer (B.9: so it can be promoted). After a final answer the same question
+        # again means the user wanted a different answer, so it must not be pinned to the model that gave it.
+        if (not is_provisional and not record.get("final")
+                and bool(getattr(settings, "ROUTING_STICKY_PER_QUESTION", True))):
             ctx.sticky_model = model
         if (not is_provisional and record.get("final") and model
                 and time.time() - float(record.get("ts") or 0) < REGENERATE_WINDOW_S):

@@ -12,6 +12,9 @@ class SessionCreate(BaseModel):
     job_description: Optional[str] = Field(None, max_length=50000)
     language: Optional[str] = "English"
     audio_source: Optional[str] = "browser_tab_audio"
+    # True when a live session is starting now (web Launch, desktop start): its first token block is charged
+    # here. False for records saved after the fact (finished mock interviews, history sync), which cost nothing.
+    live: bool = False
 
 class SessionUpdate(BaseModel):
     status: Optional[str] = None

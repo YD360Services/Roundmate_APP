@@ -39,8 +39,7 @@
     "asarUnpack": [
       "node_modules/electron/**",
       "stealth_keyhook.exe",
-      "stealth_keyhook.cs",
-      "*.env"
+      "stealth_keyhook.cs"
     ],
     "directories": {
       "output": "dist_bin"
@@ -155,7 +154,8 @@
       "updater.js",
       "frontend/**/*",
       "icon.ico",
-      ".env",
+      "!**/*.env",
+      "!**/.env",
       "stealth_keyhook.exe",
       "stealth_keyhook.cs",
       "!**/node_modules/*/{CHANGELOG.md,README.md,readme.md,readme}",

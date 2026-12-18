@@ -81,7 +81,7 @@ def compute(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
 # Routing reasons worth counting in production: same model per question (sticky), scored vs cold-start order,
 # hedge armed, quality source. Prefix before ":" for the parameterised ones (hedge:900 -> hedge).
-REASON_KEYS = ("sticky", "sticky_unavailable", "scored", "static_order", "user_choice", "hedge", "no_hedge",
+REASON_KEYS = ("sticky", "sticky_unavailable", "sticky_skipped", "hedge_backup_moved", "scored", "static_order", "user_choice", "hedge", "no_hedge",
                "quality:measured", "quality:prior", "all_cooling")
 
 

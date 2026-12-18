@@ -104,13 +104,18 @@ class Settings(BaseSettings):
     CONTEXT_TOKEN_BUDGET: int = 6000
     # Entitlements (option A): server-side token balance + live-session metering.
     # "off" | "shadow" (meter + log, never block) | "enforce" (refuse/close when out of tokens).
-    # Stay on "shadow" until existing users' balances are on the server and the apps read them.
-    ENTITLEMENT_MODE: str = "shadow"
+    # "enforce" since 2026-12-18: purchases (PayU confirm) and admin edits credit the server balance, and the web app
+    # mirrors /billing/me once enforced (desktop gets it from the web sync). Set "shadow" in the env to stop blocking.
+    ENTITLEMENT_MODE: str = "enforce"
     LIVE_TOKEN_BLOCK_MINUTES: int = 30
     LIVE_TOKEN_BLOCK_COST: float = 0.5
     # A block after the first is charged only once the session runs this many seconds past the
     # half-hour mark, so a 60:30 meeting is 1 token, not 1.5.
     LIVE_TOKEN_GRACE_SECONDS: int = 60
+    # AI answers without a live session (resume analysis, end-of-session summary) for users who are not unlimited.
+    FREE_SESSIONLESS_ANSWERS_PER_DAY: int = 5
+    # Mock interviews per UTC day for users who are not unlimited (subscription/admin).
+    FREE_MOCK_INTERVIEWS_PER_DAY: int = 1
     PAYU_VERIFY_URL: str = "https://info.payu.in/merchant/postservice.php?form=2"
     
     # Security
@@ -168,6 +173,12 @@ class Settings(BaseSettings):
     # PayU Payment Gateway
     PAYU_KEY: str = ""
     PAYU_SALT: str = ""
+
+    # Payment receipts by email (services/receipt_email.py), sent through Resend. Unset key = receipts off.
+    # The From domain must be verified in Resend (SPF/DKIM records on roundmateai.com).
+    RESEND_API_KEY: str = ""
+    RECEIPT_EMAIL_FROM: str = "RoundMate AI <receipts@roundmateai.com>"
+    RECEIPT_REPLY_TO: str = "support@roundmateai.com"
     
     # Standard Production Real Model Identifiers
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
@@ -219,6 +230,9 @@ class Settings(BaseSettings):
     GOOGLE_OAUTH_REDIRECT_URI: str = "http://localhost:8000/api/auth/google/callback"
     FRONTEND_URL: str = "http://localhost:5173"
     OAUTH_ALLOWED_ORIGINS: str = ""  # extra frontends allowed to receive the signed login token
+    # Firebase Authentication project whose ID tokens /auth/firebase accepts (Google, GitHub, Microsoft, email +
+    # password). The project ID is public (it is in the web app's Firebase config), not a secret.
+    FIREBASE_PROJECT_ID: str = "roundmate-ai"
 
     # Provider SDK limits for every LLM call (LLD #41): read timeout per request and retry cap.
     # LLD #58. Both are secrets; empty = off. METRICS_SCRAPE_TOKEN enables GET /metrics (Bearer token, for a

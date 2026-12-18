@@ -13,6 +13,13 @@ from app.services.deepgram_service import DeepgramService, normalize_speechmatic
 from app.services.speaker_roles import SpeakerLabeler, display_label, majority_speaker, socket_role
 
 
+@pytest.fixture(autouse=True)
+def _no_billing(monkeypatch):
+    """These socket tests use made-up sessions with no row to charge; billing is covered in test_entitlements.py."""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "off")
+
+
 def test_socket_role_from_channel_and_role():
     assert socket_role("mic", None) == "you"
     assert socket_role("mic", "interviewer") == "interviewer"   # interviewer in the same room, on the mic

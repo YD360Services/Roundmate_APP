@@ -24,6 +24,39 @@ _FOLD = {
 }
 _LONG_QUESTION_WORDS = 25
 
+# Strong wording the shared classifier misses (measured on the typed golden items: 34/48 before these rules).
+# Checked before its labels, for routing only; transcript_intelligence itself is unchanged.
+import re  # noqa: E402
+
+_BEHAVIORAL = re.compile(
+    r"\b(tell me about (a|an|the|your) (time|situation|moment|occasion|most|biggest|hardest|toughest|project you)"
+    r"|describe (a|an) (time|situation|moment|occasion)|give (me )?an example of (a|an) (time|situation)"
+    r"|have you ever|walk me through (a|an) (time|situation)"
+    r"|how do you (handle|deal with|manage|approach) (a|an) (teammate|colleague|coworker|co-worker|manager"
+    r"|conflict|disagreement|deadline|stakeholder|difficult)"
+    r"|what would you do if (a|an|your) (teammate|colleague|manager|stakeholder)"
+    r"|why do you want to (leave|join|work)|why (are you|did you) (leaving|leave)|why should we hire you"
+    r"|where do you see yourself|what are your (greatest )?(strengths|weaknesses)|salary expectations?"
+    r"|tell me about yourself|introduce yourself)\b")
+_CODING = re.compile(
+    r"\b(write (a|an) (function|program|method|class|query|script)|implement (a|an)? ?\w+ (function|algorithm|method)"
+    r"|given (an?|two|the) (array|string|list|linked list|binary tree|tree|graph|matrix|integer|number)"
+    r"|(array|list) of (integers|numbers|strings)|substring|subarray|subsequence"
+    r"|(merge|reverse|invert|flatten|traverse|balance|sort)\w* (a |an |the |two |k )?(sorted )?(singly |doubly )?"
+    r"(linked lists?|binary (search )?trees?)"
+    r"|kth (largest|smallest)|anagrams?|palindromes?|two (numbers|sum)|shortest path|cycle in (a|an) \w* ?graph"
+    r"|coin change|knapsack|dynamic programming|serialize and deserialize|time complexity|space complexity"
+    r"|what is the complexity|big[- ]o|race condition|reverse (a|an|the) (string|list|array|linked list))\b")
+
+
+def _wording_type(question: str) -> Optional[str]:
+    low = (question or "").lower()
+    if _BEHAVIORAL.search(low):
+        return "behavioral"
+    if _CODING.search(low):
+        return "coding"
+    return None
+
 
 def _classify(question: str) -> Tuple[str, str, bool]:
     """(routing type, difficulty, is a follow-up by its own wording)."""
@@ -35,7 +68,8 @@ def _classify(question: str) -> Tuple[str, str, bool]:
     norm = te.normalize(question)
     difficulty = te.estimate_difficulty(result.get("technologies") or [], te.detect_intent(norm),
                                         te.extract_keywords(norm))
-    return _FOLD.get(primary, "conceptual"), difficulty, result.get("primary_label") == "follow_up"
+    qtype = _wording_type(question) or _FOLD.get(primary, "conceptual")
+    return qtype, difficulty, result.get("primary_label") == "follow_up"
 
 
 def question_profile(question: str, previous_question: Optional[str] = None) -> Tuple[str, str]:

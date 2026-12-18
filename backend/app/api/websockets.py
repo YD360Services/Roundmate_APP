@@ -266,6 +266,7 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
     from app.services.context_service import build_session_context
     from app.services.prompt_builder import (
         build_system_prompt, build_context_message, resolve_mode, session_type_from_name, has_candidate_background,
+        answer_language,
     )
     async with SessionLocal() as db_session:
         sid = uuid.UUID(session_id) if len(session_id) == 36 else None
@@ -273,7 +274,8 @@ async def _build_generation_inputs(session_id: str, question: str, model: Option
         ctx_dict = await build_session_context(session_id=sid, latest_question=question, db=db_session, session=sess_obj)
     mode = resolve_mode(question, session_type_from_name(getattr(sess_obj, "session_name", "")))
     sys_prompt = build_system_prompt(mode, ctx_dict.get("custom_prompts") or [], output="text", headline=False,
-                                     has_candidate_background=has_candidate_background(ctx_dict))
+                                     has_candidate_background=has_candidate_background(ctx_dict),
+                                     language=answer_language(getattr(sess_obj, "language", None)))
     # The most recent end of the interview transcript goes in too (same cap as the REST path).
     from app.cache.redis import redis_cache as _rc
     transcript_chars = int(getattr(settings, "LIVE_TRANSCRIPT_CHARS", 3000) or 0)
@@ -1420,67 +1422,50 @@ async def _close_gap(gap_id: Any, started_at: float) -> None:
 
 
 class LiveSessionMeter:
-    """Meters connected live time per session against the user's server-side entitlement.
+    """Charges a live session's time against the user's server-side entitlement while its socket is open.
 
-    Block k (LIVE_TOKEN_BLOCK_COST tokens for LIVE_TOKEN_BLOCK_MINUTES) is charged once the
-    session's metered time reaches k blocks; block 0 at start. Metered seconds live in Valkey
-    (`rm:session:{id}:metered_s`) and charges in token_ledger (unique per session+block), so
-    reconnects, drains and other workers continue the same meter instead of charging again.
-    In "shadow" mode a failed charge is only logged and counted; in "enforce" it ends the session.
+    The session is charged by its own clock (entitlements.settle_session): block 0 when it starts, then one
+    LIVE_TOKEN_BLOCK_COST block per LIVE_TOKEN_BLOCK_MINUTES (after the grace minute), whether or not audio
+    is flowing. Charges are unique per session+block in token_ledger, so reconnects, drains, answers and
+    other workers settle the same blocks instead of charging again. Connected seconds are still counted in
+    Valkey (`rm:session:{id}:metered_s`) for usage, not for billing.
+    In "shadow" mode a failed charge is only logged; in "enforce" it ends the session.
     """
     TICK_S = 30
 
     def __init__(self, user_id: str, session_id: str):
         self.user_id, self.session_id = user_id, session_id
         self.key = f"rm:session:{session_id}:metered_s"
-        self.paid = 0
         self.unlimited = False
         self._last = time.monotonic()
 
-    async def _charge_next(self) -> bool:
+    async def _settle(self) -> bool:
         from app.db import database
         from app.services import entitlements as ent
         from app.core.telemetry import metrics_registry
         async with database.SessionLocal() as db:
-            res = await ent.charge_live_block(db, self.user_id, self.session_id, self.paid)
+            res = await ent.settle_session(db, self.user_id, self.session_id)
         if res.reason == "unlimited":
             self.unlimited = True
             return True
         if res.ok:
-            self.paid += 1
-            metrics_registry.incr("entitlement.blocks_charged" if res.reason == "charged" else "entitlement.blocks_reused")
+            if res.reason == "charged":
+                metrics_registry.incr("entitlement.blocks_charged")
             return True
         metrics_registry.incr("entitlement.insufficient_tokens")
-        logger.info(f"[Entitlement] {ent.mode()}: insufficient tokens user_id={self.user_id} block={self.paid}")
-        if ent.mode() == "shadow":
-            # Shadow never blocks: count the block as unpaid and move on, so the next attempt is
-            # the next half hour, not every tick.
-            self.paid += 1
+        logger.info(f"[Entitlement] {ent.mode()}: insufficient tokens user_id={self.user_id} reason={res.reason}")
         return False
 
     async def load(self) -> int:
-        """Reads only, nothing charged: blocks already paid for this session (DB) and its metered
-        seconds (Valkey), fetched together. Safe to start before the other connect checks."""
-        from app.db import database
-        from app.services import entitlements as ent
-
-        async def _paid() -> int:
-            async with database.SessionLocal() as db:
-                return await ent.paid_blocks(db, self.session_id)
-
-        paid, used = await asyncio.gather(_paid(), redis_cache._get(self.key))
-        self.paid = paid
-        return int(used or 0)
+        """Kept for the connect path, which starts it alongside the other checks: nothing to preload now."""
+        return 0
 
     async def open(self, loaded: "Optional[asyncio.Task[int]]" = None) -> bool:
-        """Charge whatever is due at connect (block 0 for a new session). False = not entitled.
-        `loaded` is a load() already started by the caller, so its lookups overlap other checks."""
-        from app.services import entitlements as ent
+        """Settle whatever the session's time has made due (block 0 for a new session). False = not entitled."""
         try:
-            used = await (loaded if loaded is not None else self.load())
-            if used >= ent.block_due_at(self.paid):
-                return await self._charge_next()
-            return True
+            if loaded is not None:
+                await loaded
+            return await self._settle()
         except Exception as e:
             # Billing must not take the live path down: fail open, but loudly.
             logger.error(f"[Entitlement] check failed ({type(e).__name__}); allowing session")
@@ -1497,12 +1482,9 @@ class LiveSessionMeter:
         from app.services import entitlements as ent
         while True:
             await asyncio.sleep(self.TICK_S)
-            if self.unlimited:
-                await self.flush()
-                continue
             try:
-                used = await self.flush()
-                if used < ent.block_due_at(self.paid) or await self._charge_next():
+                await self.flush()
+                if self.unlimited or await self._settle():
                     continue
             except Exception as e:
                 logger.error(f"[Entitlement] meter tick failed ({type(e).__name__})")

@@ -202,12 +202,17 @@ class CandidateMemoryStore:
             body_overlap = len(q_tokens & body_tokens)
             score += min(body_overlap * 0.5, 4.0)
 
+            # Only memories that actually relate to the question qualify; the metrics and practice-score
+            # bonuses below rank relevant memories but must never make an unrelated one qualify.
+            relevance = score - (min(len(item.metrics), 3) * 0.5 if item.metrics else 0.0)
+            if relevance < 1.0:
+                continue
+
             # Prioritize higher scoring mock interview answers
             if item.score:
                 score += (item.score / 100.0)
 
-            if score > 0.5:
-                scored.append((score, item))
+            scored.append((score, item))
 
         scored.sort(key=lambda x: x[0], reverse=True)
         return [item for _, item in scored[:max_items]]

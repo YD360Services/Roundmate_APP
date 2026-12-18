@@ -17,7 +17,9 @@ Rules (LLD #10, #41, #43):
 - Target B.4: quality is looked up per question type (coding / design / behavioral / conceptual) and nudged by
   online signals (B.5); a hard question is scored against 1.3x the speed budget.
 - Target B.9: the final answer of a question reuses the model that answered its provisional answer while that
-  model is healthy (sticky), so the provisional answer can be promoted.
+  model is healthy and its quality is within STICKY_QUALITY_MARGIN of the best (sticky), so the provisional
+  answer can be promoted. A clearly better model wins instead (quality over speed).
+- If the first backup can't win a hedge race, the best backup that can is raced instead.
 - Target B.12: a share of sessions (stable per session) can run a canary policy with its own version.
 """
 import random
@@ -31,6 +33,10 @@ from app.routing.quality import UNKNOWN_QUALITY, QualityStore, quality_store
 from app.routing.stats import MIN_SAMPLES, RouteStats, route_stats
 
 MAX_BACKUPS = 3   # primary + 3: enough to cover one provider outage plus a rate-limited second
+# Sticky (B.9) only while the provisional answer's model answers about as well as the best healthy model: a near-tie
+# in quality, the same margin within which speed may decide (owner rule: quality over speed). The provisional answer
+# runs on a 600 ms budget, so it usually goes to a fast model; the final answer must not inherit that trade-off.
+STICKY_QUALITY_MARGIN = 0.10
 VARIED_TASKS = (LIVE_ANSWER, LIVE_PROVISIONAL)   # tasks where auto mode spreads questions over good models
 
 
@@ -104,7 +110,7 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
         reasons.append("user_choice")
         rest = [m for m in healthy if m != requested]
         ordered = [requested, *_rank(rest, features, seen, st, qs, cost_of, policy)]
-    elif sticky and sticky in healthy:
+    elif sticky and sticky in healthy and _sticky_close_enough(sticky, healthy, features, st, qs):
         # Same model as this question's provisional answer, so that answer can be promoted (B.9).
         reasons.append("sticky")
         rest = [m for m in healthy if m != sticky]
@@ -113,7 +119,7 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
         if requested:
             reasons.append("user_choice_unavailable")
         if sticky:
-            reasons.append("sticky_unavailable")
+            reasons.append("sticky_unavailable" if sticky not in healthy else "sticky_skipped:quality")
         scored = _scored(healthy, features, seen, st, qs, cost_of, policy)
         ranked = [m for _, m in scored]
         reordered = bool(ranked and seen and ranked[0] != next((m for m in seen if m in healthy), None))
@@ -144,9 +150,34 @@ def route(features: RouteFeatures, provider_of: Callable[[str], str],
     hedge: Optional[int] = None
     if hedging and features.task == LIVE_ANSWER and backups and backups[0] not in unhealthy:
         hedge = hedge_after_ms(st.get(primary), st.get(backups[0]), features.latency_budget_ms)
+        if not hedge:
+            # The first backup is too slow (or failing) to win a race. Race the best healthy backup that can, so a
+            # good-but-slow-tailed primary (e.g. Sonnet) still gets its late first tokens covered. The others keep
+            # their order as failovers.
+            for i, b in enumerate(backups[1:], start=1):
+                if b in unhealthy:
+                    break
+                at = hedge_after_ms(st.get(primary), st.get(b), features.latency_budget_ms)
+                if at:
+                    backups = [b, *backups[:i], *backups[i + 1:]]
+                    hedge = at
+                    reasons.append("hedge_backup_moved")
+                    break
         reasons.append(f"hedge:{hedge}" if hedge else "no_hedge:backup_slow_or_failing")
     return RoutePlan(primary=primary, backups=tuple(backups), reasons=tuple(reasons), hedge_after_ms=hedge,
                      task=features.task, policy_version=policy.version)
+
+
+def _sticky_close_enough(sticky: str, healthy: List[str], features: RouteFeatures, st: RouteStats,
+                         qs: Optional[QualityStore]) -> bool:
+    """The sticky model's quality is within STICKY_QUALITY_MARGIN of the best healthy model's (no quality data: yes)."""
+    if qs is None:
+        return True
+    mine = _quality(qs, st, features, sticky)
+    best = max((q for q in (_quality(qs, st, features, m) for m in healthy) if q is not None), default=None)
+    if mine is None or best is None:
+        return True
+    return best - mine <= STICKY_QUALITY_MARGIN + 1e-9
 
 
 def _rank(models: List[str], features: RouteFeatures, static: List[str], st: RouteStats,

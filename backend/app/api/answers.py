@@ -16,7 +16,7 @@ from app.db.repositories import QARepository, SessionRepository
 from app.core.deps import get_current_user, verify_session_ownership, _is_admin_email
 from app.schemas.answer import AnswerRequest, AnswerResponse
 from app.services.context_service import build_session_context, role_info_for
-from app.services.context_orchestrator import context_orchestrator
+from app.services.context_orchestrator import context_orchestrator, knowledge_selection, prewarm_packet_matches
 from app.services.ai_service import (
     call_gemini,
     call_llm,
@@ -36,6 +36,7 @@ from app.services.prompt_builder import (
     FollowupSplitter,
     resolve_mode,
     session_type_from_name,
+    answer_language,
 )
 from app.cache.redis import redis_cache
 from app.core.rate_limiter import rate_limit
@@ -128,13 +129,13 @@ class _AnswerContext:
     __slots__ = (
         "session", "session_uuid", "latest_question", "mode",
         "custom_prompts", "context_message", "stored_introduction",
-        "allow_first_person_claims", "context_fingerprint", "has_background", "source_manifest",
+        "allow_first_person_claims", "context_fingerprint", "has_background", "source_manifest", "language",
     )
 
     def __init__(self, session, session_uuid, latest_question, mode,
                  custom_prompts, context_message, stored_introduction,
                  allow_first_person_claims=True, context_fingerprint="", has_background=True,
-                 source_manifest=None):
+                 source_manifest=None, language=None):
         self.session = session
         self.session_uuid = session_uuid
         self.latest_question = latest_question
@@ -146,11 +147,12 @@ class _AnswerContext:
         self.context_fingerprint = context_fingerprint
         self.has_background = has_background
         self.source_manifest = source_manifest
+        self.language = language  # answer_language(): None = English
 
     def system_prompt(self, output: str, headline: bool = False, prepare_followups: bool = False) -> str:
         return build_system_prompt(self.mode, self.custom_prompts, output=output, headline=headline,
                                    has_candidate_background=self.has_background,
-                                   prepare_followups=prepare_followups)
+                                   prepare_followups=prepare_followups, language=self.language)
 
 
 def _format_client_qa_history(qa_history) -> str:
@@ -217,6 +219,10 @@ async def _prepare_answer_context(
         try:
             cached_session = await redis_cache.get_session_state(str(payload.session_id))
             pw = cached_session.get("prewarmed_context") if cached_session else None
+            # The packet was ranked for one partial question and one doc/prompt selection. Reuse it only for
+            # that question and selection; otherwise build fresh context (older packets have no markers).
+            if isinstance(pw, dict) and not prewarm_packet_matches(pw, latest_question, payload.knowledge_content):
+                pw = None
             if isinstance(pw, dict):
                 context = {
                     "role_info": role_info_for(session) or pw.get("role_info", ""),
@@ -363,7 +369,17 @@ async def _prepare_answer_context(
         context_fingerprint=context.get("context_fingerprint", ""),
         has_background=has_candidate_background(context),
         source_manifest=(context.get("source_manifest") or {}).get("retrieval") or None,
+        # The request's language wins (web sends it each time); else the session's (desktop sets it at creation).
+        language=answer_language(payload.language_code or payload.language or getattr(session, "language", None)),
     )
+
+
+async def _enforce_answer_entitlement(current_user: User, session_uuid) -> None:
+    """Tokens: a session must be paid for; answers without one use the daily free allowance (402 otherwise)."""
+    from app.services import entitlements as ent
+    gate = await ent.check_answer(current_user, str(session_uuid) if session_uuid else None)
+    if not gate.ok:
+        raise HTTPException(status_code=402, detail=ent.ANSWER_REFUSED_MESSAGES.get(gate.reason, "Not enough tokens."))
 
 
 async def _enforce_daily_answer_limit(current_user: User, db: AsyncSession) -> None:
@@ -382,6 +398,7 @@ async def generate_answer(
 ):
     await _enforce_daily_answer_limit(current_user, db)
     ctx = await _prepare_answer_context(payload, db, current_user=current_user)
+    await _enforce_answer_entitlement(current_user, ctx.session_uuid)
     sys_prompt = ctx.system_prompt(output="json")
 
     # Log prompt
@@ -547,6 +564,7 @@ async def generate_answer_stream(
 ):
     await _enforce_daily_answer_limit(current_user, db)
     ctx = await _prepare_answer_context(payload, db, current_user=current_user)
+    await _enforce_answer_entitlement(current_user, ctx.session_uuid)
     # Screenshots keep the JSON contract (the client parses it); everything else streams plain text.
     use_headline = bool(payload.headline) and ctx.mode != "screenshot"
     # Notes for likely follow-ups come after a marker; the client only ever gets the text before it.
@@ -1075,7 +1093,10 @@ async def prewarm_question_context(
                             "resume_context": context.get("resume_context", "None loaded."),
                             "candidate_memories": context.get("knowledge_context", "None loaded."),
                             "previous_context": context.get("previous_context", "None."),
-                            "keywords": keywords
+                            "keywords": keywords,
+                            # what this packet was built for (prewarm_packet_matches); in-process cache only
+                            "for_question": payload.partial_question,
+                            "selection": knowledge_selection(knowledge_content),
                         }
                     })
                     await redis_cache.set_session_state(str(session_id_parsed), cached_session)

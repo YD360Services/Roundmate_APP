@@ -35,6 +35,10 @@ async def _enqueue_profile_refresh(user_id) -> None:
         logger.debug(f"[resumes] profile refresh enqueue skipped ({type(e).__name__})")
 
 
+UNREADABLE_RESUME = ("We couldn't read any text from this resume. Upload a PDF or Word file with selectable text "
+                     "(not a scanned image), or paste the text instead.")
+
+
 async def _summarize(parsed_content: str) -> dict:
     # Looked up at call time so tests can replace the provider call.
     from app.services import ai_service
@@ -47,6 +51,8 @@ async def upload_resume(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    if not (payload.parsed_content or "").strip():
+        raise HTTPException(status_code=422, detail=UNREADABLE_RESUME)
     repo = ResumeRepository(db)
     resume = await repo.create(
         user_id=current_user.id,
@@ -84,6 +90,11 @@ async def upload_resume_file(
         parsed_content, extraction = await read_upload_text(file_bytes, file_name, "resume")
     finally:
         await file.close()
+    if not int((extraction or {}).get("chars") or 0):
+        # Nothing readable: don't save a resume with no content or spend an AI call summarizing it.
+        if any(str(w).startswith("extraction failed") for w in (extraction or {}).get("warnings") or []):
+            raise HTTPException(status_code=503, detail="We couldn't process this file just now. Please try again.")
+        raise HTTPException(status_code=422, detail=UNREADABLE_RESUME)
 
     repo = ResumeRepository(db)
     resume = await repo.create(

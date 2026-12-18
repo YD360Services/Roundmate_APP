@@ -421,6 +421,8 @@ async def execute_privacy_deletion(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 MockInterviewState.user_id == _uuid.UUID(str(user_id))))
                         except ValueError:
                             pass   # not a UUID: no mock-interview rows can belong to it
+                        from app.services.practice_memory import invalidate_practice_answers
+                        await invalidate_practice_answers(user_id)   # cached Dual-Loop practice answers
                         await db.execute(delete(CandidateProject).where(CandidateProject.user_id == str(user_id)))
                         await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == str(user_id)))
                         await db.execute(delete(Notification).where(Notification.user_id == str(user_id)))

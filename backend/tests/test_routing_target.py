@@ -185,6 +185,39 @@ def test_final_answer_reuses_the_provisional_model_while_healthy():
     assert plan.primary == "claude-sonnet-5-5" and "sticky_unavailable" in plan.reasons
 
 
+def test_final_answer_does_not_stick_to_a_clearly_worse_provisional_model():
+    """Quality over speed: the provisional answer (600 ms budget) went to a fast model; the final answer must not
+    inherit it when a clearly better model is healthy (0.95 vs 0.78 > STICKY_QUALITY_MARGIN)."""
+    st = warm({"claude-sonnet-5-5": 1000, "openai/gpt-oss-120b": 350})
+    cands = ("openai/gpt-oss-120b", "claude-sonnet-5-5")
+    plan = route(RouteFeatures(task="live_answer", candidates=cands, sticky_model="openai/gpt-oss-120b"), prov,
+                 healthy, st, QualityStore())
+    assert plan.primary == "claude-sonnet-5-5"
+    assert "sticky_skipped:quality" in plan.reasons and "sticky" not in plan.reasons
+
+
+def test_reasking_after_a_final_answer_is_not_pinned_to_the_same_model(cache, monkeypatch):
+    from app.routing import live
+
+    async def go():
+        ctx = RouteContext(question_type="behavioral", model_used="gemini-3.8-flash")
+        await live.remember("s3", "Tell me about a time you failed", ctx, final=True)
+        return await live.route_context("s3", "Tell me about a time you failed")
+    assert asyncio.run(go()).sticky_model == ""
+
+
+def test_hedge_races_a_fast_enough_backup_when_the_first_is_too_slow():
+    st = warm({"claude-sonnet-5-5": 1100, "gpt-6.1-terra": 1300, "gemini-3.8-flash": 700})
+    cands = ("claude-sonnet-5-5", "gpt-6.1-terra", "gemini-3.8-flash")
+    plan = route(RouteFeatures(task="live_answer", candidates=cands, question_type="behavioral"), prov, healthy, st,
+                 QualityStore(), hedging=True)
+    assert plan.primary == "claude-sonnet-5-5"
+    assert plan.backups[0] == "gemini-3.8-flash" and "gpt-6.1-terra" in plan.backups
+    assert "hedge_backup_moved" in plan.reasons
+    # Never before the primary's typical first token: the backup only covers slow tails.
+    assert plan.hedge_after_ms is not None and plan.hedge_after_ms >= 1100
+
+
 def test_route_context_reads_the_sticky_model_and_counts_a_quick_reask(cache, monkeypatch):
     from app.routing import live, route_stats
     route_stats.reset()
@@ -627,3 +660,28 @@ def test_tech_mention_stays_a_label_but_not_the_primary():
     names = [lbl["label"] for lbl in r["labels"]]
     assert r["primary_label"] == "coding" and "technical" in names and r["technologies"]
     assert te.classify_multi_label_question("Tell me something")["primary_label"] == "technical"   # nothing matched
+
+
+def test_question_types_match_every_typed_golden_item():
+    """Routing reads quality per question type, so a misread type routes to the wrong model. Was 34/48."""
+    import os
+    path = os.path.join(os.path.dirname(__file__), "..", "evals", "golden_answers.starter.jsonl")
+    typed = [json.loads(line) for line in open(path, encoding="utf-8")
+             if line.strip() and not line.startswith("#") and '"type"' in line]
+    assert len(typed) >= 40
+    wrong = [(d["id"], d["type"], question_profile(d["question"])[0]) for d in typed
+             if question_profile(d["question"])[0] != d["type"]]
+    assert wrong == []
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Describe a time you had to make an important decision with incomplete data.", "behavioral"),
+    ("How do you handle a teammate who keeps missing their commitments?", "behavioral"),
+    ("Why do you want to leave your current job?", "behavioral"),
+    ("Given an array of integers and a target, return the indices of two numbers that add up to it.", "coding"),
+    ("How would you merge k sorted linked lists efficiently?", "coding"),
+    ("What is a binary search tree?", "conceptual"),
+    ("How would you design a rate limiter for a public API?", "design"),
+])
+def test_question_type_wording_rules(question, expected):
+    assert question_profile(question)[0] == expected

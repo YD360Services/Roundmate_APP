@@ -104,12 +104,25 @@ from typing import Optional
 MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
 
 
+def screenshot_system_prompt(language: Optional[str]) -> str:
+    """SCREENSHOT_SYSTEM_PROMPT plus the interview-language rule (prompt_builder.answer_language(); None = English).
+    The rule covers the "answer" text only: JSON keys stay as specified and "question" stays as shown on screen."""
+    from app.services.prompt_builder import language_rule
+    rule = language_rule(language)
+    if not rule:
+        return SCREENSHOT_SYSTEM_PROMPT
+    return (f"{SCREENSHOT_SYSTEM_PROMPT}\n\n{rule} This applies to the \"answer\" value only: keep the JSON keys "
+            "exactly as specified and the \"question\" value as it appears on screen.")
+
+
 @router.post("/screenshot", response_model=AnswerResponse,
              dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60, key_prefix="screenshot"))])
 async def upload_screenshot(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
+    language: Optional[str] = Form(None),
+    language_code: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -123,6 +136,8 @@ async def upload_screenshot(
             session_uuid = None  # not a session id: answer without saving, as before
         if session_uuid:
             session = await verify_session_ownership(session_uuid, current_user, db)
+    from app.api.answers import _enforce_answer_entitlement
+    await _enforce_answer_entitlement(current_user, session_uuid)
 
     # 1. Read file into memory bytes (bounded)
     try:
@@ -139,19 +154,23 @@ async def upload_screenshot(
     if not image_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty screenshot")
 
-    # 2. Call Vision service — always code-only prompt
+    # 2. Call Vision service — always code-only prompt, answered in the interview language: the request's
+    # (web app) first, else the session's (desktop sends only the session id). Only known languages count.
+    from app.services.prompt_builder import answer_language
+    system_prompt = screenshot_system_prompt(
+        answer_language(language_code or language or getattr(session, "language", None)))
     logger.info("=== SCREENSHOT: using CODE-ONLY prompt ===")
     # --- DEBUG: log what we send to the model ---
     _log_prompt_to_file(
         question="(image — see screenshot)",
-        system_prompt=SCREENSHOT_SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_prompt="Answer the question visible in this screenshot.",
         prompt_type="coding",
         source_type="screenshot"
     )
     raw_response = await analyze_screenshot(
         image_bytes=image_bytes,
-        system_prompt=SCREENSHOT_SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         model=model
     )
 

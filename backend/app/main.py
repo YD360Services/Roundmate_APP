@@ -19,6 +19,7 @@ from app.api.knowledge import router as knowledge_router
 from app.api.job_descriptions import router as jds_router
 from app.api.websockets import router as websockets_router
 from app.api.auth import router as auth_router
+from app.api.firebase_auth import router as firebase_auth_router
 from app.api.mock_interviews import router as mock_interviews_router
 from app.api.admins import router as admins_router
 from app.api.notifications import router as notifications_router
@@ -238,6 +239,7 @@ def create_app() -> FastAPI:
         (jds_router, "Job Descriptions"),
         (mock_interviews_router, "Mock Interview"),
         (auth_router, "Authentication"),
+        (firebase_auth_router, "Authentication"),
         (admins_router, "Admins"),
         (notifications_router, "Notifications"),
         (tickets_router, "Support Tickets"),

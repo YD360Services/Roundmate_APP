@@ -90,6 +90,9 @@ def test_proxy_forwards_audio_and_closes_deepgram_when_browser_leaves(monkeypatc
     async def _allow(_ws, sid):
         return {"user_id": "u-test", "session_id": sid}
     monkeypatch.setattr(ws_mod, "validate_ws_handshake", _allow)
+    # Billing is covered in test_entitlements.py; this made-up session has no row to charge.
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "ENTITLEMENT_MODE", "off")
     app = FastAPI()
     app.include_router(ws_mod.router)
 

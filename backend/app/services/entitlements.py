@@ -6,14 +6,14 @@ The server is the source of truth for what a user may use:
 - **Unlimited**: admins, and users whose subscription (weekly/monthly/yearly) has not expired, or
   who hold a lifetime pass.
 - **Token users**: `users.tokens_balance`. A live session costs `LIVE_TOKEN_BLOCK_COST` (0.5) per
-  `LIVE_TOKEN_BLOCK_MINUTES` (30) of connected time; block 0 is charged when the session starts.
+  `LIVE_TOKEN_BLOCK_MINUTES` (30) of session time (start to end, mic or not); block 0 when it starts.
 
 Every balance change is a row in `token_ledger` (append-only). Charges are unique per
 (session_id, block_index), so a reconnect or a second worker can never charge the same half hour
 twice; purchases are unique per external reference (PayU txnid), so a purchase is credited once.
 
-`ENTITLEMENT_MODE` controls enforcement: "off" (nothing), "shadow" (meter and log, never block:
-the default until balances are on the server), "enforce" (refuse/close when out of tokens).
+`ENTITLEMENT_MODE` controls enforcement: "off" (nothing), "shadow" (meter and log, never block),
+"enforce" (refuse/close when out of tokens; the default). An unrecognised value falls back to "shadow".
 """
 import logging
 import uuid
@@ -183,6 +183,53 @@ async def charge_live_block(db: AsyncSession, user_id: str, session_id: str, blo
     return ChargeResult(True, "charged", balance)
 
 
+
+# --- Session time --------------------------------------------------------------------------------
+# A live session is charged by its own clock, not by whether audio is flowing: block 0 when it starts, block k
+# once it has run block_due_at(k) seconds (30:59 -> 1.0, 60:59 -> 1.5, ...). It runs from started_at to
+# ended_at (still open: now). Sessions left open end on their own after SESSION_INACTIVE_END_MINUTES with
+# ended_at at their last activity (services/session_cleanup.py), so a forgotten tab does not keep charging.
+# Paused time counts: pauses are not timed separately.
+
+def session_elapsed_seconds(session: Any, now: Optional[datetime] = None) -> float:
+    start = getattr(session, "started_at", None) or getattr(session, "created_at", None)
+    if start is None:
+        return 0.0
+    end = getattr(session, "ended_at", None) or now or datetime.utcnow()
+    return max(0.0, (end - start).total_seconds())
+
+
+def blocks_due(elapsed_seconds: float) -> int:
+    """Blocks a session of this length must have paid (block 0 is due at once)."""
+    blocks = 1
+    while elapsed_seconds >= block_due_at(blocks):
+        blocks += 1
+    return blocks
+
+
+async def settle_session(db: AsyncSession, user_id: str, session_id: str,
+                         now: Optional[datetime] = None) -> ChargeResult:
+    """Charge every block this session's time has made due and is not paid yet. Commits each charge.
+    ok=False ("insufficient_tokens") stops at the first block the balance cannot cover."""
+    from app.db.models import Session
+    try:
+        sid = uuid.UUID(str(session_id))
+    except (ValueError, TypeError):
+        return ChargeResult(False, "no_session")
+    session = await db.get(Session, sid)
+    if session is None:
+        return ChargeResult(False, "no_session")
+    due = blocks_due(session_elapsed_seconds(session, now))
+    paid = await paid_blocks(db, str(sid))
+    result = ChargeResult(True, "already_paid")
+    while paid < due:
+        result = await charge_live_block(db, user_id, str(sid), paid)
+        if not result.ok or result.reason == "unlimited":
+            return result
+        paid += 1
+    return result
+
+
 async def paid_blocks(db: AsyncSession, session_id: str) -> int:
     from app.db.models import TokenLedger
     return int((await db.execute(select(func.count(TokenLedger.id)).where(
@@ -232,3 +279,117 @@ async def credit_plan_purchase(db: AsyncSession, user: Any, plan_id: str, extern
     sub_plan = "lifetime" if plan["days"] is None else plan_id
     return await credit(db, user, kind="purchase", subscription_plan=sub_plan, subscription_days=plan["days"],
                         external_ref=external_ref, plan_id=plan_id, reason=plan["title"])
+
+
+# --- Answers outside the live WebSocket -------------------------------------------------------------
+# /answer, /answer/stream and /screenshot call the AI directly, so they need the same rule as the live
+# meter, or a user with 0 tokens gets unlimited answers by calling them without the WebSocket.
+#
+# - With a session (the caller has already checked it is theirs): the session must be paid for up to
+#   its running time (settle_session). Charges are unique per session+block, so the WebSocket meter and
+#   the answers settle the same blocks without charging twice.
+# - Without a session (resume analysis, end-of-session summary): FREE_SESSIONLESS_ANSWERS_PER_DAY.
+
+@dataclass
+class AnswerGate:
+    ok: bool
+    reason: str   # "off" | "check_failed" | "unlimited" | "session_paid" | "free_allowance" | "insufficient_tokens" | "daily_free_used"
+
+
+def _free_answers_key(user_id: str) -> str:
+    return f"rm:user:{user_id}:free_answers:{datetime.utcnow().strftime('%Y%m%d')}"
+
+
+async def _session_paid(db: AsyncSession, user_id: str, session_id: str) -> bool:
+    return (await settle_session(db, user_id, session_id)).ok
+
+
+async def check_answer(user: Any, session_id: Optional[str]) -> AnswerGate:
+    """May this user get an AI answer now? Shadow mode logs a refusal but allows it. Like the live meter,
+    a billing failure lets the answer through (loudly) rather than taking answers down."""
+    m = mode()
+    if m == "off" or user is None:
+        return AnswerGate(True, "off")
+    try:
+        gate = await _answer_gate(user, session_id)
+    except Exception as e:
+        logger.error(f"[Entitlement] answer check failed ({type(e).__name__}); allowing answer")
+        return AnswerGate(True, "check_failed")
+    if not gate.ok:
+        logger.info(f"[Entitlement] {m}: answer refused reason={gate.reason} user_id={user.id}")
+        if m == "shadow":
+            return AnswerGate(True, gate.reason)
+    return gate
+
+
+async def _answer_gate(user: Any, session_id: Optional[str]) -> AnswerGate:
+    from app.db import database
+    async with database.SessionLocal() as db:
+        if await is_unlimited(db, user):
+            return AnswerGate(True, "unlimited")
+        if session_id:
+            gate = (AnswerGate(True, "session_paid") if await _session_paid(db, str(user.id), str(session_id))
+                    else AnswerGate(False, "insufficient_tokens"))
+        else:
+            from app.cache.redis import redis_cache
+            key = _free_answers_key(str(user.id))
+            used = await redis_cache._incr(key, ttl=2 * 86400)
+            allowance = max(0, int(settings.FREE_SESSIONLESS_ANSWERS_PER_DAY))
+            if used <= allowance:
+                gate = AnswerGate(True, "free_allowance")
+            else:
+                await redis_cache._incr_by(key, -1, ttl=2 * 86400)
+                gate = AnswerGate(False, "daily_free_used")
+    return gate
+
+
+ANSWER_REFUSED_MESSAGES = {
+    "insufficient_tokens": "Not enough session tokens. Top up to keep getting answers in this session.",
+    "daily_free_used": "You've used today's free AI answers. Top up or upgrade to continue.",
+}
+
+
+# --- Free daily mock interview --------------------------------------------------------------------
+# Users who are not unlimited get FREE_MOCK_INTERVIEWS_PER_DAY mock interviews per UTC day. Counted on the
+# server from today's interviews that got a question (a start whose first question failed does not count),
+# plus starts through the older per-request endpoint, which keeps no interview row.
+
+def _legacy_mock_key(user_id: str) -> str:
+    return f"rm:user:{user_id}:legacy_mocks:{datetime.utcnow().strftime('%Y%m%d')}"
+
+
+async def mock_interviews_today(db: AsyncSession, user_id: Any) -> int:
+    from sqlalchemy import or_
+    from app.cache.redis import redis_cache
+    from app.db.models import MockInterviewState
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = int((await db.execute(select(func.count(MockInterviewState.interview_id)).where(
+        MockInterviewState.user_id == uuid.UUID(str(user_id)),
+        MockInterviewState.created_at >= day_start,
+        or_(MockInterviewState.current_question.is_not(None), MockInterviewState.history_json != "[]"),
+    ))).scalar() or 0)
+    return rows + int(await redis_cache._get(_legacy_mock_key(str(user_id))) or 0)
+
+
+async def check_mock_start(db: AsyncSession, user: Any, *, legacy: bool = False) -> AnswerGate:
+    """May this user start a mock interview now? `legacy` counts the start (the older endpoint has no row)."""
+    m = mode()
+    if m == "off" or user is None:
+        return AnswerGate(True, "off")
+    try:
+        if await is_unlimited(db, user):
+            return AnswerGate(True, "unlimited")
+        allowed = await mock_interviews_today(db, user.id) < max(0, int(settings.FREE_MOCK_INTERVIEWS_PER_DAY))
+    except Exception as e:
+        logger.error(f"[Entitlement] mock check failed ({type(e).__name__}); allowing start")
+        return AnswerGate(True, "check_failed")
+    if allowed:
+        if legacy:
+            from app.cache.redis import redis_cache
+            await redis_cache._incr(_legacy_mock_key(str(user.id)), ttl=2 * 86400)
+        return AnswerGate(True, "free_allowance")
+    logger.info(f"[Entitlement] {m}: mock interview refused user_id={user.id}")
+    return AnswerGate(m == "shadow", "daily_free_mock_used")
+
+
+MOCK_REFUSED_MESSAGE = "You've used today's free mock interview. It resets tomorrow, or upgrade for unlimited practice."
