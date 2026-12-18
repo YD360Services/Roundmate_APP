@@ -80,7 +80,7 @@ async def firebase_sign_in(payload: FirebaseSignInRequest, db: AsyncSession = De
     # Only a confirmed email may open (or create) the account for that email; otherwise anyone could sign up
     # with someone else's address and land in their account.
     if claims.get("email_verified") is not True:
-        raise HTTPException(status_code=403, detail="Confirm your email first: open the link we sent you.")
+        raise HTTPException(status_code=403, detail="Confirm your email first: enter the code we sent you.")
 
     name = str(claims.get("name") or "").strip()[:255] or None
     user = (await db.execute(select(User).where(func.lower(User.email) == email))).scalars().first()
@@ -103,3 +103,133 @@ async def firebase_sign_in(payload: FirebaseSignInRequest, db: AsyncSession = De
         "loginToken": session_id, "exp": int(time.time()) + 300, "jti": uuid.uuid4().hex,
     })
     return {"handoff_token": handoff}
+
+
+# ── Email codes (sign-up confirmation and password reset), sent by us through Resend ─────────────────────────────
+# Firebase's own emails are not used (see services/auth_email.py). After a right code we tell Firebase, as admin,
+# that the email is confirmed / what the new password is (services/firebase_admin_api.py).
+
+from app.services import auth_email, firebase_admin_api  # noqa: E402
+
+WRONG_CODE = "That code isn't right or has expired. Check the email, or ask for a new code."
+EMAIL_OFF = "We can't send emails right now. Please try again in a few minutes."
+ADMIN_OFF = "Email confirmation isn't available right now. Please try again in a few minutes."
+
+
+class EmailCodeRequest(BaseModel):
+    id_token: str
+
+
+class EmailCodeConfirm(BaseModel):
+    id_token: str
+    code: str
+
+
+class ResetCodeRequest(BaseModel):
+    email: str
+
+
+class ResetCodeConfirm(BaseModel):
+    email: str
+    code: str
+    new_password: str
+
+
+def _password_problem(password: str, email: str) -> str:
+    """Same rules as the web form (authFlow.newPasswordProblem)."""
+    if len(password) < 8:
+        return "Use at least 8 characters."
+    if len(password) > 128:
+        return "Use at most 128 characters."
+    if password.strip().lower() == email.strip().lower():
+        return "Don't use your email address as your password."
+    return ""
+
+
+def _clean_email(raw: str) -> str:
+    email = (raw or "").strip().lower()
+    if not email or len(email) > 254 or "@" not in email:
+        raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    return email
+
+
+@router.post("/auth/email-code/send",
+             dependencies=[Depends(rate_limit(max_requests=10, window_seconds=600, key_prefix="auth-code-send"))])
+async def send_email_code(payload: EmailCodeRequest):
+    """Email a confirmation code to the signed-in (Firebase) account's address."""
+    claims = await verify_firebase_id_token(payload.id_token)
+    email = str(claims.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="Your account has no email address. Use another sign-in method.")
+    if claims.get("email_verified") is True:
+        return {"sent": False, "already_verified": True}
+    try:
+        await auth_email.send_code("verify", email, str(claims["sub"]), str(claims.get("name") or "").strip()[:60])
+    except auth_email.TooManyCodes:
+        raise HTTPException(status_code=429, detail="We just sent a code. Wait a minute before asking for another.")
+    except auth_email.EmailUnavailable:
+        raise HTTPException(status_code=503, detail=EMAIL_OFF)
+    return {"sent": True}
+
+
+@router.post("/auth/email-code/verify",
+             dependencies=[Depends(rate_limit(max_requests=20, window_seconds=600, key_prefix="auth-code-verify"))])
+async def verify_email_code(payload: EmailCodeConfirm):
+    """Right code: the email is confirmed in Firebase. The page then refreshes its token and signs in."""
+    claims = await verify_firebase_id_token(payload.id_token)
+    email = str(claims.get("email") or "").strip().lower()
+    if claims.get("email_verified") is True:
+        return {"verified": True}
+    uid = await auth_email.check_code("verify", email, payload.code) if email else None
+    if not uid or uid != str(claims["sub"]):
+        raise HTTPException(status_code=400, detail=WRONG_CODE)
+    try:
+        await firebase_admin_api.mark_email_verified(uid)
+    except firebase_admin_api.AdminUnavailable:
+        raise HTTPException(status_code=503, detail=ADMIN_OFF)
+    logger.info("[FirebaseAuth] email confirmed by code")
+    return {"verified": True}
+
+
+@router.post("/auth/password-reset/send",
+             dependencies=[Depends(rate_limit(max_requests=10, window_seconds=600, key_prefix="auth-reset-send"))])
+async def send_reset_code(payload: ResetCodeRequest):
+    """Same answer whether or not the account exists, so it can't be used to find accounts."""
+    email = _clean_email(payload.email)
+    done = {"sent": True}
+    if not (settings.RESEND_API_KEY or "").strip():
+        raise HTTPException(status_code=503, detail=EMAIL_OFF)
+    try:
+        account = await firebase_admin_api.lookup_by_email(email)
+    except firebase_admin_api.AdminUnavailable:
+        raise HTTPException(status_code=503, detail=ADMIN_OFF)
+    if account is None or not any(
+            (p or {}).get("providerId") == "password" for p in (account.get("providerUserInfo") or [])):
+        return done                                  # no account, or Google/GitHub/Microsoft only: nothing to reset
+    try:
+        await auth_email.send_code("reset", email, str(account.get("localId") or ""),
+                                   str(account.get("displayName") or "").strip()[:60])
+    except auth_email.TooManyCodes:
+        return done
+    except auth_email.EmailUnavailable:
+        raise HTTPException(status_code=503, detail=EMAIL_OFF)
+    return done
+
+
+@router.post("/auth/password-reset/confirm",
+             dependencies=[Depends(rate_limit(max_requests=20, window_seconds=600, key_prefix="auth-reset-confirm"))])
+async def confirm_reset_code(payload: ResetCodeConfirm):
+    """Right code + an acceptable password: the password is changed in Firebase (other devices are signed out)."""
+    email = _clean_email(payload.email)
+    problem = _password_problem(payload.new_password or "", email)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    uid = await auth_email.check_code("reset", email, payload.code)
+    if not uid:
+        raise HTTPException(status_code=400, detail=WRONG_CODE)
+    try:
+        await firebase_admin_api.set_password(uid, payload.new_password)
+    except firebase_admin_api.AdminUnavailable:
+        raise HTTPException(status_code=503, detail=ADMIN_OFF)
+    logger.info("[FirebaseAuth] password reset by code")
+    return {"reset": True}

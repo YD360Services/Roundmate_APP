@@ -56,6 +56,8 @@ MODULE_OWNERS: Dict[str, str] = {
     # identity: tokens, OAuth, principal resolution
     "app.api.auth": "identity",
     "app.api.firebase_auth": "identity",
+    "app.services.auth_email": "identity",
+    "app.services.firebase_admin_api": "identity",
     "app.core.deps": "identity",
     "app.core.security": "identity",
     "app.core.session_tokens": "identity",

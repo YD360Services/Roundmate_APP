@@ -180,8 +180,13 @@ class Settings(BaseSettings):
     # Payment receipts by email (services/receipt_email.py), sent through Resend. Unset key = receipts off.
     # The From domain must be verified in Resend (SPF/DKIM records on roundmateai.com).
     RESEND_API_KEY: str = ""
-    RECEIPT_EMAIL_FROM: str = "RoundMate AI <receipts@roundmateai.com>"
+    RECEIPT_EMAIL_FROM: str = "RoundMate AI <no-reply@roundmateai.com>"
     RECEIPT_REPLY_TO: str = "support@roundmateai.com"
+    # Sign-up confirmation and password-reset codes (services/auth_email.py), also sent through Resend.
+    AUTH_EMAIL_FROM: str = "RoundMate AI <no-reply@roundmateai.com>"
+    # Firebase service-account key (the JSON text). Lets the backend mark an email confirmed / set a new password
+    # after a right code (services/firebase_admin_api.py). Secret: Render env var only. Unset = codes can't finish.
+    FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
     
     # Standard Production Real Model Identifiers
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
