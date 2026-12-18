@@ -28,6 +28,7 @@ class TwoStepStatus(BaseModel):
     required: bool
     enrolled: bool
     verified: bool
+    available: bool
 
 
 class SetupOut(BaseModel):
@@ -55,7 +56,7 @@ def _not_configured() -> HTTPException:
 async def two_step_status(admin: User = Depends(require_admin_identity), db: AsyncSession = Depends(get_db)):
     row = await db.get(AdminTwoStep, admin.id)
     return TwoStepStatus(required=two_step.required(), enrolled=bool(row and row.enabled_at),
-                         verified=await two_step.is_verified(db, admin))
+                         verified=await two_step.is_verified(db, admin), available=two_step.available())
 
 
 @router.post("/admins/two-step/setup", response_model=SetupOut, dependencies=[_guess_limit])

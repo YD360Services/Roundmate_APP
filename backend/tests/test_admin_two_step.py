@@ -90,7 +90,7 @@ def test_off_changes_nothing(monkeypatch):
     async def check(api):
         assert (await api.call("GET", "/admins")).status_code == 200
         assert (await api.call("GET", "/admins/two-step")).json() == {
-            "required": False, "enrolled": False, "verified": True}
+            "required": False, "enrolled": False, "verified": True, "available": False}
         assert (await api.call("POST", "/admins/two-step/setup")).status_code == 503
     run(check)
 

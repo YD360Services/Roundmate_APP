@@ -50,6 +50,14 @@ def _fernet():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"admin-two-step:" + key.encode("utf-8")).digest()))
 
 
+def available() -> bool:
+    """The key is in place, so admins can set up an authenticator."""
+    try:
+        return _fernet() is not None
+    except NotConfigured:
+        return False
+
+
 def credential_hash(token: str) -> str:
     return hashlib.sha256(b"two-step:" + token.encode("utf-8")).hexdigest()
 
