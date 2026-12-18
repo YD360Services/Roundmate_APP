@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from app.cache.redis import ValkeySessionCoordinator, redis_cache
 from app.core.config import settings
 from app.core.deps import get_current_user
+from app.core.traffic_limits import SocketGuard
 from app.services.audio_validator import AudioFrameValidator
 from app.services.deepgram_service import normalize_speechmatics_event, parse_raw_audio_format
 
@@ -142,10 +143,12 @@ async def _run(ws: WebSocket, max_s: int) -> None:
         await _send(ws, {"type": "status", "message": "Listening"})
         chunks_sent = {"n": 0}
 
+        guarded = SocketGuard(ws)
+
         async def uplink() -> None:
             try:
                 while True:
-                    msg = await ws.receive()
+                    msg = await guarded.receive()
                     if msg.get("type") == "websocket.disconnect":
                         return
                     if msg.get("bytes"):

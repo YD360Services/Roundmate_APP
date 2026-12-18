@@ -433,7 +433,7 @@ async def generate_answer(
         question = ai_question or ctx.latest_question or "Interview Question"
         answer   = data.get("answer",   raw_response).strip()
     except Exception as e:
-        logger.warning(f"Failed to parse Gemini response as JSON: {e}. Raw: {raw_response}")
+        logger.warning("Answer was not valid JSON (%s, chars=%d); using it as plain text", type(e).__name__, len(raw_response or ""))
 
     # Save to DB and update Redis previous_context
     if ctx.session and ctx.session_uuid:
@@ -691,7 +691,8 @@ async def generate_answer_stream(
                 question = ai_question or ctx.latest_question or "Interview Question"
                 answer   = data.get("answer", full_response).strip()
             except Exception as e:
-                logger.warning(f"Failed to parse stream response as JSON: {e}. Raw: {full_response}")
+                logger.warning("Streamed answer was not valid JSON (%s, chars=%d); using it as plain text",
+                               type(e).__name__, len(full_response or ""))
 
         # Kept so a repeat of this question in the session can improve on it, and so later follow-ups
         # ("how do you use it?") can be linked to it.
@@ -867,7 +868,8 @@ class ScoreResumeRequest(BaseModel):
     model: Optional[str] = None
     transcript: Optional[str] = None
 
-@router.post("/answers/transcript")
+@router.post("/answers/transcript",
+             dependencies=[Depends(rate_limit(max_requests=20, window_seconds=60, key_prefix="score"))])
 async def score_resume_transcript(
     payload: ScoreResumeRequest,
     current_user: User = Depends(get_current_user),

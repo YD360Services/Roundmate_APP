@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.core.deps import get_current_user, PrincipalContext, get_principal_context
 from app.core.job_queue import job_queue
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter()
 
@@ -97,7 +98,8 @@ async def update_privacy_consent(
     }
 
 
-@router.post("/privacy/delete")
+@router.post("/privacy/delete",
+             dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60, key_prefix="privacy-delete"))])
 async def request_privacy_deletion(
     payload: PrivacyDeleteRequest = PrivacyDeleteRequest(),
     principal: PrincipalContext = Depends(get_principal_context),

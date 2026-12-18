@@ -199,6 +199,9 @@ def create_app() -> FastAPI:
     # it: replayed responses still get CORS headers.
     from app.core.idempotency import ApiContractMiddleware
     application.add_middleware(ApiContractMiddleware)
+    # Outside the idempotency layer (which buffers bodies), inside CORS (so a 413 is readable by the web app).
+    from app.core.traffic_limits import BodyLimitMiddleware
+    application.add_middleware(BodyLimitMiddleware)
 
     # Configure CORS
     application.add_middleware(

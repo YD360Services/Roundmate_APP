@@ -725,7 +725,7 @@ async def google_oauth_callback(
                 },
             )
             if token_res.status_code != 200:
-                logger.error(f"Token exchange failed: {token_res.text}")
+                logger.error("Google token exchange failed: status=%s", token_res.status_code)
                 return RedirectResponse(url=f"{frontend_url}/?auth_error=token_exchange_failed")
 
             token_data   = token_res.json()

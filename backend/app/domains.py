@@ -38,6 +38,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.alerts": "platform",
     "app.core.telemetry": "platform",
     "app.core.uploads": "platform",
+    "app.core.traffic_limits": "platform",
     "app.db.database": "platform",
     "app.db.auto_migrate": "platform",
     "app.db.types": "platform",

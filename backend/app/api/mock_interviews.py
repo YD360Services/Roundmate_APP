@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
 import json
 import re
@@ -27,7 +27,7 @@ _TTS_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 
 
 class TTSRequest(BaseModel):
-    text: str
+    text: str = Field(..., max_length=4000)   # one spoken question; billed per character
     model: str = "aura-asteria-en"
 
 @router.post("/tts/speak")

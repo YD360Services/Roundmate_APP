@@ -1923,6 +1923,8 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
     timing_logged = False
     # LLD #17: one validator per client socket (it outlives ASR reconnects, so sequence continuity
     # is tracked across them). ?framing=rm1 = every frame carries sequence + capture timestamp.
+    from app.core.traffic_limits import SocketGuard
+    guarded = SocketGuard(client_ws)   # one budget per client socket, also across ASR reconnects
     audio_validator = AudioFrameValidator(
         framed=(client_ws.query_params.get('framing') or '').lower() == 'rm1',
         pcm=raw_audio is not None,
@@ -1962,7 +1964,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                 async def browser_to_speechmatics():
                     try:
                         while True:
-                            msg = await client_ws.receive()
+                            msg = await guarded.receive()
                             if "bytes" in msg and msg["bytes"]:
                                 if live_state["paused"]:
                                     continue  # LLD #10: paused sessions send no audio to ASR
@@ -2086,7 +2088,7 @@ async def _run_websocket_proxy_inner(client_ws: WebSocket, session_id: str, prin
                     async def browser_to_deepgram():
                         try:
                             while True:
-                                msg = await client_ws.receive()
+                                msg = await guarded.receive()
                                 if "bytes" in msg and msg["bytes"]:
                                     if live_state["paused"]:
                                         continue  # LLD #10: paused sessions send no audio to ASR
