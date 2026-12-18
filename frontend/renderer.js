@@ -6378,7 +6378,8 @@ function startBackendSyncPolling(syncCode) {
 // loginHint (optional): an email the user typed, so Google opens with that account already picked.
 async function triggerBrowserSync(loginHint) {
   try {
-    const syncCode = 'sync_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+    // This code collects the signed-in session from the backend, so it must be unguessable (128 random bits).
+    const syncCode = 'sync_' + Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
     const hint = typeof loginHint === 'string' && loginHint.includes('@') ? loginHint.trim() : '';
     const syncUrl = `https://www.roundmateai.com/sync?port=48999&code=${syncCode}` +
       (hint ? `&login_hint=${encodeURIComponent(hint)}` : '');
