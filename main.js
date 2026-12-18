@@ -684,18 +684,19 @@ function createWindow() {
   });
 
   // Clipboard read handler
-  ipcMain.handle('read-clipboard-text', () => {
+  // clipboard calls return promises since Electron 44: await them, or a failure escapes the catch
+  ipcMain.handle('read-clipboard-text', async () => {
     try {
-      return clipboard.readText();
+      return await clipboard.readText();
     } catch (e) {
       return '';
     }
   });
 
   // Clipboard write handler
-  ipcMain.on('write-clipboard-text', (event, text) => {
+  ipcMain.on('write-clipboard-text', async (event, text) => {
     try {
-      clipboard.writeText(String(text || ''));
+      await clipboard.writeText(String(text || ''));
     } catch (e) { }
   });
 

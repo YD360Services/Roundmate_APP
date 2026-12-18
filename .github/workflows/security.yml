@@ -37,15 +37,16 @@ jobs:
         run: pip-audit -r backend/requirements.txt
       - name: Desktop app dependencies
         if: always()
-        run: npm audit --omit=dev --audit-level=high
+        # Electron and the packaging tools are devDependencies, but Electron is most of what users install.
+        run: npm audit --audit-level=high
 
       # The exact list of third-party parts in each release (checklist 62). Download it from the run page.
       - name: Software parts list (SBOM)
         if: always()
         run: |
           pip-audit -r backend/requirements.txt -f cyclonedx-json -o sbom-server.json || true
-          npm sbom --package-lock-only --omit=dev --sbom-format cyclonedx > sbom-desktop.json
-          test -s sbom-server.json && test -s sbom-desktop.json
+          npm sbom --package-lock-only --sbom-format cyclonedx > sbom-desktop.json
+          test -s sbom-server.json && grep -q 'pkg:npm/electron@' sbom-desktop.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
