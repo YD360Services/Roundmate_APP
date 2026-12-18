@@ -35,6 +35,9 @@ os.makedirs(WORK, exist_ok=True)
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///" + os.path.join(WORK, "loadtest.db").replace("\\", "/")
 os.environ["ENVIRONMENT"] = "local"
 os.environ["REDIS_URL"] = ""
+# outage.py points these at a local fake cache and at a file whose existence means "the AI provider is down".
+REDIS_URL = os.environ.get("LT_REDIS_URL", "")
+AI_DOWN_FILE = os.environ.get("LT_AI_DOWN_FILE", "")
 TTFT_MS = float(os.environ.get("LT_TTFT_MS", "400"))
 CHUNK_MS = float(os.environ.get("LT_CHUNK_MS", "30"))
 USERS = int(os.environ.get("LT_USERS", "60"))
@@ -48,7 +51,7 @@ from app.core.config import settings  # noqa: E402
 for key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY",
             "DEEPGRAM_API_KEY", "SPEECHMATICS_API_KEY"):
     setattr(settings, key, "")
-settings.REDIS_URL = ""
+settings.REDIS_URL = REDIS_URL
 
 import logging  # noqa: E402
 
@@ -65,6 +68,9 @@ NOTES = "\n[[FOLLOWUPS]]\nHow do you handle bursts?\n- Allow a burst size equal 
 
 
 async def fake_stream(*args, **kwargs):
+    if AI_DOWN_FILE and os.path.exists(AI_DOWN_FILE):
+        from app.services.ai_service import LLMUnavailableError
+        raise LLMUnavailableError("simulated outage")
     await asyncio.sleep(TTFT_MS / 1000.0)
     text = ANSWER + NOTES
     for i in range(0, len(text), 40):          # about 10 tokens per chunk

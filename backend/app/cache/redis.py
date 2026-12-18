@@ -6,6 +6,7 @@ Fully decouples the architecture from external Redis instances and external serv
 Maintains 100% backward-compatible API so all callers remain unaffected.
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -19,6 +20,7 @@ from app.cache.keys import K
 logger = logging.getLogger("roundmate.cache")
 
 CONNECT_TIMEOUT_S = 3.0
+RECOVERY_CHECK_S = 2.0
 COMMAND_TIMEOUT_S = 3.0   # no blocking commands are used, so every answer is due in milliseconds
 
 
@@ -38,6 +40,27 @@ def cap_transcript(text: str, max_chars: Optional[int] = None) -> str:
 def _glob_escape(value: str) -> str:
     """Escape Valkey MATCH glob characters so a tenant id can only match itself."""
     return "".join("\\" + c if c in "*?[]\\" else c for c in value)
+
+
+def _is_outage(exc: BaseException) -> bool:
+    """The server can't be reached or doesn't answer, as opposed to refusing one command."""
+    from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+    return isinstance(exc, (RedisConnectionError, RedisTimeoutError, OSError, asyncio.TimeoutError))
+
+
+def _pausing_client(cache: "RedisCache") -> Any:
+    """The Redis client class, reporting an outage to `cache` whichever module made the call."""
+    import redis.asyncio as aioredis
+
+    class PausingRedis(aioredis.Redis):
+        async def execute_command(self, *args: Any, **options: Any) -> Any:
+            try:
+                return await super().execute_command(*args, **options)
+            except Exception as exc:
+                if _is_outage(exc):
+                    cache._pause()
+                raise
+    return PausingRedis
 
 
 class _TTLLRUCache:
@@ -94,8 +117,10 @@ class RedisCache:
         self._ws_clients: Dict[str, Set[str]] = {}
         self._user_ws_counts: Dict[str, int] = {}
         self._ws_lock = threading.Lock()
-        self._client = None
-        self._redis_available = False
+        self._client: Any = None
+        self._connected = False
+        self._paused = False
+        self._recovery: Optional["asyncio.Task[None]"] = None
         self._hits = 0
         self._misses = 0
 
@@ -108,16 +133,17 @@ class RedisCache:
         redis_url = settings.REDIS_URL
         if redis_url:
             try:
-                import redis.asyncio as aioredis
                 from redis.asyncio.retry import Retry
                 from redis.backoff import ConstantBackoff
+                from redis.exceptions import ConnectionError as RedisConnectionError
                 # Without timeouts a cache that accepts connections but stops answering would hang every request
                 # that touches it. With them, the call fails within seconds and the in-process fallback answers.
-                self._client = aioredis.from_url(
+                self._client = _pausing_client(self).from_url(
                     redis_url, decode_responses=True,
                     socket_connect_timeout=CONNECT_TIMEOUT_S, socket_timeout=COMMAND_TIMEOUT_S,
                     socket_keepalive=True, health_check_interval=30,
-                    retry=Retry(ConstantBackoff(0.05), 1),
+                    # One more try for a connection the server closed while idle; never for a timeout.
+                    retry=Retry(ConstantBackoff(0.05), 1, supported_errors=(RedisConnectionError,)),
                 )
                 await self._client.ping()
                 self._redis_available = True
@@ -131,8 +157,45 @@ class RedisCache:
                 self._redis_available = False
         logger.info("In-memory LRU cache active (local dev / test mode).")
 
+    @property
+    def _redis_available(self) -> bool:
+        """True when the cache server may be used right now. Every caller checks this before a cache call."""
+        return self._connected and not self._paused
+
+    @_redis_available.setter
+    def _redis_available(self, value: bool) -> None:
+        self._connected, self._paused = bool(value), False
+
+    def _pause(self) -> None:
+        """The cache server stopped answering. One request makes many cache calls, so without this each of them
+        would wait for its own timeout and a hung cache would take every answer down with it. Until the server
+        answers a ping again, callers use the in-process fallback straight away."""
+        if self._paused or not self._connected:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._paused = True
+        logger.warning("Valkey stopped answering; using the in-process fallback until it is back.")
+        self._recovery = loop.create_task(self._wait_for_recovery())
+
+    async def _wait_for_recovery(self) -> None:
+        while self._paused and self._client is not None:
+            await asyncio.sleep(RECOVERY_CHECK_S)
+            try:
+                await self._client.ping()
+            except Exception:
+                continue
+            self._paused = False
+            self._on_ok()
+            logger.info("Valkey is answering again.")
+
     async def disconnect(self):
         """Clean shutdown hook."""
+        if self._recovery is not None:
+            self._recovery.cancel()
+            self._recovery = None
         if self._client:
             try:
                 await self._client.aclose()
@@ -149,6 +212,8 @@ class RedisCache:
         per outage (state change), count every fallback, never log the key or value."""
         from app.core.reliability import dependencies, _metric
         dependencies.mark_failure("valkey", exc, op=op)
+        if _is_outage(exc):     # transactions don't go through execute_command below
+            self._pause()
         _metric("cache.valkey_fallback")
 
     def _on_ok(self) -> None:

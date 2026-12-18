@@ -207,3 +207,67 @@ def test_export_filters_are_valid_for_postgres():
         for name, value in compiled.params.items():
             convert = compiled._bind_processors.get(name)
             assert str(convert(value) if convert else value) == str(ALICE), model.__tablename__
+
+
+def test_a_hung_cache_is_paused_after_one_wait_and_used_again_when_it_answers(monkeypatch):
+    """One request makes many cache calls. When the cache hangs, only the first may wait."""
+    from app.cache import redis as cache_module
+    monkeypatch.setattr(cache_module, "COMMAND_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(cache_module, "RECOVERY_CHECK_S", 0.05)
+
+    async def main():
+        hung = asyncio.Event()
+
+        async def serve(reader, writer):
+            try:
+                while True:
+                    count = int((await reader.readuntil(b"\r\n"))[1:])
+                    args = []
+                    for _ in range(count):
+                        size = int((await reader.readuntil(b"\r\n"))[1:])
+                        args.append((await reader.readexactly(size + 2))[:-2])
+                    while hung.is_set():
+                        await asyncio.sleep(0.02)
+                    writer.write({b"PING": b"+PONG\r\n", b"GET": b"$4\r\nreal\r\n"}.get(args[0], b"+OK\r\n"))
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                writer.close()
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(settings, "REDIS_URL", f"redis://127.0.0.1:{port}/0?protocol=2")
+        cache = cache_module.RedisCache()
+        await cache.connect()
+        assert await cache.get("k") == "real"
+
+        hung.set()
+        started = time.monotonic()
+        for _ in range(20):
+            assert await cache.get("k") is None
+        assert time.monotonic() - started < 1.5     # 20 waits would be 6 seconds
+        assert cache._redis_available is False
+
+        hung.clear()
+        for _ in range(100):
+            if cache._redis_available:
+                break
+            await asyncio.sleep(0.05)
+        assert await cache.get("k") == "real"
+        await cache.disconnect()
+        server.close()
+    asyncio.run(asyncio.wait_for(main(), 20))
+
+
+def test_a_database_problem_is_not_a_sign_out(monkeypatch):
+    """The apps sign the user out on 401, so "could not check" must be a 503."""
+    from fastapi import HTTPException
+    from fastapi.security import HTTPAuthorizationCredentials
+    from sqlalchemy.exc import OperationalError
+    from app.core import deps
+
+    class BrokenDb:
+        async def execute(self, *_a, **_k):
+            raise OperationalError("select", {}, Exception("locked"))
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="x" * 36)
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(deps.get_current_user_optional(creds, None, BrokenDb()))
+    assert err.value.status_code == 503 and err.value.headers["Retry-After"]

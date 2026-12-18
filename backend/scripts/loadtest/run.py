@@ -269,18 +269,21 @@ async def prepare_sessions(base: str, tokens: List[str]) -> Dict[str, str]:
 def start_server(env: Dict[str, str]) -> subprocess.Popen:
     # LT_SERVER_PYTHON_ARGS wraps the server, e.g. "-m memray run --trace-python-allocators -o server.bin".
     wrapper = shlex.split(env.get("LT_SERVER_PYTHON_ARGS", ""))
-    proc = subprocess.Popen([sys.executable, *wrapper, os.path.join(HERE, "server.py")], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, cwd=os.path.dirname(os.path.dirname(HERE)))
+    # To a file, not a pipe: nobody reads a pipe once the server is ready, and a full one blocks every log call,
+    # which freezes the whole server and looks like a deadlock in the app.
+    log_path = os.path.join(env.get("LT_WORKDIR", WORK), "server.log")
+    log = open(log_path, "wb")
+    proc = subprocess.Popen([sys.executable, *wrapper, os.path.join(HERE, "server.py")], env=env, stdout=log,
+                            stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)))
+    log.close()
     deadline = time.time() + 180
-    assert proc.stdout is not None
     while time.time() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            if proc.poll() is not None:
-                raise RuntimeError(f"server exited with {proc.returncode}")
-            continue
-        if line.startswith("READY"):
-            return proc
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            if any(line.startswith("READY") for line in f):
+                return proc
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited with {proc.returncode}; see {log_path}")
+        time.sleep(0.2)
     proc.kill()
     raise RuntimeError("server did not become ready")
 
@@ -294,7 +297,9 @@ async def run(args: argparse.Namespace) -> Dict[str, Any]:
             pass
     port = str(args.port)
     env = dict(os.environ, LT_PORT=port, LT_WORKDIR=WORK, LT_TTFT_MS=str(args.ttft_ms), LT_USERS="60",
-               DOCUMENT_PARSE_ISOLATION=args.parse, PYTHONIOENCODING="utf-8")
+               DOCUMENT_PARSE_ISOLATION=args.parse,
+               ENTITLEMENT_MODE="off",   # the test users have no tokens; a 402 would measure nothing
+               PYTHONIOENCODING="utf-8")
     t_start = time.time()
     proc = start_server(env)
     base = f"http://127.0.0.1:{port}"

@@ -2,7 +2,9 @@ from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from typing import Optional
+import asyncio
 import uuid
 import logging
 
@@ -93,8 +95,14 @@ async def get_current_user_optional(
             if not claims or not claims.get("tid"):
                 set_tenant_id(str(user.id))
         return user
+    except (SQLAlchemyError, OSError, asyncio.TimeoutError) as e:
+        # The database couldn't say who this is. That is not a 401: the apps sign the user out on one, so a short
+        # database problem would log everybody out.
+        logger.warning("Could not check a sign-in: database unavailable (%s)", type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, headers={"Retry-After": "5"},
+                            detail="The service is temporarily unavailable. Please try again in a moment.")
     except Exception as e:
-        logger.warning(f"Failed to authenticate token: {e}")
+        logger.warning("Failed to authenticate token (%s)", type(e).__name__)
         return None
 
 async def get_current_user(
