@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
 from pydantic import BaseModel, EmailStr
 from typing import List, Optional
 import uuid
@@ -46,7 +46,7 @@ async def add_admin(
     db: AsyncSession = Depends(get_db)
 ):
     target_email = payload.email.lower().strip()
-    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(target_email)))
+    result = await db.execute(select(AdminEmail).where(func.lower(AdminEmail.email) == target_email))
     existing = result.scalar_one_or_none()
     
     if existing:
@@ -70,7 +70,7 @@ async def remove_admin(
     db: AsyncSession = Depends(get_db)
 ):
     target_email = email.lower().strip()
-    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(target_email)))
+    result = await db.execute(select(AdminEmail).where(func.lower(AdminEmail.email) == target_email))
     admin_row = result.scalar_one_or_none()
     
     if not admin_row:
@@ -115,7 +115,7 @@ async def get_users(
     query = select(User)
     
     if plan and plan.lower() != 'all':
-        query = query.where(User.plan.ilike(plan))
+        query = query.where(func.lower(User.plan) == plan.strip().lower())
         
     if recent_days and recent_days > 0:
         cutoff = datetime.utcnow() - timedelta(days=recent_days)
@@ -179,7 +179,7 @@ async def update_user_plan(
             pass
 
         if not user:
-            result = await db.execute(select(User).where(User.email.ilike(user_id)))
+            result = await db.execute(select(User).where(func.lower(User.email) == user_id.strip().lower()))
             user = result.scalar_one_or_none()
 
         if not user:
@@ -297,7 +297,7 @@ async def grant_user_tokens(
     try:
         user = await db.get(User, uuid.UUID(user_id))
     except ValueError:
-        user = (await db.execute(select(User).where(User.email.ilike(user_id)))).scalar_one_or_none()
+        user = (await db.execute(select(User).where(func.lower(User.email) == user_id.strip().lower()))).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not body.tokens or abs(body.tokens) > 1000:

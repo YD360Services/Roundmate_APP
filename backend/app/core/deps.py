@@ -1,11 +1,12 @@
 from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
 from typing import Optional
 import uuid
 import logging
 
+from app.core import two_step
 from app.core.config import settings
 from app.core.security import decode_access_token, decode_token_claims, is_token_revoked
 from app.core.context import set_user_id, set_tenant_id
@@ -15,6 +16,7 @@ from app.db.models import User, AdminEmail, Session as SessionModel
 
 logger = logging.getLogger("roundmate.deps")
 security_bearer = HTTPBearer(auto_error=False)
+TWO_STEP_NEEDED = "Enter your two-step code in the Admin Console to continue."
 
 
 async def _user_from_session_token(token: str, db: AsyncSession) -> Optional[User]:
@@ -37,6 +39,7 @@ async def _user_from_session_token(token: str, db: AsyncSession) -> Optional[Use
                 await db.rollback()
         set_user_id(user.id)
         set_tenant_id(str(user.id))
+        two_step.remember_credential(user, token)
     return user
 
 async def get_current_user_optional(
@@ -86,6 +89,7 @@ async def get_current_user_optional(
         user = await db.get(User, user_uuid)
         if user:
             set_user_id(user.id)
+            two_step.remember_credential(user, token)
             if not claims or not claims.get("tid"):
                 set_tenant_id(str(user.id))
         return user
@@ -109,14 +113,37 @@ async def get_current_user(
     return current_user
 
 async def user_is_admin(user: Optional[User], db: AsyncSession) -> bool:
-    """True when the authenticated user is an admin: a row in admin_emails, or the INITIAL_ADMIN_EMAILS seed."""
+    """True when the caller may use admin powers now: an admin, past the second step when it is switched on."""
+    return await is_admin_identity(user, db) and await two_step.is_verified(db, user)
+
+
+async def has_admin_override(user: Optional[User], db: AsyncSession) -> bool:
+    """True when the caller may act on another user's documents and sessions (seed admins only)."""
+    return user is not None and _is_admin_email(user.email or "") and await two_step.is_verified(db, user)
+
+
+async def is_admin_identity(user: Optional[User], db: AsyncSession) -> bool:
+    """True when the account is an admin's: a row in admin_emails, or the INITIAL_ADMIN_EMAILS seed. Says nothing
+    about the second step, so it must only guard the endpoints an admin passes that step with."""
     email = ((user.email if user else "") or "").strip().lower()
     if not email:
         return False
-    result = await db.execute(select(AdminEmail).where(AdminEmail.email.ilike(email)))
+    # Exact match, never LIKE: "_" and "%" are legal in email addresses and would match other admins' addresses.
+    result = await db.execute(select(AdminEmail).where(func.lower(AdminEmail.email) == email))
     if result.scalar_one_or_none() is not None:
         return True
     return _is_admin_email(email)
+
+
+async def require_admin_identity(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    """An admin account, before the second step. Only for api/two_step.py."""
+    if not await is_admin_identity(current_user, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Access forbidden: You do not have administrator permissions.")
+    return current_user
 
 
 async def require_admin_user(
@@ -137,6 +164,8 @@ async def require_admin_user(
     if await user_is_admin(current_user, db):
         return current_user
 
+    if await is_admin_identity(current_user, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TWO_STEP_NEEDED)
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Access forbidden: You do not have administrator permissions."
@@ -200,7 +229,7 @@ async def verify_session_ownership(
             return session_obj
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
 
-    if session_obj.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+    if session_obj.user_id != current_user.id and not await has_admin_override(current_user, db):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access forbidden: You do not own this interview session."

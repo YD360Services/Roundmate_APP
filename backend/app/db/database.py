@@ -2,7 +2,7 @@ import logging
 from typing import Any, Dict
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
-from app.core.config import settings
+from app.core.config import is_public_host, settings
 
 logger = logging.getLogger("roundmate.database")
 
@@ -37,7 +37,13 @@ def setup_database_session(database_url: str):
         connect_args["server_settings"] = {
             "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
             "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
+            "idle_in_transaction_session_timeout": str(settings.DB_IDLE_TRANSACTION_TIMEOUT_MS),
         }
+        # The driver's default tries TLS but quietly accepts a plain connection. A database reached over the
+        # internet must be encrypted; Render's internal host names never leave its private network.
+        if ((settings.ENVIRONMENT or "local").lower() in ("production", "staging")
+                and is_public_host(database_url) and "ssl" not in database_url.partition("?")[2]):
+            connect_args["ssl"] = "require"
         engine_kwargs["pool_size"] = settings.DB_POOL_SIZE
         engine_kwargs["max_overflow"] = settings.DB_MAX_OVERFLOW
         engine_kwargs["pool_recycle"] = 1800

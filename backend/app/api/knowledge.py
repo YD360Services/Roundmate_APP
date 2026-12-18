@@ -8,7 +8,7 @@ from app.db.database import get_db
 from app.db.models import KnowledgeDocument, User
 from app.db.repositories import KnowledgeRepository
 from app.schemas.knowledge import KnowledgeCreate, KnowledgeResponse
-from app.core.deps import get_current_user, _is_admin_email
+from app.core.deps import get_current_user, has_admin_override
 from app.core.uploads import read_upload_limited
 from app.core.rate_limiter import rate_limit
 
@@ -76,7 +76,7 @@ async def delete_knowledge(
     existing = await db.get(KnowledgeDocument, document_id)
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
-    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+    if existing.user_id != current_user.id and not await has_admin_override(current_user, db):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this document.")
     from app.services.scoped_deletion import delete_knowledge_cascade
     deleted = await delete_knowledge_cascade(db, document_id)  # doc + its chunks/embeddings + cache (LLD #49)

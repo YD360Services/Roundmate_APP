@@ -14,7 +14,7 @@ from app.db.database import get_db
 from app.db.models import Resume, User
 from app.db.repositories import ResumeRepository
 from app.schemas.resume import ResumeCreate, ResumeResponse
-from app.core.deps import get_current_user, _is_admin_email
+from app.core.deps import get_current_user, has_admin_override
 from app.core.uploads import read_upload_limited
 from app.core.rate_limiter import rate_limit
 
@@ -150,7 +150,7 @@ async def activate_resume(
     existing = await db.get(Resume, resume_id)
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
-    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+    if existing.user_id != current_user.id and not await has_admin_override(current_user, db):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
     repo = ResumeRepository(db)
     resume = await repo.activate(user_id=existing.user_id, resume_id=resume_id)
@@ -171,7 +171,7 @@ async def delete_resume(
     existing = await db.get(Resume, resume_id)
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
-    if existing.user_id != current_user.id and not _is_admin_email(current_user.email or ""):
+    if existing.user_id != current_user.id and not await has_admin_override(current_user, db):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
     from app.services.scoped_deletion import delete_resume_cascade
     deleted = await delete_resume_cascade(db, resume_id)  # resume + its chunks/embeddings + cache (LLD #49)

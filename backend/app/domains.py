@@ -61,6 +61,8 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.deps": "identity",
     "app.core.security": "identity",
     "app.core.session_tokens": "identity",
+    "app.core.two_step": "identity",
+    "app.api.two_step": "identity",
     "app.core.user_utils": "identity",
     # users: plans/entitlements, admin, support
     "app.api.admins": "users",
@@ -80,6 +82,7 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.services.company_directory": "interviews",
     "app.schemas.session": "interviews",
     "app.services.scoped_deletion": "interviews",
+    "app.services.data_export": "interviews",
     "app.services.session_lifecycle": "interviews",
     "app.services.session_cleanup": "interviews",
     "app.services.session_summary": "interviews",

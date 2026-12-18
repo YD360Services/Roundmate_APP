@@ -40,6 +40,10 @@ jobs:
         # Electron and the packaging tools are devDependencies, but Electron is most of what users install.
         run: npm audit --audit-level=high
 
+      - name: Desktop app tests (no secrets in the installer, safe rendering, sign-in relay)
+        if: always()
+        run: npm test
+
       # The exact list of third-party parts in each release (checklist 62). Download it from the run page.
       - name: Software parts list (SBOM)
         if: always()

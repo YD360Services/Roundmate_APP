@@ -12,6 +12,7 @@ from typing import Dict, Any
 from app.core.config import settings
 from app.cache.redis import redis_cache
 from app.db import database as db_module
+from app.db.database import get_db
 from app.core.deps import get_current_user_optional
 
 router = APIRouter()
@@ -177,15 +178,15 @@ async def readiness_check():
 
 
 @router.get("/health/redis-e2e", tags=["Health"])
-async def redis_e2e_check(current_user=Depends(get_current_user_optional)):
+async def redis_e2e_check(current_user=Depends(get_current_user_optional), db=Depends(get_db)):
     """
     Ad-Hoc End-to-End Redis/Valkey Verification Endpoint (no Render Shell required).
     Tests miss, write, hit, delete, version bumps, one-time WS tickets, and fencing.
     It writes keys, so in staging/production only an admin may run it.
     """
-    from app.core.deps import _is_admin_email
+    from app.core.deps import has_admin_override
     if (settings.ENVIRONMENT or "local").lower() in ("production", "staging"):
-        if current_user is None or not _is_admin_email(current_user.email or ""):
+        if current_user is None or not await has_admin_override(current_user, db):
             return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"status": "forbidden"})
     import uuid
     from app.cache.redis import ValkeySessionCoordinator, SessionFenceManager

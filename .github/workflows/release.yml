@@ -66,6 +66,16 @@ jobs:
             exit $LASTEXITCODE
           }
 
+      # A release must not go out with a failing check, such as a .env file in the packaging list.
+      - name: Desktop app tests
+        shell: powershell
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Desktop tests failed; nothing was published."
+            exit $LASTEXITCODE
+          }
+
       - name: Build and Publish Windows Installer
         id: build-publish
         shell: powershell

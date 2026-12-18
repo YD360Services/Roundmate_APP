@@ -7,6 +7,22 @@ import logging
 
 logger = logging.getLogger("roundmate.config")
 
+def is_public_host(url: str) -> bool:
+    """True when a service URL names an internet host (db.example.com). Render's internal names have no dot, and
+    localhost and IP addresses are treated as private."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(url or "").hostname or ""
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return "." in host and not host.endswith((".internal", ".local", ".localhost"))
+
+
 class Settings(BaseSettings):
     # App Settings
     PROJECT_NAME: str = "Roundmate AI Backend"
@@ -134,6 +150,9 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_STATEMENT_TIMEOUT_MS: int = 15000
     DB_LOCK_TIMEOUT_MS: int = 5000
+    # A transaction left open and unused this long is closed by the database, so a stuck request can't hold
+    # row locks and a pool slot forever. Far longer than any answer stream.
+    DB_IDLE_TRANSACTION_TIMEOUT_MS: int = 600000
     
     # CORS Origins (Explicit domains allowed)
     CORS_ORIGINS: Union[str, List[str]] = [
@@ -200,6 +219,11 @@ class Settings(BaseSettings):
     # Admin & Security
     # Comma-separated admin emails. Set on Render (no personal emails in source). The admin_emails
     # table is the other source of admins.
+    # Second sign-in step for admins (core/two_step.py). Set the key first (32+ random characters, a secret, kept only
+    # on Render), let every admin set up an authenticator, then switch it on.
+    ADMIN_TWO_STEP_REQUIRED: bool = False
+    ADMIN_TWO_STEP_KEY: str = ""
+    ADMIN_TWO_STEP_HOURS: int = 12
     INITIAL_ADMIN_EMAILS: str = ""
 
     # Shared secret for unattended platform-health writes (tools/stealth-verify). Empty = disabled.
@@ -395,6 +419,13 @@ class Settings(BaseSettings):
                 warnings.append("JWT_SECRET is shorter than 32 characters; replace it with a longer random value.")
             if not self.DATABASE_URL:
                 fatal.append("DATABASE_URL must be configured in production/staging.")
+            if self.ADMIN_TWO_STEP_REQUIRED and len((self.ADMIN_TWO_STEP_KEY or "").strip()) < 32:
+                warnings.append("ADMIN_TWO_STEP_REQUIRED is on but ADMIN_TWO_STEP_KEY is missing or shorter than 32 "
+                                "characters; no admin can pass the second step.")
+            if self.S3_ENDPOINT_URL and not self.S3_ENDPOINT_URL.strip().lower().startswith("https://"):
+                warnings.append("S3_ENDPOINT_URL is not https; original uploads are not being stored.")
+            if self.REDIS_URL.startswith("redis://") and is_public_host(self.REDIS_URL):
+                warnings.append("REDIS_URL reaches the cache over the internet without encryption; use rediss://.")
             if not (self.INITIAL_ADMIN_EMAILS or "").strip():
                 # Not fatal: admins can also come from the admin_emails table.
                 warnings.append("INITIAL_ADMIN_EMAILS is empty; only admin_emails table rows grant admin.")
