@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from app.db.database import get_db
 from app.db.models import User
 from app.db.repositories import QARepository, SessionRepository
-from app.core.deps import get_current_user, verify_session_ownership, _is_admin_email
+from app.core.deps import get_current_user, verify_session_ownership, has_admin_override
 from app.schemas.answer import AnswerRequest, AnswerResponse
 from app.services.context_service import build_session_context, role_info_for
 from app.services.context_orchestrator import context_orchestrator, knowledge_selection, prewarm_packet_matches
@@ -265,7 +265,7 @@ async def _prepare_answer_context(
             candidate_resume = await db.get(Resume, uuid.UUID(payload.resume_content))
             if candidate_resume and (
                 not current_user
-                or (candidate_resume.user_id != current_user.id and not _is_admin_email(current_user.email or ""))
+                or (candidate_resume.user_id != current_user.id and not await has_admin_override(current_user, db))
             ):
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access forbidden: You do not own this resume.")
             resume_obj = candidate_resume

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary, Index
+from sqlalchemy import UniqueConstraint, String, Boolean, ForeignKey, Text, Integer, CHAR, TypeDecorator, Float, LargeBinary, Index, BigInteger
 from sqlalchemy import event, false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
@@ -205,6 +205,23 @@ class AdminEmail(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=datetime.utcnow)
+
+
+class AdminTwoStep(Base):
+    """An admin's authenticator app (core/two_step.py). enabled_at is NULL until a first code proved it works;
+    verified_* is the one sign-in that passed the step, and until when."""
+    __tablename__ = "admin_two_step"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    secret_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    last_step: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    recovery_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]", server_default="[]")
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    locked_until: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    verified_credential: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    verified_until: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=datetime.utcnow)
 
 
 class IntelligenceConsent(Base):

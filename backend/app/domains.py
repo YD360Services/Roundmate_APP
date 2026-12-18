@@ -59,6 +59,8 @@ MODULE_OWNERS: Dict[str, str] = {
     "app.core.deps": "identity",
     "app.core.security": "identity",
     "app.core.session_tokens": "identity",
+    "app.core.two_step": "identity",
+    "app.api.two_step": "identity",
     "app.core.user_utils": "identity",
     # users: plans/entitlements, admin, support
     "app.api.admins": "users",

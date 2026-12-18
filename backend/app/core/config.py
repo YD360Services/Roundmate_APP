@@ -214,6 +214,11 @@ class Settings(BaseSettings):
     # Admin & Security
     # Comma-separated admin emails. Set on Render (no personal emails in source). The admin_emails
     # table is the other source of admins.
+    # Second sign-in step for admins (core/two_step.py). Set the key first (32+ random characters, a secret, kept only
+    # on Render), let every admin set up an authenticator, then switch it on.
+    ADMIN_TWO_STEP_REQUIRED: bool = False
+    ADMIN_TWO_STEP_KEY: str = ""
+    ADMIN_TWO_STEP_HOURS: int = 12
     INITIAL_ADMIN_EMAILS: str = ""
 
     # Shared secret for unattended platform-health writes (tools/stealth-verify). Empty = disabled.
@@ -409,6 +414,9 @@ class Settings(BaseSettings):
                 warnings.append("JWT_SECRET is shorter than 32 characters; replace it with a longer random value.")
             if not self.DATABASE_URL:
                 fatal.append("DATABASE_URL must be configured in production/staging.")
+            if self.ADMIN_TWO_STEP_REQUIRED and len((self.ADMIN_TWO_STEP_KEY or "").strip()) < 32:
+                warnings.append("ADMIN_TWO_STEP_REQUIRED is on but ADMIN_TWO_STEP_KEY is missing or shorter than 32 "
+                                "characters; no admin can pass the second step.")
             if self.S3_ENDPOINT_URL and not self.S3_ENDPOINT_URL.strip().lower().startswith("https://"):
                 warnings.append("S3_ENDPOINT_URL is not https; original uploads are not being stored.")
             if self.REDIS_URL.startswith("redis://") and is_public_host(self.REDIS_URL):

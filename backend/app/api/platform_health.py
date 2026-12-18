@@ -151,6 +151,11 @@ async def require_admin_session(
         seeds = {e.strip().lower() for e in getattr(settings, "INITIAL_ADMIN_EMAILS", "").split(",") if e.strip()}
         if any_admin.first() is not None or email not in seeds:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
+    from app.core import two_step
+    two_step.remember_credential(user, token)
+    if not await two_step.is_verified(db, user):
+        from app.core.deps import TWO_STEP_NEEDED
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TWO_STEP_NEEDED)
     return email
 
 

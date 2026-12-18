@@ -45,6 +45,7 @@ BY_SESSION: Sequence[Any] = (TranscriptBlock, TranscriptSegment, QuestionAnswer,
 BY_EMAIL: Sequence[Any] = (Notification, SupportTicket)
 NOT_EXPORTED = {
     "semantic_embeddings": "search index computed from the resumes and documents in this file",
+    "admin_two_step": "sign-in security data of staff accounts",
     "source_provenance": "storage bookkeeping for the same documents",
 }
 
